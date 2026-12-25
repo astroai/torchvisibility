@@ -10,7 +10,7 @@ use bolide_base::{Error, Result, Source};
 use smallvec::{SmallVec, smallvec};
 
 use slow::Ahead;
-pub use slow::{WINDOW, ask_each, each_part, expect_slow, is_slow, read, read_range};
+pub use slow::{WINDOW, ask_each, each_part, expect_far, is_far, is_slow, read, read_range};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;
@@ -444,7 +444,7 @@ mod tests {
             let encoding = encodings[random.below(encodings.len())];
             // Asking for bytes changes nothing about them.
             if round % 2 == 0 {
-                expect_slow();
+                expect_far();
             }
             let values = bytes.len() * if encoding == Encoding::Bits { 8 } else { 1 } / encoding.size();
             let (mut wanted, mut to) = (Vec::new(), 0);

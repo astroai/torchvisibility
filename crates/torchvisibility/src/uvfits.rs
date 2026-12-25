@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{DType, Error, File, Result};
+use bolide_base::{DType, Error, File, Result, Source};
 use casatable::Rows;
 
 use crate::error::{damaged, unsupported};

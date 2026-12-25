@@ -19,26 +19,46 @@ const MOST_WAITING: usize = 24;
 /// Milliseconds after a slow read in which others may be slow as well.
 const WHILE: u64 = 2000;
 
+/// A read that waits this long is a slow one, unless it is the only one: the system can also stop a program for a moment.
+const WAIT: Duration = Duration::from_micros(100);
+/// No disk in the same machine takes so long. The bytes come through a network.
+const FAR_WAIT: Duration = Duration::from_millis(2);
+
 /// Until when reads count as slow, in milliseconds of `now`. All files share this, because it is only a hint: asking for
 /// bytes that are there already costs next to nothing.
 static SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The same for files that are behind a network.
+static FAR_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// When a read had to wait for the last time.
+static LAST: AtomicU64 = AtomicU64::new(0);
 
+/// Milliseconds, counted so that 0 is a while ago.
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + WHILE
 }
 
-/// Whether reads had to wait lately.
-pub fn is_slow() -> bool {
-    match SLOW_UNTIL.load(Ordering::Relaxed) {
+fn is_before(until: &AtomicU64) -> bool {
+    match until.load(Ordering::Relaxed) {
         0 => false,
         until => now() < until,
     }
 }
 
-/// Read as if a read had just been slow.
-pub fn expect_slow() {
+/// Whether reads had to wait lately.
+pub fn is_slow() -> bool {
+    is_before(&SLOW_UNTIL)
+}
+
+/// Whether reads had to wait so long lately that it is worth to have threads that only open files.
+pub fn is_far() -> bool {
+    is_before(&FAR_UNTIL)
+}
+
+/// Read as if the files were behind a network.
+pub fn expect_far() {
     SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+    FAR_UNTIL.store(now() + WHILE, Ordering::Relaxed);
 }
 
 /// Read bytes, and remember when that takes longer than it does to copy them from the memory of the system.
@@ -49,8 +69,14 @@ pub fn read(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
 fn timed(bytes: u64, read: impl FnOnce() -> Result<()>) -> Result<()> {
     let start = Instant::now();
     read()?;
-    if start.elapsed() > Duration::from_nanos(50_000 + bytes / 2) {
-        expect_slow();
+    let waited = start.elapsed().saturating_sub(Duration::from_nanos(bytes / 2));
+    if waited > FAR_WAIT {
+        expect_far();
+    } else if waited > WAIT {
+        let now = now();
+        if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < WHILE {
+            SLOW_UNTIL.store(now + WHILE, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -93,10 +119,10 @@ pub fn read_range(source: &dyn Source, range: Range<u64>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Calls `ask` with every number below `n`, if reads are slow at the moment. Opening a file is a question that nobody
+/// Calls `ask` with every number below `n`, if files are far away at the moment. Opening a file is a question that nobody
 /// can ask ahead of time, so many threads wait for the answers, however few processors there are.
 pub fn ask_each(n: usize, ask: impl Fn(usize) + Sync) {
-    if !is_slow() {
+    if !is_far() {
         return;
     }
     let next = AtomicUsize::new(0);
@@ -217,7 +243,7 @@ mod tests {
             4 << 30..5 << 30,
         ];
         let mut ahead = Ahead::new(&file, &pieces, Clone::clone);
-        expect_slow();
+        expect_far();
         ahead.ask((0, 0), 100);
         let asked = file.take();
         assert_eq!(asked[..2], [0..2000, 1 << 30..(1 << 30) + 50]);
@@ -238,7 +264,7 @@ mod tests {
     fn every_part_is_read_and_asked_for_at_most_once() {
         for threads in [1, 4] {
             let (asked, done) = (Mutex::new(vec![0; 100]), Mutex::new(vec![0; 100]));
-            expect_slow();
+            expect_far();
             let ask = |i: usize| asked.lock().unwrap()[i] += 1;
             each_part((0..100).collect(), 1 << 22, threads, ask, |i: usize| {
                 done.lock().unwrap()[i] += 1;

@@ -47,9 +47,9 @@ pub fn open(path: &Path) -> Result<Observation> {
     })
 }
 
-/// If reads are slow, ask the system for all small files that are needed before any data.
+/// If files are far away, ask the system for all small ones that are needed before any data.
 fn ask(path: &Path) {
-    if !gather::is_slow() {
+    if !gather::is_far() {
         return;
     }
     let mut files = Vec::new();
@@ -77,7 +77,11 @@ fn ask(path: &Path) {
 
 /// The text in each of these rows.
 fn texts(column: &Column, rows: &Rows) -> Result<Vec<String>> {
-    Ok(column.strings(rows)?.iter().map(|strings| strings.concat()).collect())
+    let text = |mut strings: Vec<String>| match strings.len() {
+        1 => strings.swap_remove(0),
+        _ => strings.concat(),
+    };
+    Ok(column.strings(rows)?.into_iter().map(text).collect())
 }
 
 /// Numbers in another unit than the one that the standard demands would be wrong without a word.
@@ -121,11 +125,15 @@ fn fields(table: &Table) -> Result<Vec<Field>> {
     let all = directions.values::<f64>(&rows).unwrap_or_default();
     let each = all.len() / names.len().max(1);
     let field = |(row, (name, frame))| {
+        let own: Vec<f64>;
         let direction = match each {
-            0 => directions.values(&Rows::Range(row as u64..row as u64 + 1))?,
-            _ => all[row * each..(row + 1) * each].to_vec(),
+            0 => {
+                own = directions.values(&Rows::Range(row as u64..row as u64 + 1))?;
+                &own
+            }
+            _ => &all[row * each..(row + 1) * each],
         };
-        let &[first, second, ..] = &*direction else {
+        let &[first, second, ..] = direction else {
             return Err(damaged!("{}: field {row} has no direction", table.path().display()));
         };
         Ok(Field {
