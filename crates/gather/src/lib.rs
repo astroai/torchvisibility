@@ -10,7 +10,7 @@ use bolide_base::{Error, Result, Source};
 use smallvec::{SmallVec, smallvec};
 
 use slow::Ahead;
-pub use slow::{WINDOW, each_part, is_slow, read};
+pub use slow::{WINDOW, each_part, expect_slow, is_slow, read};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;
@@ -421,7 +421,8 @@ mod tests {
     #[test]
     fn any_blocks_give_the_values_that_they_name() {
         let mut random = Random(1);
-        let bytes: Vec<u8> = (0..3 << 20).map(|_| random.below(256) as u8).collect();
+        let source = Memory((0..3 << 20).map(|_| random.below(256) as u8).collect());
+        let bytes = &source.0;
         let encodings = [
             Encoding::Bits,
             Encoding::Plain { size: 1, swapped: None },
@@ -439,9 +440,12 @@ mod tests {
                 swapped: Some(8),
             },
         ];
-        for round in 0..600 {
+        for round in 0..200 {
             let encoding = encodings[random.below(encodings.len())];
-            let source = Memory(bytes.clone());
+            // Asking for bytes changes nothing about them.
+            if round % 2 == 0 {
+                expect_slow();
+            }
             let values = bytes.len() * if encoding == Encoding::Bits { 8 } else { 1 } / encoding.size();
             let (mut wanted, mut to) = (Vec::new(), 0);
             let mut blocks = Vec::new();

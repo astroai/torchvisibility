@@ -2,9 +2,9 @@
 //!
 //!     cargo run --example damage -- SEED SECONDS FILE...
 //!
-//! With 0 seconds, it does only the case of this seed. An error is fine. It prints every place in the code that panics, once with the seed that leads there, and everything
-//! that takes long. Run it with a limit for memory (`ulimit -v`), so that it also stops where a file could take all of
-//! it. The files are copied to `/dev/shm`.
+//! With 0 seconds, it does only the case of this seed. An error is fine. It prints every place in the code that panics,
+//! once with the seed that leads there, and everything that takes long. Run it with a limit for memory (`ulimit -v`), so
+//! that it also stops where a file could take all of it. The files are copied to `/dev/shm`.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -72,6 +72,9 @@ fn main() -> io::Result<()> {
         fs::write(file, bytes)?;
         // When the process dies, this is how to find out why.
         fs::write(folder.join("seed"), format!("{seed} {}", file.display()))?;
+        if random.below(2) == 0 {
+            gather::expect_slow();
+        }
         let (known, began) = (count(), Instant::now());
         let is_open = catch_unwind(AssertUnwindSafe(|| read(&copies[i], &mut random)));
         opened += usize::from(matches!(is_open, Ok(true)));

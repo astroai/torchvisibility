@@ -34,12 +34,17 @@ pub fn is_slow() -> bool {
     }
 }
 
+/// Read as if a read had just been slow.
+pub fn expect_slow() {
+    SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+}
+
 /// Read bytes, and remember when that takes longer than it does to copy them from the memory of the system.
 pub fn read(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
     let start = Instant::now();
     source.read_at(out, at)?;
     if start.elapsed() > Duration::from_nanos(50_000 + out.len() as u64 / 2) {
-        SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+        expect_slow();
     }
     Ok(())
 }
@@ -96,10 +101,10 @@ impl<'a, T> Ahead<'a, T> {
 
     /// Ask for what comes from here on: a piece, and a byte of the file in it. Then `count` bytes are read.
     pub fn ask(&mut self, here: (usize, u64), count: u64) {
+        if self.next < here {
+            (self.next, self.open) = (here, 0);
+        }
         if self.open < WINDOW / 2 && is_slow() {
-            if self.next < here {
-                (self.next, self.open) = (here, 0);
-            }
             self.fill();
         }
         self.open = self.open.saturating_sub(count);
@@ -131,6 +136,78 @@ impl<'a, T> Ahead<'a, T> {
     fn prepare(&self, range: Range<u64>) {
         if !range.is_empty() {
             self.source.prepare(range);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that notes for what it is asked, and that nobody reads.
+    #[derive(Default)]
+    struct Questions(Mutex<Vec<Range<u64>>>);
+
+    impl Source for Questions {
+        fn size(&self) -> u64 {
+            1 << 40
+        }
+        fn read_at(&self, _: &mut [u8], _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn prepare(&self, range: Range<u64>) {
+            self.0.lock().unwrap().push(range);
+        }
+    }
+
+    impl Questions {
+        fn take(&self) -> Vec<Range<u64>> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn near_pieces_are_one_question_and_no_more_than_the_window_is_open() {
+        let file = Questions::default();
+        let pieces = [
+            0..100,
+            1000..2000,
+            1 << 30..(1 << 30) + 50,
+            2 << 30..3 << 30,
+            4 << 30..5 << 30,
+        ];
+        let mut ahead = Ahead::new(&file, &pieces, Clone::clone);
+        expect_slow();
+        ahead.ask((0, 0), 100);
+        let asked = file.take();
+        assert_eq!(asked[..2], [0..2000, 1 << 30..(1 << 30) + 50]);
+        let last = asked[2].clone();
+        assert!(asked.len() == 3 && last.start == 2 << 30 && last.end - last.start <= WINDOW + LONG);
+        // Nothing is asked for twice, and nothing new while there is enough.
+        ahead.ask((1, 1000), 1000);
+        assert!(file.take().is_empty());
+        ahead.ask((3, 2 << 30), WINDOW);
+        ahead.ask((3, (2 << 30) + WINDOW), 1);
+        assert_eq!(file.take()[0].start, last.end);
+        // Whoever is ahead of the questions does not ask for what is behind.
+        ahead.ask((4, 4 << 30), WINDOW);
+        assert_eq!(file.take()[0].start, 4 << 30);
+    }
+
+    #[test]
+    fn every_part_is_read_and_asked_for_at_most_once() {
+        for threads in [1, 4] {
+            let (asked, done) = (Mutex::new(vec![0; 100]), Mutex::new(vec![0; 100]));
+            expect_slow();
+            let ask = |i: usize| asked.lock().unwrap()[i] += 1;
+            each_part((0..100).collect(), 1 << 22, threads, ask, |i: usize| {
+                done.lock().unwrap()[i] += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(done.lock().unwrap().iter().all(|&n| n == 1));
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|&n| n < 2) && asked[threads..].iter().sum::<usize>() > 90);
         }
     }
 }
