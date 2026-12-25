@@ -1,5 +1,7 @@
 """UVFITS has to give what pyuvdata reads, and what is in the Measurement Set of the same observation."""
 
+import io
+
 import astropy.io.fits as fits
 import numpy as np
 import pytest
@@ -48,40 +50,30 @@ def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas
     first, second = RANDOM.choice(numbers, rows), RANDOM.choice(numbers, rows)
     data = RANDOM.normal(size=(rows, 1, 1, bands, channels, 2, 3)).astype(">f4")
     pairs = 256 * first + second if numbers.max() < 256 else 2048 * first + second + 65536
+    # Each parameter with its scale and its zero.
     parameters = {
-        "UU---SIN": RANDOM.normal(size=rows),
-        "VV---SIN": RANDOM.normal(size=rows),
-        "WW---SIN": RANDOM.normal(size=rows),
-        "BASELINE": pairs,
-        "DATE": np.full(rows, 0.25),
-        "SOURCE": RANDOM.choice([7, 3], rows),
-        "FREQSEL": RANDOM.integers(1, setups + 1, rows),
-        "INTTIM": np.full(rows, 2.0),
-        "_DATE": RANDOM.random(rows) / 4,
+        "UU---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
+        "VV---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
+        "WW---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
+        "BASELINE": (pairs, 1, 0),
+        "DATE": (np.full(rows, 0.25), 1, 2459000.5),
+        "SOURCE": (RANDOM.choice([7, 3], rows), 1, 0),
+        "FREQSEL": (RANDOM.integers(1, setups + 1, rows), 1, 0),
+        "INTTIM": (np.full(rows, 2.0), 1, 0),
+        "_DATE": (RANDOM.random(rows) / 4, 1, 0),
     }
-    zeros = [0.0] * 9
-    zeros[4] = 2459000.5
-    scales = [1e-9] * 3 + [1.0] * 6
-    group = fits.GroupData(
-        data,
-        parnames=list(parameters),
-        pardata=list(parameters.values()),
-        bitpix=-32,
-        parbscales=scales,
-        parbzeros=zeros,
-    )
-    main = fits.GroupsHDU(group)
-    axes = [
-        ("COMPLEX", 1, 1, 1),
-        ("STOKES", -5, -1, 1),
-        ("FREQ", 1.4e9, 1e6, 3),
-        ("IF", 1, 1, 1),
-        ("RA", 0, 1, 1),
-        ("DEC", 0, 1, 1),
-    ]
-    for i, (name, value, width, reference) in enumerate(axes, 2):
-        main.header.update({f"CTYPE{i}": name, f"CRVAL{i}": value, f"CDELT{i}": width, f"CRPIX{i}": reference})
-    main.header.update({"TELESCOP": "It's a test", "EPOCH": 2000.0} | options)
+    axes = {"COMPLEX": (1, 1, 1), "STOKES": (-5, -1, 1), "FREQ": (1.4e9, 1e6, 3), "IF": (1, 1, 1)}
+    axes |= {"RA": (0, 1, 1), "DEC": (0, 1, 1)}
+    header = fits.Header({"SIMPLE": True, "BITPIX": -32, "NAXIS": 7, "NAXIS1": 0})
+    header.update({f"NAXIS{i}": length for i, length in enumerate(data.shape[:0:-1], 2)})
+    header.update({"EXTEND": True, "GROUPS": True, "PCOUNT": len(parameters), "GCOUNT": rows})
+    for i, (name, (value, width, reference)) in enumerate(axes.items(), 2):
+        header.update({f"CTYPE{i}": name, f"CRVAL{i}": value, f"CDELT{i}": width, f"CRPIX{i}": reference})
+    for i, (name, (_, scale, zero)) in enumerate(parameters.items(), 1):
+        header.update({f"PTYPE{i}": name, f"PSCAL{i}": scale, f"PZERO{i}": zero})
+    header.update({"TELESCOP": "It's a test", "EPOCH": 2000.0} | options)
+    stored = np.stack([value for value, *_ in parameters.values()], 1).astype(">f4")
+    groups = np.concatenate([stored, data.reshape(rows, -1)], 1).astype(">f4").tobytes()
     antenna = fits.BinTableHDU.from_columns(
         [
             fits.Column("ANNAME", "8A", array=[f"A{number}" for number in numbers]),
@@ -110,8 +102,14 @@ def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas
         ],
         name="AIPS SU",
     )
-    fits.HDUList([main, antenna, frequency, source]).writeto(path)
-    return data, parameters, numbers
+    tables = io.BytesIO()
+    fits.HDUList([fits.PrimaryHDU(), antenna, frequency, source]).writeto(tables)
+    # astropy writes random groups in a way of its own, so only the tables are from there.
+    path.write_bytes(header.tostring().encode() + groups + bytes(-len(groups) % 2880) + tables.getvalue()[2880:])
+    values = {
+        name: zero + scale * stored[:, i].astype("f8") for i, (name, (_, scale, zero)) in enumerate(parameters.items())
+    }
+    return data, values, numbers
 
 
 @pytest.mark.parametrize("antennas", [6, 300])
@@ -135,7 +133,9 @@ def test_everything(tmp_path, antennas):
         first, second = divmod(pairs, 256) if antennas < 256 else divmod(pairs - 65536, 2048)
         np.testing.assert_array_equal(numbers[found["antenna1"]], first)
         np.testing.assert_array_equal(numbers[found["antenna2"]], second)
-        times = (59000.25 + parameters["_DATE"][rows].astype("f4").astype("f8")) * 86400
+        uvw = np.stack([parameters[f"{name}---SIN"][rows] for name in ("UU", "VV", "WW")], 1) * 299792458.0
+        np.testing.assert_allclose(found["uvw"], uvw, rtol=1e-12)
+        times = (parameters["DATE"][rows] - 2400000.5 + parameters["_DATE"][rows]) * 86400
         np.testing.assert_allclose(found["time"], times, rtol=0, atol=1e-6)
         assert (found["integration_time"] == 2).all()
         assert_same_sections(part)
