@@ -8,7 +8,7 @@ use casatable::{Rows, Span};
 
 use crate::convert::convert;
 use crate::error::{argument, unsupported};
-use crate::{ms2, ms4, uvfits};
+use crate::{ms2, ms4, uvfits, uvh5};
 
 /// A file with visibilities, or a folder of files.
 pub struct Observation {
@@ -41,6 +41,17 @@ pub struct Field {
     pub direction: [f64; 2],
     /// What the angles are, such as `ICRS` or `J2000`.
     pub frame: String,
+}
+
+/// The name that casacore has for a frame. Others call J2000 the frame FK5 at the epoch 2000.
+pub(crate) fn frame(name: &str, epoch: Option<f64>) -> String {
+    match (name.to_uppercase().as_str(), epoch) {
+        ("FK5", None | Some(2000.0)) => "J2000".to_owned(),
+        ("FK4", None | Some(1950.0)) => "B1950".to_owned(),
+        (name @ ("FK4" | "FK5"), Some(epoch)) => format!("{name} at {epoch}"),
+        ("ALTAZ", _) => "AZEL".to_owned(),
+        (name, _) => name.to_owned(),
+    }
 }
 
 /// Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time.
@@ -126,6 +137,9 @@ impl Observation {
         }
         if start.starts_with(b"SIMPLE  =") {
             return uvfits::open(path);
+        }
+        if start.starts_with(b"\x89HDF\r\n\x1a\n") {
+            return uvh5::open(path);
         }
         Err(unsupported!(
             "{}: this is no format of visibilities that we know",

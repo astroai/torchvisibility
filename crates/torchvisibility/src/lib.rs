@@ -12,6 +12,7 @@ mod observation;
 #[cfg(feature = "python")]
 pub mod python;
 mod uvfits;
+mod uvh5;
 
 pub use casatable::{Rows, Span};
 pub use observation::{Antennas, Field, Observation, Part, Quantity, Selection};

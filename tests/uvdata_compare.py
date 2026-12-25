@@ -14,15 +14,12 @@ def read(path, **options):
     data = UVData()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        data.read(path, run_check=False, fix_old_proj=False, **options)
+        data.read(str(path), run_check=False, fix_old_proj=False, **options)
     return data
 
 
-def assert_same_observation(path, is_turned=True, **options):
-    """pyuvdata counts baselines from the first antenna to the second, and we do it the other way round, like CASA.
-
-    `is_turned` says whether it has changed the signs that are in the file to get there.
-    """
+def assert_same_observation(path, **options):
+    """pyuvdata counts baselines from the first antenna to the second, and we do it the other way round, like CASA."""
     ours, theirs = tv.open(path, library="numpy"), read(path, **options)
     telescope = theirs.telescope
     centre = np.array([telescope.location.geocentric[i].to_value("m") for i in range(3)])

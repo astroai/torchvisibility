@@ -113,7 +113,7 @@ fn positions(table: &Table) -> Result<Vec<f64>> {
 
 fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
     let frame = |epoch: Option<f64>| match (main.text("RADESYS"), epoch) {
-        (Some(frame), _) => frame.to_uppercase(),
+        (Some(name), epoch) => crate::observation::frame(name, epoch),
         (None, Some(1950.0)) => "B1950".to_owned(),
         (None, Some(2000.0)) => "J2000".to_owned(),
         // This is what the FITS standard says about files that do not say anything.
@@ -207,7 +207,7 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
     Ok(parts)
 }
 
-fn polarization(code: f64) -> Result<String> {
+pub fn polarization(code: f64) -> Result<String> {
     const NAMES: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
     let place = match code as i64 {
         code @ 1..=4 => code - 1,

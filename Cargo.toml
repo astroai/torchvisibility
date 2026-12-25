@@ -9,8 +9,10 @@ rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
-# The foundation that all formats share. A copy of github.com/astroai/bolide has to lie next to this folder.
-bolide-base = { path = "../bolide/crates/bolide-base" }
+# Both are repositories of their own, and copies of them have to lie next to this folder: the branch `base` of
+# github.com/astroai/bolide under the name `base`, and torchhdf5.
+bolide-base = { path = "../base/crates/bolide-base" }
+torchhdf5 = { path = "../torchhdf5" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }

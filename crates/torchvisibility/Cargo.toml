@@ -16,6 +16,7 @@ python = ["dep:pyo3", "bolide-base/python"]
 [dependencies]
 bolide-base.workspace = true
 casatable.workspace = true
+torchhdf5.workspace = true
 zarray.workspace = true
 pyo3 = { workspace = true, optional = true }
 

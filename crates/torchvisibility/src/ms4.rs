@@ -16,7 +16,7 @@ use zarray::{Array, Group, Map, Span, Value};
 
 use crate::convert::span;
 use crate::error::{damaged, unsupported};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frame};
 
 /// Seconds from the Modified Julian Date 0 to the beginning of 1970.
 const UNIX: f64 = 40587.0 * 86400.0;
@@ -301,12 +301,7 @@ fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, 
             directions.len()
         ));
     }
-    // The names that casacore has for the common ones.
-    let frame = match text(&center.attributes, "frame").unwrap_or_default().to_uppercase() {
-        frame if frame == "FK5" => "J2000".to_owned(),
-        frame if frame == "FK4" => "B1950".to_owned(),
-        frame => frame,
-    };
+    let frame = frame(text(&center.attributes, "frame").unwrap_or_default(), None);
     // Something that moves has a direction for each time. As in version 2, the first of them is the one of the field.
     let mut places = HashMap::new();
     for (i, name) in names.iter().enumerate() {

@@ -9,7 +9,7 @@ def open(path, library="torch"):
     """Open visibilities in any format that this library knows.
 
     Args:
-        path: a Measurement Set, or a file in UVFITS or UVH5.
+        path: a Measurement Set of version 2 or 4, or a file in UVFITS or UVH5.
         library: whose tensors to return: torch, jax or numpy, or None for arrays that any of them takes over.
     """
     return Observation(path, library)
