@@ -508,7 +508,7 @@ impl Window {
                         count: 3,
                     };
                     small(&common.uvw, DType::Float64, vec![rows.clone(), all], out)?;
-                    each(out, |metres| 0.0 - metres);
+                    each(out, |metres: f64| -metres);
                 }
                 Quantity::Time => {
                     small(&common.time, DType::Float64, vec![rows.clone()], out)?;
