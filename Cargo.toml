@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/casatable"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+# The foundation that all formats share. A copy of github.com/astroai/bolide has to lie next to this folder.
+bolide-base = { path = "../bolide/crates/bolide-base" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Fast enough for the tests on real files, with every check for overflows.
+[profile.dev]
+opt-level = 1

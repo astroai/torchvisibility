@@ -1,0 +1,255 @@
+# Public files for tests and benchmarks. `python tools/corpus.py` fetches them and checks each SHA-256.
+# Made by tools/make_corpus.py from the manifest at https://downloadnrao.org/file.download.json, which toolviper uses.
+
+[[file]]
+name = "ea25_cal_small_before_fixed.split.ms"
+url = "https://downloadnrao.org/astrohack/ea25_cal_small_before_fixed.split.ms.zip"
+sha256 = "fb5bbe77fb993656f04230236fadb7b47e10a4dd7802bd3012b5eecbec73799c"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "kband_beamcut_small.ms"
+url = "https://downloadnrao.org/astrohack/kband_beamcut_small.ms.zip"
+sha256 = "50886624425b078c2bf79a38e777623005c4620494ff3fe451ec06b0eb3560a1"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "ea25_cal_small_after_fixed.split.ms"
+url = "https://downloadnrao.org/astrohack/ea25_cal_small_after_fixed.split.ms.zip"
+sha256 = "ab5bb57344b805d6253a3b3a6ff9b5fe2dd237988e9b313fef6f6bc2895cf383"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "J1924-2914.ms.calibrated.split.SPW3"
+url = "https://downloadnrao.org/astrohack/J1924-2914.ms.calibrated.split.SPW3.zip"
+sha256 = "374a0ab60d3a9f0ade9f7b16795f163b88acfcf22b4bd7ac096742c7476ab807"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "locit-input-pha.cal"
+url = "https://downloadnrao.org/astrohack/locit-input-pha.cal.zip"
+sha256 = "a487a40eba5a824b7886d803b8d0e25e591ff23bc1c406882cac6b4e2c7faed5"
+telescope = "VLA"
+kind = "table"
+
+[[file]]
+name = "AA2-Mid-sim_00000.ms"
+url = "https://downloadnrao.org/radps/measurement_set/AA2-Mid-sim_00000.ms.zip"
+sha256 = "502496ba83130d18a59433083538861bd47b2aaa2a03eea44d8a9e32f9b82955"
+telescope = "SKA Mid"
+kind = "ms2"
+
+[[file]]
+name = "Antennae_North.cal.lsrk.ms"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_North.cal.lsrk.ms.zip"
+sha256 = "74eafb95e441029dec2977ff221377c290779a8acd4470b153192d906192cd87"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "Antennae_North.cal.lsrk.split.ms"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_North.cal.lsrk.split.ms.zip"
+sha256 = "a8cb7c68df375e19e59127e348568f2dfc031fbc3c47b947c3c4ce74d42deeae"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "small_lofar.ms"
+url = "https://downloadnrao.org/radps/measurement_set/small_lofar.ms.zip"
+sha256 = "8b670bfc6721d9e1203bec3824e6935030858b98524174c0bd7a543be8bfdfc9"
+telescope = "LOFAR"
+kind = "ms2"
+
+[[file]]
+name = "small_meerkat.ms"
+url = "https://downloadnrao.org/radps/measurement_set/small_meerkat.ms.zip"
+sha256 = "58f1592147c182307a00acc6249363aad034e2734e959852e74f92710b02ed41"
+telescope = "MeerKAT"
+kind = "ms2"
+
+[[file]]
+name = "global_vlbi_gg084b_reduced.ms"
+url = "https://downloadnrao.org/radps/measurement_set/global_vlbi_gg084b_reduced.ms.zip"
+sha256 = "05dc4fc26cf559fead6e934e65a8bacf914b2333b62a9d7756037a7e7c0663ce"
+telescope = "GLOBAL VLBI"
+kind = "ms2"
+
+[[file]]
+name = "VLBA_TL016B_split_lsrk.ms"
+url = "https://downloadnrao.org/radps/measurement_set/VLBA_TL016B_split_lsrk.ms.zip"
+sha256 = "d13464e935c66b14bc15c4c80e5e1a773a49fca98db5c7fb759e599866b01d05"
+telescope = "VLBA"
+kind = "ms2"
+
+[[file]]
+name = "ngEHT_E17A10.0.bin0000.source0000_split_lsrk.ms"
+url = "https://downloadnrao.org/radps/measurement_set/ngEHT_E17A10.0.bin0000.source0000_split_lsrk.ms.zip"
+sha256 = "16e565576dad0f3da23094bdc6bb174f80bb8aa4b8b4bfa38e70a28631b6590b"
+telescope = "ngEHT"
+kind = "ms2"
+
+[[file]]
+name = "venus_ephem_test.ms"
+url = "https://downloadnrao.org/radps/measurement_set/venus_ephem_test.ms.zip"
+sha256 = "4565aa5a53b22fb962d47afef18901e938cd546a52d905a252a1a8f4126a0b61"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "sdimaging.ms"
+url = "https://downloadnrao.org/radps/measurement_set/sdimaging.ms.zip"
+sha256 = "0b79fb5006adc5536b4a43fea3ebb137a33a0192eaddfc489f7712f76d056160"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "ALMA_uid___A002_X1003af4_X75a3.split.avg.ms"
+url = "https://downloadnrao.org/radps/measurement_set/ALMA_uid___A002_X1003af4_X75a3.split.avg.ms.zip"
+sha256 = "a5c7f9c934a8957e9c246c34cc89520de027a646f5320ddd44f19b1b15d3d2b4"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "VLASS3.2.sb45755730.eb46170641.60480.16266136574.split.v6.ms"
+url = "https://downloadnrao.org/radps/measurement_set/VLASS3.2.sb45755730.eb46170641.60480.16266136574.split.v6.ms.zip"
+sha256 = "58ba68727bea5ac7f3502095db8a00d67e813818df99188e7a7cf9e2689f7a0f"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "Antennae_fld1_casa_lsrk.ps.zarr"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_fld1_casa_lsrk.ps.zarr.zip"
+sha256 = "3a95dc466278924d2a9e9650710dd30be4441fc98f4000eaf5b988899a545dd7"
+telescope = "ALMA"
+kind = "ms4"
+
+[[file]]
+name = "Antennae_fld1_topo.ps.zarr"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_fld1_topo.ps.zarr.zip"
+sha256 = "aaa9be65a1d6d9c98e5a1515cd583dfcedd6c769388d95627517beefb51c4102"
+telescope = "ALMA"
+kind = "ms4"
+
+[[file]]
+name = "Antennae_North.cal.lsrk.split.ps.zarr"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_North.cal.lsrk.split.ps.zarr.zip"
+sha256 = "2f2d4e3685a51e8990d8e55b0b2703e3b9c67ae8a0110be5c091e5559002b75c"
+telescope = "ALMA"
+kind = "ms4"
+
+[[file]]
+name = "Antennae_North.cal.lsrk.ps.zarr"
+url = "https://downloadnrao.org/radps/measurement_set/Antennae_North.cal.lsrk.ps.zarr.zip"
+sha256 = "f7cbddfbe0d45c0d7f0002397ac8f00a49266c9c7563ab6f23fbb749f87cbd77"
+telescope = "ALMA"
+kind = "ms4"
+
+[[file]]
+name = "ska_low_sim_18s.ms"
+url = "https://downloadnrao.org/radps/measurement_set/ska_low_sim_18s.ms.zip"
+sha256 = "016f3c3acbbd852c423256dac94122368ab49ee27338eeb4f577a0b0850c2512"
+telescope = "SKA Low"
+kind = "ms2"
+
+[[file]]
+name = "VLBA_TL016B_split.ms"
+url = "https://downloadnrao.org/radps/measurement_set/VLBA_TL016B_split.ms.zip"
+sha256 = "872a2cb77ddf3def30097625d4bb6229444c7d3515031bb84593298b76160c2d"
+telescope = "VLBA"
+kind = "ms2"
+
+[[file]]
+name = "ngEHT_E17A10.0.bin0000.source0000_split.ms"
+url = "https://downloadnrao.org/radps/measurement_set/ngEHT_E17A10.0.bin0000.source0000_split.ms.zip"
+sha256 = "6bb805af31c009b72fe677b828a8a643af5cd42252cd4d1a6a4b05c1861d9d08"
+telescope = "ngEHT"
+kind = "ms2"
+
+[[file]]
+name = "uid___A002_X1015532_X1926f.small.ms"
+url = "https://downloadnrao.org/radps/measurement_set/uid___A002_X1015532_X1926f.small.ms.zip"
+sha256 = "cfff8d2f1fef77c2f64656f6daa4c02a9fd9dfd49d06d6c3feaf3cc2ef0bf257"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "uid___A002_Xae00c5_X2e6b.small.ms"
+url = "https://downloadnrao.org/radps/measurement_set/uid___A002_Xae00c5_X2e6b.small.ms.zip"
+sha256 = "ddc97db5ff32bb2b75ec5ebe51bc75433a5618b486c41eeac92f66e162b57f19"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "uid___A002_Xced5df_Xf9d9.small.ms"
+url = "https://downloadnrao.org/radps/measurement_set/uid___A002_Xced5df_Xf9d9.small.ms.zip"
+sha256 = "a8d16e405cbeab52e886abc51988208ab36fa94d1655f2610973a157628b7f26"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "uid___A002_Xe3a5fd_Xe38e.small.ms"
+url = "https://downloadnrao.org/radps/measurement_set/uid___A002_Xe3a5fd_Xe38e.small.ms.zip"
+sha256 = "71ba615b816f048493641159714fb5507e6fd460edb78dfffe2c70ca05187bea"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "SNR_G55_10s.split.ms"
+url = "https://downloadnrao.org/radps/measurement_set/SNR_G55_10s.split.ms.zip"
+sha256 = "95c40240c93b1c7122bd5f3f4adf03c2d440bfc69055fd25cd815999c42b0ea4"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "59749_bp_8beams_pattern.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59749_bp_8beams_pattern.ms.zip"
+sha256 = "8cfc4d7c8a6bc41a06e5bde27566435659d7df1aef2bb3663540450b4f0a2d14"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "59750_altaz_2settings.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59750_altaz_2settings.ms.zip"
+sha256 = "d65b5a90e958bc5e6b45cdf0fa53a204a18f5f57ba1c6f2ff5ca71283e8c14f0"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "59754_altaz_2weights_0.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59754_altaz_2weights_0.ms.zip"
+sha256 = "796dbeb8dbd02c132d74c274c8cbb771f6250578a28c0066192cb8d3f01f2544"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "59754_altaz_2weights_15.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59754_altaz_2weights_15.ms.zip"
+sha256 = "77c8c722b69f4263dd62dc88b86c5dbad6a39f54f1a7be753871414c81e9aeb8"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "59755_eq_interleave_0.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59755_eq_interleave_0.ms.zip"
+sha256 = "24e4108d5b6b5440250cc9b60784739e6473520ddeb5a9c5033b90f47765f359"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "59755_eq_interleave_15.ms"
+url = "https://downloadnrao.org/radps/measurement_set/59755_eq_interleave_15.ms.zip"
+sha256 = "3b7c15c46bc7bb901b93ff76bace18a70c40d539fd167873e12cbc5b0e555d63"
+telescope = "ASKAP"
+kind = "ms2"
+
+[[file]]
+name = "gmrt.ms"
+url = "https://downloadnrao.org/radps/measurement_set/gmrt.ms.zip"
+sha256 = "aec76670a31ac6579271bf800e3bd4bb3690422c43d72303d3490f61b4833d89"
+telescope = "GMRT"
+kind = "ms2"
+

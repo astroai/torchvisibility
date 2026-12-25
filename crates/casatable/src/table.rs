@@ -1,0 +1,439 @@
+//! Tables: their columns, keywords and rows, whether they are written as such, or are parts of other tables.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use bolide_base::{DType, Result, pool};
+
+use crate::cells::{Rows, Section};
+use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
+use crate::error::{argument, damaged, unsupported};
+use crate::folder::{Directory, Folder};
+use crate::incremental::Incremental;
+use crate::manager::{Context, Lazy, StorageManager};
+use crate::record::{Record, Value};
+use crate::standard::Standard;
+use crate::tiled::Tiled;
+
+/// So many bytes of a result are the work of one thread at a time.
+const PART: usize = 1 << 21;
+/// Tables that refer to each other. No real ones come close.
+const DEEPEST: usize = 20;
+
+/// A table of casacore, open for reading. Any number of threads can use it at the same time.
+#[derive(Clone)]
+pub struct Table(Arc<Inner>);
+
+struct Inner {
+    folder: Arc<dyn Folder>,
+    rows: u64,
+    keywords: Record,
+    columns: Vec<Arc<ColumnDescription>>,
+    content: Content,
+}
+
+enum Content {
+    Plain(Vec<Bound>),
+    /// Some rows of another table. For each column, there is its name over there.
+    Reference {
+        parent: Table,
+        names: Vec<String>,
+        rows: Vec<u64>,
+    },
+    /// Tables in a row, each with its first row.
+    Concatenated {
+        tables: Vec<(u64, Table)>,
+        subtables: Vec<String>,
+    },
+}
+
+/// A storage manager with its columns.
+struct Bound {
+    manager: Manager,
+    context: Context,
+    columns: Vec<Arc<ColumnDescription>>,
+    hypercolumns: Arc<Record>,
+    open: Lazy<Box<dyn StorageManager>>,
+}
+
+impl Bound {
+    fn open(&self) -> Result<Arc<Box<dyn StorageManager>>> {
+        self.open.get(|| {
+            let (context, manager, columns) = (self.context.clone(), &self.manager, &self.columns);
+            Ok(match manager.kind.as_str() {
+                "StandardStMan" => Box::new(Standard::open(context, manager, columns)?),
+                "IncrementalStMan" => Box::new(Incremental::open(context, manager, columns)?),
+                "TiledShapeStMan" | "TiledColumnStMan" | "TiledCellStMan" => {
+                    Box::new(Tiled::open(context, manager, columns, &self.hypercolumns)?)
+                }
+                kind => {
+                    return Err(unsupported!(
+                        "it is written with {kind}, which this version does not read"
+                    ));
+                }
+            })
+        })
+    }
+}
+
+impl Table {
+    /// Open the table in a folder.
+    pub fn open(path: impl AsRef<Path>) -> Result<Table> {
+        Table::open_in(Arc::new(Directory::new(path.as_ref())))
+    }
+
+    pub fn open_in(folder: Arc<dyn Folder>) -> Result<Table> {
+        Table::open_at_depth(folder, 0)
+    }
+
+    fn open_at_depth(folder: Arc<dyn Folder>, depth: usize) -> Result<Table> {
+        if depth > DEEPEST {
+            return Err(damaged!(
+                "{}: more than {DEEPEST} tables refer to each other",
+                folder.path().display()
+            ));
+        }
+        let place = folder.path().join("table.dat");
+        let file = TableFile::read(&folder.read("table.dat")?).map_err(|error| error.at(place.display()))?;
+        let inner = match file {
+            TableFile::Plain(plain) => Table::plain(folder, plain)?,
+            TableFile::Reference(reference) => {
+                let parent = Table::open_at_depth(folder.other(&reference.parent)?, depth + 1)?;
+                Rows::List((&reference.rows).into())
+                    .check(parent.rows())
+                    .map_err(|error| error.at(place.display()))?;
+                let (mut columns, mut names) = (Vec::new(), Vec::new());
+                for (name, there) in reference.names {
+                    let description = parent.column(&there)?.description().clone();
+                    columns.push(Arc::new(ColumnDescription { name, ..description }));
+                    names.push(there);
+                }
+                let (rows, keywords) = (reference.rows.len() as u64, parent.keywords().clone());
+                let content = Content::Reference {
+                    parent,
+                    names,
+                    rows: reference.rows,
+                };
+                Inner {
+                    folder,
+                    rows,
+                    keywords,
+                    columns,
+                    content,
+                }
+            }
+            TableFile::Concatenated(names, subtables) => {
+                let (mut tables, mut rows) = (Vec::new(), 0);
+                for name in names {
+                    let table = Table::open_at_depth(folder.other(&name)?, depth + 1)?;
+                    tables.push((rows, table.clone()));
+                    rows += table.rows();
+                }
+                let first = &tables
+                    .first()
+                    .ok_or_else(|| damaged!("{}: there are no tables", place.display()))?
+                    .1;
+                let (keywords, columns) = (first.keywords().clone(), first.0.columns.clone());
+                Inner {
+                    folder,
+                    rows,
+                    keywords,
+                    columns,
+                    content: Content::Concatenated { tables, subtables },
+                }
+            }
+        };
+        Ok(Table(Arc::new(inner)))
+    }
+
+    fn plain(folder: Arc<dyn Folder>, plain: Plain) -> Result<Inner> {
+        // Without the file, or if it says nothing, table.dat is right.
+        let rows = folder
+            .read("table.lock")
+            .ok()
+            .and_then(|lock| rows_in_lock(&lock))
+            .unwrap_or(plain.rows);
+        let hypercolumns = Arc::new(plain.hypercolumns);
+        let bind = |manager: Manager| Bound {
+            context: Context {
+                folder: folder.clone(),
+                number: manager.number,
+                is_big: plain.is_big
+            },
+            columns: manager
+                .columns
+                .iter()
+                .map(|&column| plain.columns[column].clone())
+                .collect(),
+            hypercolumns: hypercolumns.clone(),
+            open: Lazy::default(),
+            manager,
+        };
+        let content = Content::Plain(plain.managers.into_iter().map(bind).collect());
+        Ok(Inner {
+            keywords: plain.keywords,
+            columns: plain.columns,
+            rows,
+            content,
+            folder: folder.clone(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.folder.path()
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.0.rows
+    }
+
+    pub fn keywords(&self) -> &Record {
+        &self.0.keywords
+    }
+
+    pub fn columns(&self) -> impl Iterator<Item = &ColumnDescription> {
+        self.0.columns.iter().map(|column| &**column)
+    }
+
+    pub fn column(&self, name: &str) -> Result<Column> {
+        let number = self.0.columns.iter().position(|column| column.name == name);
+        let number = number.ok_or_else(|| argument!("{}: there is no column {name}", self.path().display()))?;
+        Ok(Column {
+            table: self.clone(),
+            number,
+        })
+    }
+
+    pub fn has_column(&self, name: &str) -> bool {
+        self.0.columns.iter().any(|column| column.name == name)
+    }
+
+    /// Open the table that a keyword of this one names, such as `ANTENNA`.
+    pub fn subtable(&self, name: &str) -> Result<Table> {
+        match &self.0.content {
+            Content::Plain(_) => match self.keywords().get(name) {
+                Some(Value::Table(there)) => Table::open_in(self.0.folder.other(there)?),
+                _ => Err(argument!("{}: there is no subtable {name}", self.path().display())),
+            },
+            Content::Reference { parent, .. } => parent.subtable(name),
+            Content::Concatenated { tables, subtables } if !subtables.iter().any(|other| other == name) => {
+                tables[0].1.subtable(name)
+            }
+            Content::Concatenated { tables, .. } => {
+                let (mut parts, mut rows) = (Vec::new(), 0);
+                for (_, table) in tables {
+                    let table = table.subtable(name)?;
+                    parts.push((rows, table.clone()));
+                    rows += table.rows();
+                }
+                let (folder, keywords) = (parts[0].1.0.folder.clone(), parts[0].1.keywords().clone());
+                let columns = parts[0].1.0.columns.clone();
+                let content = Content::Concatenated {
+                    tables: parts,
+                    subtables: Vec::new(),
+                };
+                Ok(Table(Arc::new(Inner {
+                    folder,
+                    rows,
+                    keywords,
+                    columns,
+                    content,
+                })))
+            }
+        }
+    }
+
+    /// The names of the subtables.
+    pub fn subtables(&self) -> impl Iterator<Item = &str> {
+        let fields = self.keywords().fields.iter();
+        fields
+            .filter(|field| matches!(field.1, Value::Table(_)))
+            .map(|field| field.0.as_str())
+    }
+}
+
+/// A column of a table.
+#[derive(Clone)]
+pub struct Column {
+    table: Table,
+    number: usize,
+}
+
+impl Column {
+    pub fn description(&self) -> &ColumnDescription {
+        &self.table.0.columns[self.number]
+    }
+
+    /// The type of the numbers. Strings have none.
+    pub fn dtype(&self) -> Result<DType> {
+        let dtype = self.description().dtype;
+        dtype
+            .dtype()
+            .ok_or_else(|| self.explain(unsupported!("tensors cannot have the type {dtype:?}")))
+    }
+
+    fn explain(&self, error: bolide_base::Error) -> bolide_base::Error {
+        error.at(format_args!(
+            "{}, column {}",
+            self.table.path().display(),
+            self.description().name
+        ))
+    }
+
+    /// The storage manager of a column, and the place of the column there.
+    fn bound(&self) -> Result<(Arc<Box<dyn StorageManager>>, usize)> {
+        let Content::Plain(managers) = &self.table.0.content else {
+            unreachable!("other tables have no managers")
+        };
+        for bound in managers {
+            if let Some(place) = bound.manager.columns.iter().position(|&column| column == self.number) {
+                return Ok((bound.open()?, place));
+            }
+        }
+        Err(damaged!("it has no storage manager"))
+    }
+
+    /// The storage manager that has the values, such as `TiledShapeStMan`.
+    pub fn manager(&self) -> Option<&str> {
+        let Content::Plain(managers) = &self.table.0.content else {
+            return None;
+        };
+        let bound = managers
+            .iter()
+            .find(|bound| bound.manager.columns.contains(&self.number));
+        bound.map(|bound| bound.manager.kind.as_str())
+    }
+
+    /// The shape of the cell in a row, with the slowest axis first. A scalar has no axes. Without a shape, nobody wrote
+    /// the cell.
+    pub fn shape(&self, row: u64) -> Result<Option<Vec<usize>>> {
+        if !self.description().is_array {
+            return Ok(Some(Vec::new()));
+        }
+        self.follow(row, &|column, row| {
+            let (manager, place) = column.bound()?;
+            manager.shape(place, row)
+        })
+    }
+
+    /// Do something with a row in the table that really has it.
+    fn follow<T>(&self, row: u64, work: &dyn Fn(&Column, u64) -> Result<T>) -> Result<T> {
+        Rows::Range(row..row.saturating_add(1))
+            .check(self.table.rows())
+            .map_err(|error| self.explain(error))?;
+        match &self.table.0.content {
+            Content::Plain(_) => work(self, row).map_err(|error| self.explain(error)),
+            Content::Reference { parent, names, rows } => {
+                parent.column(&names[self.number])?.follow(rows[row as usize], work)
+            }
+            Content::Concatenated { tables, .. } => {
+                let (first, table) = &tables[tables.partition_point(|(first, _)| *first <= row) - 1];
+                table.column(&self.description().name)?.follow(row - first, work)
+            }
+        }
+    }
+
+    /// Read a section of the cell in each of these rows into `out`, which has room for exactly that. The rows come
+    /// first, and then the axes of the section.
+    pub fn read(&self, rows: &Rows, section: &Section, out: &mut [u8], threads: usize) -> Result<()> {
+        rows.check(self.table.rows()).map_err(|error| self.explain(error))?;
+        let size = self.dtype()?.size();
+        let row_bytes = section.len() * size;
+        if out.len() != row_bytes * rows.len() {
+            return Err(argument!(
+                "{} bytes do not fit into {}",
+                row_bytes * rows.len(),
+                out.len()
+            ));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        if threads < 2 || out.len() < 2 * PART {
+            return self.read_part(rows, section, out);
+        }
+        // Every thread fills its own rows. When there are too few of them, it fills a range of the first axis.
+        if rows.len() < threads && section.spans.first().is_some_and(|first| first.count >= threads) {
+            let (first, n) = (section.spans[0].count, rows.len());
+            let step = (first * n * PART).div_ceil(out.len()).clamp(1, first);
+            let bytes = row_bytes / first;
+            let mut parts = Vec::new();
+            for (row, out) in out.chunks_mut(row_bytes).enumerate() {
+                for (i, out) in out.chunks_mut(step * bytes).enumerate() {
+                    parts.push((row, i * step..i * step + out.len() / bytes, out));
+                }
+            }
+            return pool::run_each(parts, threads, |(row, part, out)| {
+                self.read_part(&rows.part(row..row + 1), &section.part(part), out)
+            });
+        }
+        // It is faster when threads do not share a tile.
+        let together = usize::try_from(self.rows_together()?).unwrap_or(usize::MAX);
+        let mut step = (PART / row_bytes).max(1);
+        if together <= step {
+            step -= step % together;
+        }
+        let parts = out.chunks_mut(step * row_bytes).enumerate().collect();
+        pool::run_each(parts, threads, |(i, out): (usize, &mut [u8])| {
+            self.read_part(&rows.part(i * step..i * step + out.len() / row_bytes), section, out)
+        })
+    }
+
+    fn rows_together(&self) -> Result<u64> {
+        match &self.table.0.content {
+            Content::Plain(_) => {
+                let (manager, place) = self.bound().map_err(|error| self.explain(error))?;
+                Ok(manager.rows_together(place).max(1))
+            }
+            _ => Ok(1),
+        }
+    }
+
+    fn read_part(&self, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+        match &self.table.0.content {
+            Content::Plain(_) => {
+                let mut read = || {
+                    let (manager, place) = self.bound()?;
+                    manager.read(place, rows, section, out)
+                };
+                read().map_err(|error| self.explain(error))
+            }
+            Content::Reference {
+                parent,
+                names,
+                rows: there,
+            } => {
+                let rows: Vec<u64> = (0..rows.len()).map(|i| there[rows.get(i) as usize]).collect();
+                parent
+                    .column(&names[self.number])?
+                    .read_part(&Rows::List(rows.into()), section, out)
+            }
+            Content::Concatenated { tables, .. } => {
+                let row_bytes = out.len() / rows.len();
+                let (mut done, name) = (0, &self.description().name);
+                while done < rows.len() {
+                    let i = tables.partition_point(|(first, _)| *first <= rows.get(done)) - 1;
+                    let (first, table) = &tables[i];
+                    let inside = |i: &usize| (*first..first + table.rows()).contains(&rows.get(*i));
+                    let there: Vec<u64> = (done..rows.len())
+                        .take_while(inside)
+                        .map(|i| rows.get(i) - first)
+                        .collect();
+                    let n = there.len();
+                    let out = &mut out[done * row_bytes..(done + n) * row_bytes];
+                    table.column(name)?.read_part(&Rows::List(there.into()), section, out)?;
+                    done += n;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The strings in the cell of a row. A scalar gives one.
+    pub fn strings(&self, row: u64) -> Result<Vec<String>> {
+        self.follow(row, &|column, row| {
+            let (manager, place) = column.bound()?;
+            manager.strings(place, row)
+        })
+    }
+}

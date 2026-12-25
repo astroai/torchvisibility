@@ -1,0 +1,13 @@
+[package]
+name = "casatable"
+description = "Reads the tables of casacore, such as Measurement Sets, CASA images and calibration tables, in pure Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bolide-base.workspace = true
+
+[lints]
+workspace = true

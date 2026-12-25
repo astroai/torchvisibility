@@ -1,0 +1,79 @@
+//! What a table needs from a storage manager, the part of casacore that decides how columns are written.
+
+use std::sync::{Arc, Mutex};
+
+use bolide_base::{Error, Result};
+
+use crate::cells::{Rows, Section};
+use crate::error::{argument, unsupported};
+use crate::folder::Folder;
+use crate::gather::Encoding;
+use crate::record::DataType;
+
+/// Reads the columns of one storage manager. Columns are counted within it.
+pub(crate) trait StorageManager: Send + Sync {
+    /// The shape of the cell in a row, or nothing where nobody wrote one. Only columns of arrays are asked.
+    fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
+
+    /// Write a section of every cell to `out`, which has room for exactly that. All cells need the shape that the
+    /// section is about. A scalar is a cell without axes.
+    fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()>;
+
+    /// The strings of one cell.
+    fn strings(&self, column: usize, row: u64) -> Result<Vec<String>>;
+
+    /// So many rows are written next to each other. Threads should not share them.
+    fn rows_together(&self, column: usize) -> u64;
+}
+
+/// Where a storage manager has its files.
+#[derive(Clone)]
+pub(crate) struct Context {
+    pub folder: Arc<dyn Folder>,
+    pub number: u32,
+    pub is_big: bool,
+}
+
+impl Context {
+    pub fn file(&self, suffix: &str) -> String {
+        format!("table.f{}{suffix}", self.number)
+    }
+}
+
+/// How numbers are written in a table, whose bytes are in this order.
+pub(crate) fn encoding(dtype: DataType, is_big: bool) -> Result<Encoding> {
+    if dtype == DataType::Bool {
+        return Ok(Encoding::Bits);
+    }
+    let dtype = dtype
+        .dtype()
+        .ok_or_else(|| unsupported!("tensors cannot have the type {dtype:?}"))?;
+    let swapped = (is_big != cfg!(target_endian = "big") && dtype.unit() > 1).then_some(dtype.unit());
+    Ok(Encoding::Plain {
+        size: dtype.size(),
+        swapped,
+    })
+}
+
+pub(crate) fn other_shape(row: u64, found: &[usize], wanted: &[usize]) -> Error {
+    argument!("the cell in row {row} has the shape {found:?}, and not {wanted:?}. Read rows of one shape at a time")
+}
+
+/// Something that is made when it is first needed. A failure is not kept, so that the next one who asks tries again.
+pub(crate) struct Lazy<T>(Mutex<Option<Arc<T>>>);
+
+impl<T> Default for Lazy<T> {
+    fn default() -> Self {
+        Lazy(Mutex::new(None))
+    }
+}
+
+impl<T> Lazy<T> {
+    pub fn get(&self, make: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        let mut value = self.0.lock().unwrap();
+        if let Some(value) = &*value {
+            return Ok(value.clone());
+        }
+        Ok(value.insert(Arc::new(make()?)).clone())
+    }
+}
