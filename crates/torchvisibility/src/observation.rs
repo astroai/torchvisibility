@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Result};
+use bolide_base::{Array, DType, File, Result, Source};
 use casatable::{Rows, Span};
 
 use crate::convert::convert;
 use crate::error::{argument, unsupported};
-use crate::ms2;
+use crate::{ms2, uvfits};
 
 /// A file with visibilities, or a folder of files.
 pub struct Observation {
@@ -114,11 +114,14 @@ impl Observation {
         if path.join("table.dat").exists() {
             return ms2::open(path);
         }
-        if !path.exists() {
-            return Err(bolide_base::Error::Missing(format!(
-                "{}: there is no such file",
-                path.display()
-            )));
+        let mut start = [0; 80];
+        if !path.is_dir() {
+            let file = File::open(path)?;
+            let n = file.size().min(80) as usize;
+            file.read_at(&mut start[..n], 0)?;
+        }
+        if start.starts_with(b"SIMPLE  =") {
+            return uvfits::open(path);
         }
         Err(unsupported!(
             "{}: this is no format of visibilities that we know",

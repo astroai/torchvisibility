@@ -1,0 +1,165 @@
+"""UVFITS has to give what pyuvdata reads, and what is in the Measurement Set of the same observation."""
+
+import astropy.io.fits as fits
+import numpy as np
+import pytest
+import torchvisibility as tv
+from uvdata_compare import assert_same_observation, assert_same_sections
+
+RASG = ["rasg"]
+RANDOM = np.random.default_rng(1)
+
+
+@pytest.mark.parametrize("observation", RASG, indirect=True)
+def test_real_files(observation):
+    files = sorted(observation.rglob("*.uvfits"))
+    assert len(files) == 10
+    for path in files:
+        assert_same_observation(path)
+        for part in tv.open(path).parts:
+            assert_same_sections(part)
+
+
+@pytest.mark.parametrize("observation", ["rasg/visibility_data/VLA"], indirect=True)
+def test_same_as_measurement_set(observation):
+    """CASA has written the same observation in both formats, so both mean the same with their signs."""
+    name = "day2_TDEM0003_10s_norx_1src_1spw"
+    ms, uvfits = (tv.open(observation / f"{name}{ending}", library="numpy") for ending in (".ms", ".uvfits"))
+    np.testing.assert_allclose(ms.field_directions, uvfits.field_directions)
+    (a,), (b,) = ms.parts, uvfits.parts
+    assert ms.field_frames == uvfits.field_frames
+    np.testing.assert_array_equal(a.frequencies, b.frequencies)
+    # The polarizations have another order.
+    order = [b.polarizations.index(name) for name in a.polarizations]
+    first, second = a.read(quantities=a.quantities), b.read(quantities=b.quantities)
+    for quantity in ["vis", "flags", "weights"]:
+        np.testing.assert_array_equal(first[quantity], second[quantity][:, :, order])
+    for quantity in ["uvw", "time"]:
+        np.testing.assert_array_equal(first[quantity], second[quantity])
+    # The lists of antennas differ as well, but not where the antennas are.
+    for quantity in ["antenna1", "antenna2"]:
+        places = ms.antenna_positions[first[quantity]], uvfits.antenna_positions[second[quantity]]
+        np.testing.assert_allclose(*places, atol=1e-6)
+
+
+def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas=6, **options):
+    """A file with everything that the real ones lack: many sources, setups of frequencies and large numbers."""
+    numbers = np.arange(antennas) + first_antenna
+    first, second = RANDOM.choice(numbers, rows), RANDOM.choice(numbers, rows)
+    data = RANDOM.normal(size=(rows, 1, 1, bands, channels, 2, 3)).astype(">f4")
+    pairs = 256 * first + second if numbers.max() < 256 else 2048 * first + second + 65536
+    parameters = {
+        "UU---SIN": RANDOM.normal(size=rows),
+        "VV---SIN": RANDOM.normal(size=rows),
+        "WW---SIN": RANDOM.normal(size=rows),
+        "BASELINE": pairs,
+        "DATE": np.full(rows, 0.25),
+        "SOURCE": RANDOM.choice([7, 3], rows),
+        "FREQSEL": RANDOM.integers(1, setups + 1, rows),
+        "INTTIM": np.full(rows, 2.0),
+        "_DATE": RANDOM.random(rows) / 4,
+    }
+    zeros = [0.0] * 9
+    zeros[4] = 2459000.5
+    scales = [1e-9] * 3 + [1.0] * 6
+    group = fits.GroupData(
+        data,
+        parnames=list(parameters),
+        pardata=list(parameters.values()),
+        bitpix=-32,
+        parbscales=scales,
+        parbzeros=zeros,
+    )
+    main = fits.GroupsHDU(group)
+    axes = [
+        ("COMPLEX", 1, 1, 1),
+        ("STOKES", -5, -1, 1),
+        ("FREQ", 1.4e9, 1e6, 3),
+        ("IF", 1, 1, 1),
+        ("RA", 0, 1, 1),
+        ("DEC", 0, 1, 1),
+    ]
+    for i, (name, value, width, reference) in enumerate(axes, 2):
+        main.header.update({f"CTYPE{i}": name, f"CRVAL{i}": value, f"CDELT{i}": width, f"CRPIX{i}": reference})
+    main.header.update({"TELESCOP": "It's a test", "EPOCH": 2000.0} | options)
+    antenna = fits.BinTableHDU.from_columns(
+        [
+            fits.Column("ANNAME", "8A", array=[f"A{number}" for number in numbers]),
+            fits.Column("STABXYZ", "3D", array=RANDOM.normal(size=(antennas, 3)) * 100),
+            fits.Column("NOSTA", "1J", array=numbers),
+        ],
+        name="AIPS AN",
+    )
+    antenna.header.update({"ARRAYX": 5109342.0, "ARRAYY": 2005241.0, "ARRAYZ": -3239929.0, "TIMSYS": "IAT"})
+    frequency = fits.BinTableHDU.from_columns(
+        [
+            fits.Column("FRQSEL", "1J", array=np.arange(setups) + 1),
+            fits.Column("IF FREQ", f"{bands}D", array=np.arange(setups * bands).reshape(setups, bands) * 1e7),
+            fits.Column("CH WIDTH", f"{bands}E", array=np.full((setups, bands), 1e6)),
+            fits.Column("SIDEBAND", f"{bands}J", array=np.ones((setups, bands))),
+        ],
+        name="AIPS FQ",
+    )
+    source = fits.BinTableHDU.from_columns(
+        [
+            fits.Column("ID. NO.", "1J", array=[3, 7]),
+            fits.Column("SOURCE", "16A", array=["3C286", "Cyg A"]),
+            fits.Column("RAEPO", "1D", array=[202.78, 299.87]),
+            fits.Column("DECEPO", "1D", array=[30.5, 40.7]),
+            fits.Column("EPOCH", "1D", array=[2000.0, 1950.0]),
+        ],
+        name="AIPS SU",
+    )
+    fits.HDUList([main, antenna, frequency, source]).writeto(path)
+    return data, parameters, numbers
+
+
+@pytest.mark.parametrize("antennas", [6, 300])
+def test_everything(tmp_path, antennas):
+    data, parameters, numbers = make(tmp_path / "f", setups=2, antennas=antennas)
+    observation = tv.open(tmp_path / "f", library="numpy")
+    assert observation.telescope == "It's a test" and observation.time_scale == "TAI"
+    assert observation.field_names == ["3C286", "Cyg A"] and observation.field_frames == ["J2000", "B1950"]
+    np.testing.assert_allclose(observation.field_directions, np.radians([[202.78, 30.5], [299.87, 40.7]]))
+    assert len(observation.parts) == 4
+    for i, part in enumerate(observation.parts):
+        rows = parameters["FREQSEL"] == 1 + i // 2
+        np.testing.assert_allclose(part.frequencies, 1.4e9 + i * 1e7 + (np.arange(5) - 2) * 1e6)
+        assert part.polarizations == ["XX", "YY"] and "scan" not in part.quantities
+        found, band = part.read(quantities=part.quantities), data[rows, 0, 0, i % 2]
+        np.testing.assert_array_equal(found["vis"], band[..., 0] + 1j * band[..., 1])
+        np.testing.assert_array_equal(found["flags"], band[..., 2] <= 0)
+        np.testing.assert_array_equal(found["weights"], abs(band[..., 2]))
+        assert found["field"].tolist() == [{3: 0, 7: 1}[number] for number in parameters["SOURCE"][rows].tolist()]
+        pairs = parameters["BASELINE"][rows]
+        first, second = divmod(pairs, 256) if antennas < 256 else divmod(pairs - 65536, 2048)
+        np.testing.assert_array_equal(numbers[found["antenna1"]], first)
+        np.testing.assert_array_equal(numbers[found["antenna2"]], second)
+        times = (59000.25 + parameters["_DATE"][rows].astype("f4").astype("f8")) * 86400
+        np.testing.assert_allclose(found["time"], times, rtol=0, atol=1e-6)
+        assert (found["integration_time"] == 2).all()
+        assert_same_sections(part)
+
+
+@pytest.mark.parametrize("channels", [5, 3000])
+def test_short_and_long_groups(tmp_path, channels):
+    """Rows that are close to each other in the file are read at once, and others one by one."""
+    data, *_ = make(tmp_path / "f", channels=channels)
+    part = tv.open(tmp_path / "f").parts[1]
+    band = data[:, 0, 0, 1]
+    np.testing.assert_array_equal(part.read(library="numpy")["vis"], band[..., 0] + 1j * band[..., 1])
+    assert_same_sections(part)
+
+
+def test_refusals(tmp_path):
+    make(tmp_path / "scaled", BSCALE=2.0)
+    with pytest.raises(NotImplementedError, match="scaled"):
+        tv.open(tmp_path / "scaled")
+    make(tmp_path / "f")
+    whole = (tmp_path / "f").read_bytes()
+    (tmp_path / "short").write_bytes(whole[:9000])
+    with pytest.raises(OSError, match="cut off"):
+        tv.open(tmp_path / "short")
+    fits.PrimaryHDU(np.zeros((4, 4))).writeto(tmp_path / "image")
+    with pytest.raises(NotImplementedError, match="random groups"):
+        tv.open(tmp_path / "image")

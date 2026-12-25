@@ -1,0 +1,616 @@
+//! UVFITS: the random groups of FITS, as [AIPS Memo 117](http://www.aips.nrao.edu/aipsmemo.html) uses them.
+//!
+//! Every group is one row. It starts with some parameters, such as the time and the pair of antennas. Then come its
+//! visibilities, and each of them has three numbers: the real part, the imaginary part and the weight.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use bolide_base::{DType, Error, File, Result, Source, pool};
+use casatable::Rows;
+
+use crate::error::{damaged, unsupported};
+use crate::fits::{Hdu, Table};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+
+const SPEED_OF_LIGHT: f64 = 299_792_458.0;
+/// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
+const MJD: f64 = 2_400_000.5;
+const DAY: f64 = 86400.0;
+/// Bytes of a number, of a visibility with its weight, and of the longest read. Shorter gaps than this are read too.
+const NUMBER: usize = 4;
+const TRIPLE: usize = 3 * NUMBER;
+const LONGEST: usize = 1 << 19;
+const GAP: usize = 1 << 14;
+/// So many bytes of the file are the work of one thread at a time.
+const PART: usize = 1 << 21;
+
+pub fn open(path: &Path) -> Result<Observation> {
+    let file = File::open(path)?;
+    read(path, file).map_err(|error| error.at(path.display()))
+}
+
+fn read(path: &Path, file: File) -> Result<Observation> {
+    let mut hdus = Hdu::all(&file)?.into_iter();
+    let main = hdus.next().filter(|main| main.is_groups().unwrap_or(false));
+    let main = main.ok_or_else(|| unsupported!("this FITS file has no random groups, so it is no UVFITS"))?;
+    let (mut antennas, mut frequencies, mut sources) = (Vec::new(), None, None);
+    for hdu in hdus {
+        match hdu.text("EXTNAME") {
+            Some("AIPS AN") => antennas.push(Table::read(&file, hdu)?),
+            Some("AIPS FQ") => frequencies = Some(Table::read(&file, hdu)?),
+            Some("AIPS SU") => sources = Some(Table::read(&file, hdu)?),
+            _ => {}
+        }
+    }
+    let [table] = &*antennas else {
+        return Err(match antennas.len() {
+            0 => damaged!("there is no table AIPS AN with the antennas"),
+            n => unsupported!("there are {n} arrays of antennas in one file"),
+        });
+    };
+    let groups = Groups::new(file, &main)?;
+    let time_scale = table.header.text("TIMESYS").or(table.header.text("TIMSYS"));
+    let numbers = table.expect("NOSTA", 1)?;
+    let fields = fields(&main, sources.as_ref())?;
+    let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
+    let common = Arc::new(Common {
+        antennas: places(&numbers),
+        sources: match &sources {
+            Some(table) => places(&table.expect("ID. NO.", 1)?),
+            None => HashMap::new(),
+        },
+        groups,
+    });
+    Ok(Observation {
+        path: path.to_owned(),
+        format: "UVFITS",
+        telescope: main
+            .text("TELESCOP")
+            .or(table.header.text("ARRNAM"))
+            .unwrap_or_default()
+            .to_owned(),
+        antennas: Antennas {
+            names: table.texts("ANNAME")?,
+            positions: positions(table)?,
+            diameters: table
+                .numbers("DIAMETER")?
+                .map(|(numbers, _)| numbers)
+                .unwrap_or_default(),
+        },
+        fields,
+        time_scale: match time_scale {
+            Some("IAT" | "TAI") => "TAI",
+            Some(scale) => scale,
+            None => "UTC",
+        }
+        .to_owned(),
+        parts: parts(frequencies.as_ref(), &common)?,
+    })
+}
+
+/// Metres from the centre of the Earth.
+fn positions(table: &Table) -> Result<Vec<f64>> {
+    if table.header.text("XYZHAND") == Some("LEFT") {
+        return Err(unsupported!("the positions of the antennas are left-handed"));
+    }
+    let positions = table.expect("STABXYZ", 3)?;
+    let mut centre = [0.0; 3];
+    for (value, name) in centre.iter_mut().zip(["ARRAYX", "ARRAYY", "ARRAYZ"]) {
+        *value = table.header.number(name)?.unwrap_or(0.0);
+    }
+    let [x, y, z] = centre;
+    if centre == [0.0; 3] {
+        return Ok(positions);
+    }
+    // They count from the centre of the array, and the first axis points to the meridian there.
+    let (sin, cos) = y.atan2(x).sin_cos();
+    let turn = |&[a, b, c]: &[f64; 3]| [x + cos * a - sin * b, y + sin * a + cos * b, z + c];
+    Ok(positions.as_chunks().0.iter().flat_map(turn).collect())
+}
+
+fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
+    let frame = |epoch: Option<f64>| match (main.text("RADESYS"), epoch) {
+        (Some(frame), _) => frame.to_uppercase(),
+        (None, Some(1950.0)) => "B1950".to_owned(),
+        (None, Some(2000.0)) => "J2000".to_owned(),
+        // This is what the FITS standard says about files that do not say anything.
+        _ => "ICRS".to_owned(),
+    };
+    if let Some(table) = sources {
+        let (names, epochs) = (table.texts("SOURCE")?, table.numbers("EPOCH")?);
+        let (longitudes, latitudes) = (table.expect("RAEPO", 1)?, table.expect("DECEPO", 1)?);
+        let field = |(i, name): (usize, String)| Field {
+            name,
+            direction: [longitudes[i].to_radians(), latitudes[i].to_radians()],
+            frame: frame(epochs.as_ref().and_then(|(epochs, _)| epochs.get(i).copied())),
+        };
+        return Ok(names.into_iter().enumerate().map(field).collect());
+    }
+    let angle = |name| {
+        let axis = (1..=main.count("NAXIS", None)?).find(|i| main.text(&format!("CTYPE{i}")) == Some(name));
+        let axis = axis.ok_or_else(|| damaged!("there is no axis {name}"))?;
+        Ok::<_, Error>(main.number(&format!("CRVAL{axis}"))?.unwrap_or(0.0).to_radians())
+    };
+    Ok(vec![Field {
+        name: main.text("OBJECT").unwrap_or_default().to_owned(),
+        direction: [angle("RA")?, angle("DEC")?],
+        frame: frame(main.number("EPOCH")?.or(main.number("EQUINOX")?)),
+    }])
+}
+
+/// One part for each band, which UVFITS calls an IF, and for each setup of frequencies.
+fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> {
+    let groups = &common.groups;
+    let (channels, bands) = (&groups.channels, &groups.bands);
+    let stokes = (0..groups.polarizations.length).map(|i| polarization(groups.polarizations.value(i)));
+    let polarizations = stokes.collect::<Result<Vec<_>>>()?;
+    let part = |rows, band: usize, offset, width| {
+        Arc::new(Part {
+            frequencies: (0..channels.length).map(|i| channels.at(i, width) + offset).collect(),
+            channel_widths: vec![width; channels.length],
+            polarizations: polarizations.clone(),
+            data: vec!["DATA".to_owned()],
+            rows: Rows::len(&rows) as u64,
+            reader: Box::new(Band {
+                common: common.clone(),
+                rows,
+                start: band * bands.step,
+            }),
+        })
+    };
+    let all = Rows::Range(0..groups.count);
+    let Some(table) = table else {
+        if bands.length > 1 {
+            return Err(damaged!(
+                "there is no table AIPS FQ with the frequencies of the {} bands",
+                bands.length
+            ));
+        }
+        return Ok(vec![part(all, 0, 0.0, channels.width)]);
+    };
+    let (offsets, widths) = (
+        table.expect("IF FREQ", bands.length)?,
+        table.expect("CH WIDTH", bands.length)?,
+    );
+    if let Some((sides, _)) = table.numbers("SIDEBAND")?
+        && sides
+            .iter()
+            .zip(&widths)
+            .any(|(&side, &width)| side < 0.0 && width > 0.0)
+    {
+        return Err(unsupported!(
+            "the frequencies of a lower sideband can be read in two ways"
+        ));
+    }
+    let setups = table.expect("FRQSEL", 1)?;
+    let mut parts = Vec::new();
+    for (i, setup) in setups.iter().enumerate() {
+        let rows = match groups.parameter("FREQSEL") {
+            Some(_) if setups.len() > 1 => groups.rows_where("FREQSEL", *setup)?,
+            None if setups.len() > 1 => return Err(damaged!("rows do not say which frequencies they have")),
+            _ => all.clone(),
+        };
+        if rows.is_empty() && groups.count > 0 {
+            continue;
+        }
+        for band in 0..bands.length {
+            let (offset, width) = (offsets[i * bands.length + band], widths[i * bands.length + band]);
+            // The table has the width with fewer digits than the header.
+            let is_same = width as f32 == channels.width as f32;
+            let width = if is_same { channels.width } else { width };
+            parts.push(part(rows.clone(), band, offset, width));
+        }
+    }
+    Ok(parts)
+}
+
+fn polarization(code: f64) -> Result<String> {
+    const NAMES: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
+    let place = match code as i64 {
+        code @ 1..=4 => code - 1,
+        code @ -8..=-1 => 3 - code,
+        _ => return Err(unsupported!("there is no polarization with the number {code}")),
+    };
+    Ok(NAMES[place as usize].to_owned())
+}
+
+/// What all parts of a file share.
+struct Common {
+    groups: Groups,
+    /// The places of the antennas and the sources in our lists, by the numbers that they have in the file.
+    antennas: HashMap<i64, i32>,
+    sources: HashMap<i64, i32>,
+}
+
+/// An axis of the visibilities in a group.
+struct Axis {
+    length: usize,
+    /// Bytes from one place to the next.
+    step: usize,
+    /// The number of the place, counted from 1, that has this value.
+    reference: f64,
+    value: f64,
+    width: f64,
+}
+
+impl Axis {
+    fn at(&self, i: usize, width: f64) -> f64 {
+        self.value + (i as f64 + 1.0 - self.reference) * width
+    }
+
+    fn value(&self, i: usize) -> f64 {
+        self.at(i, self.width)
+    }
+}
+
+/// A parameter in front of the visibilities: its value is `zero + scale * x`.
+struct Parameter {
+    name: String,
+    scale: f64,
+    zero: f64,
+}
+
+struct Groups {
+    file: File,
+    start: u64,
+    count: u64,
+    /// Bytes of a group.
+    size: usize,
+    parameters: Vec<Parameter>,
+    channels: Axis,
+    polarizations: Axis,
+    bands: Axis,
+}
+
+impl Groups {
+    fn new(file: File, main: &Hdu) -> Result<Groups> {
+        if main.number("BITPIX")? != Some(-32.0) {
+            return Err(unsupported!(
+                "the visibilities are not written as numbers of 32 bits with a decimal point"
+            ));
+        }
+        if main.number("BSCALE")?.is_some_and(|scale| scale != 1.0) || main.number("BZERO")?.unwrap_or(0.0) != 0.0 {
+            return Err(unsupported!("the visibilities are scaled"));
+        }
+        let mut parameters = Vec::new();
+        for i in 1..=main.count("PCOUNT", None)? {
+            let name = main.text(&format!("PTYPE{i}")).unwrap_or_default();
+            parameters.push(Parameter {
+                // Some writers mark a name that is there for the second time.
+                name: name.trim_start_matches('_').to_owned(),
+                scale: main.number(&format!("PSCAL{i}"))?.unwrap_or(1.0),
+                zero: main.number(&format!("PZERO{i}"))?.unwrap_or(0.0),
+            });
+        }
+        let axes = main.axes()?;
+        let (mut found, mut step) = (HashMap::new(), NUMBER);
+        for (i, &length) in axes.iter().enumerate().skip(1) {
+            let number = |name| main.number(&format!("{name}{}", i + 1));
+            let name = main.text(&format!("CTYPE{}", i + 1)).unwrap_or_default();
+            let axis = Axis {
+                length,
+                step,
+                reference: number("CRPIX")?.unwrap_or(1.0),
+                value: number("CRVAL")?.unwrap_or(0.0),
+                width: number("CDELT")?.unwrap_or(1.0),
+            };
+            match name {
+                "COMPLEX" if length != 3 || step != NUMBER => {
+                    return Err(unsupported!(
+                        "the parts and the weight of a visibility are not next to each other"
+                    ));
+                }
+                "COMPLEX" | "STOKES" | "FREQ" | "IF" => _ = found.insert(name, axis),
+                _ if length > 1 => return Err(unsupported!("there is an axis {name:?} with {length} values")),
+                _ => {}
+            }
+            // `Hdu` has checked that a group is not too long.
+            step *= length;
+        }
+        let mut axis = |name| found.remove(name).ok_or_else(|| damaged!("there is no axis {name}"));
+        axis("COMPLEX")?;
+        let one = Axis {
+            length: 1,
+            step: 0,
+            reference: 1.0,
+            value: 1.0,
+            width: 1.0,
+        };
+        Ok(Groups {
+            start: main.data.start,
+            count: main.count("GCOUNT", None)? as u64,
+            size: parameters.len() * NUMBER + step,
+            parameters,
+            channels: axis("FREQ")?,
+            polarizations: axis("STOKES")?,
+            bands: axis("IF").unwrap_or(one),
+            file,
+        })
+    }
+
+    /// The place of a parameter. Some names have an ending that names a projection.
+    fn parameter(&self, name: &str) -> Option<usize> {
+        self.parameters.iter().position(|parameter| parameter.name == name)
+    }
+
+    /// The value of a parameter in one group. What is there several times is added up, because one number of 32 bits is
+    /// too short for a time.
+    fn value(&self, group: &[u8], name: &str) -> f64 {
+        let numbers = group.as_chunks().0.iter().zip(&self.parameters);
+        let same = numbers.filter(|(_, parameter)| parameter.name == name);
+        // The large numbers go first, so that no digits of the small ones get lost.
+        let zero = if name == "DATE" { -MJD } else { 0.0 };
+        let zero = self
+            .parameters
+            .iter()
+            .filter(|other| other.name == name)
+            .fold(zero, |sum, other| sum + other.zero);
+        same.fold(zero, |sum, (&bytes, parameter)| {
+            sum + parameter.scale * f64::from(f32::from_be_bytes(bytes))
+        })
+    }
+
+    /// The rows in which a parameter has this value.
+    fn rows_where(&self, name: &str, wanted: f64) -> Result<Rows<'static>> {
+        let mut rows = Vec::new();
+        self.visit(
+            &Rows::Range(0..self.count),
+            0..self.parameters.len() * NUMBER,
+            |row, group| {
+                if self.value(group, name) == wanted {
+                    rows.push(row as u64);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Rows::List(rows.into()))
+    }
+
+    /// Call `work` for every row, with its place in `rows` and with these bytes of its group.
+    fn visit(&self, rows: &Rows, bytes: Range<usize>, mut work: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+        let length = bytes.len();
+        // It takes less time to read a short gap than to go to its other end.
+        let together = if self.size - length <= GAP {
+            (LONGEST / self.size).max(1)
+        } else {
+            1
+        };
+        let (mut place, mut buffer) = (0, Vec::new());
+        for (first, n) in rows.runs() {
+            for done in (0..n).step_by(together) {
+                let count = together.min(n - done);
+                buffer.resize((count - 1) * self.size + length, 0);
+                let at = self.start + (first + done as u64) * self.size as u64 + bytes.start as u64;
+                self.file.read_at(&mut buffer, at)?;
+                for group in buffer.chunks(self.size) {
+                    work(place, &group[..length])?;
+                    place += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The rows and the band of a part.
+struct Band {
+    common: Arc<Common>,
+    rows: Rows<'static>,
+    /// Bytes from the first visibility of a group to the first one of this band.
+    start: usize,
+}
+
+impl Reader for Band {
+    fn has(&self, quantity: Quantity) -> bool {
+        let groups = &self.common.groups;
+        match quantity {
+            Quantity::Scan => false,
+            Quantity::IntegrationTime => groups.parameter("INTTIM").is_some(),
+            Quantity::Uvw => groups.uvw_names().is_some(),
+            _ => true,
+        }
+    }
+
+    fn dtype(&self, quantity: Quantity) -> DType {
+        match quantity {
+            Quantity::Vis(_) => DType::Complex64,
+            Quantity::Flags => DType::Bool,
+            Quantity::Weights => DType::Float32,
+            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => DType::Float64,
+            Quantity::Antenna1 | Quantity::Antenna2 | Quantity::Field | Quantity::Scan => DType::Int32,
+        }
+    }
+
+    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let groups = &self.common.groups;
+        let rows = selection.rows.among(&self.rows);
+        let places = Places::new(groups, self.start, selection);
+        // Every thread takes some rows of every output.
+        let step = (PART / groups.size).clamp(1, rows.len());
+        let mut parts: Vec<_> = (0..rows.len().div_ceil(step))
+            .map(|i| (i * step..rows.len().min((i + 1) * step), Vec::new()))
+            .collect();
+        for (quantity, out) in outputs {
+            let row_bytes = out.len() / rows.len();
+            if row_bytes > 0 {
+                for ((_, outs), out) in parts.iter_mut().zip(out.chunks_mut(step * row_bytes)) {
+                    outs.push((quantity, row_bytes, out));
+                }
+            }
+        }
+        pool::run_each(parts, threads, |(part, outs)| {
+            self.read_part(&rows.part(part), &places, outs)
+        })
+    }
+}
+
+/// Where the selected visibilities of a group are, in bytes from the start of the group.
+struct Places {
+    start: usize,
+    /// How many there are, and how far they are apart.
+    channels: (usize, usize),
+    polarizations: (usize, usize),
+}
+
+impl Places {
+    fn new(groups: &Groups, band: usize, selection: &Selection) -> Places {
+        let (channels, polarizations) = (selection.channels, selection.polarizations);
+        Places {
+            start: groups.parameters.len() * NUMBER
+                + band
+                + channels.start * groups.channels.step
+                + polarizations.start * groups.polarizations.step,
+            channels: (channels.count, channels.step * groups.channels.step),
+            polarizations: (polarizations.count, polarizations.step * groups.polarizations.step),
+        }
+    }
+
+    fn bytes(&self) -> Range<usize> {
+        let last = |(count, step): (usize, usize)| count.saturating_sub(1) * step;
+        self.start..self.start + last(self.channels) + last(self.polarizations) + TRIPLE
+    }
+
+    /// Turn each visibility into `N` bytes of a result.
+    fn decode<const N: usize>(&self, bytes: &[u8], out: &mut [u8], decode: impl Fn(&[u8; TRIPLE]) -> [u8; N]) {
+        let ((channels, far), (polarizations, near)) = (self.channels, self.polarizations);
+        let mut out = out.as_chunks_mut::<N>().0.iter_mut();
+        if near == TRIPLE && far == polarizations * TRIPLE {
+            for (triple, out) in bytes.as_chunks().0.iter().zip(out) {
+                *out = decode(triple);
+            }
+            return;
+        }
+        for channel in 0..channels {
+            for (polarization, out) in (0..polarizations).zip(&mut out) {
+                let at = channel * far + polarization * near;
+                *out = decode(bytes[at..].first_chunk().expect("`bytes` ends after the last one"));
+            }
+        }
+    }
+}
+
+type Output<'a> = (Quantity, usize, &'a mut [u8]);
+
+impl Band {
+    fn read_part(&self, rows: &Rows, places: &Places, outs: Vec<Output>) -> Result<()> {
+        let is_spectral = |out: &Output| matches!(out.0, Quantity::Vis(_) | Quantity::Flags | Quantity::Weights);
+        let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.into_iter().partition(is_spectral);
+        let groups = &self.common.groups;
+        let (parameters, visibilities) = (0..groups.parameters.len() * NUMBER, places.bytes());
+        // One read serves both when they are close to each other.
+        let is_close = visibilities.start - parameters.end <= GAP;
+        if !others.is_empty() && !spectral.is_empty() && is_close {
+            return groups.visit(rows, 0..visibilities.end, |row, group| {
+                self.parameters(row, &group[parameters.clone()], &mut others)?;
+                visibilities_of(row, &group[visibilities.start..], places, &mut spectral);
+                Ok(())
+            });
+        }
+        if !others.is_empty() {
+            groups.visit(rows, parameters, |row, group| self.parameters(row, group, &mut others))?;
+        }
+        if !spectral.is_empty() {
+            groups.visit(rows, visibilities, |row, group| {
+                visibilities_of(row, group, places, &mut spectral);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Everything about a row that is in the parameters of its group.
+    fn parameters(&self, row: usize, group: &[u8], outs: &mut [Output]) -> Result<()> {
+        let groups = &self.common.groups;
+        for (quantity, row_bytes, out) in outs {
+            let out = &mut out[row * *row_bytes..][..*row_bytes];
+            let mut put = |numbers: &[f64]| {
+                for (out, number) in out.as_chunks_mut().0.iter_mut().zip(numbers) {
+                    *out = number.to_ne_bytes();
+                }
+            };
+            match quantity {
+                Quantity::Uvw => {
+                    let names = groups.uvw_names().expect("`has` was asked");
+                    put(&names.map(|name| groups.value(group, name) * SPEED_OF_LIGHT));
+                }
+                Quantity::Time => put(&[groups.value(group, "DATE") * DAY]),
+                Quantity::IntegrationTime => put(&[groups.value(group, "INTTIM")]),
+                Quantity::Antenna1 => out.copy_from_slice(&self.antennas(group)?.0.to_ne_bytes()),
+                Quantity::Antenna2 => out.copy_from_slice(&self.antennas(group)?.1.to_ne_bytes()),
+                Quantity::Field => out.copy_from_slice(&self.field(group)?.to_ne_bytes()),
+                _ => unreachable!("these are no parameters"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The places of the two antennas in our list.
+    fn antennas(&self, group: &[u8]) -> Result<(i32, i32)> {
+        let groups = &self.common.groups;
+        let (first, second) = if groups.parameter("ANTENNA1").is_some() && groups.parameter("ANTENNA2").is_some() {
+            (
+                groups.value(group, "ANTENNA1") as i64,
+                groups.value(group, "ANTENNA2") as i64,
+            )
+        } else {
+            // Digits behind the point would name an array, and there is only one.
+            let pair = groups.value(group, "BASELINE") as i64;
+            // The second way is for more than 255 antennas, and comes from MIRIAD.
+            match pair.checked_sub(1 << 16) {
+                Some(pair) if pair >= 0 => (pair / 2048, pair % 2048),
+                _ => (pair / 256, pair % 256),
+            }
+        };
+        let place = |number| {
+            let place = self.common.antennas.get(&number).copied();
+            place.ok_or_else(|| damaged!("a row has the antenna {number}, which is not in the table AIPS AN"))
+        };
+        Ok((place(first)?, place(second)?))
+    }
+
+    fn field(&self, group: &[u8]) -> Result<i32> {
+        if self.common.sources.is_empty() || self.common.groups.parameter("SOURCE").is_none() {
+            return Ok(0);
+        }
+        let number = self.common.groups.value(group, "SOURCE") as i64;
+        let place = self.common.sources.get(&number).copied();
+        place.ok_or_else(|| damaged!("a row has the source {number}, which is not in the table AIPS SU"))
+    }
+}
+
+impl Groups {
+    /// The names of the parameters for u, v and w. With NCP they are projected in another way than in all other formats.
+    fn uvw_names(&self) -> Option<[&'static str; 3]> {
+        const NAMES: [[&str; 3]; 3] = [
+            ["UU", "VV", "WW"],
+            ["UU--", "VV--", "WW--"],
+            ["UU---SIN", "VV---SIN", "WW---SIN"],
+        ];
+        let has_all = |names: &[&str; 3]| names.iter().all(|name| self.parameter(name).is_some());
+        NAMES.into_iter().find(has_all)
+    }
+}
+
+/// The visibilities of a row, their flags and their weights. Nobody should use one whose weight is not positive.
+fn visibilities_of(row: usize, bytes: &[u8], places: &Places, outs: &mut [Output]) {
+    let weight = |triple: &[u8; TRIPLE]| f32::from_be_bytes([triple[8], triple[9], triple[10], triple[11]]);
+    for (quantity, row_bytes, out) in outs {
+        let out = &mut out[row * *row_bytes..][..*row_bytes];
+        match quantity {
+            Quantity::Vis(_) => places.decode(bytes, out, |&[a, b, c, d, e, f, g, h, ..]| {
+                let [real, imaginary] = [[a, b, c, d], [e, f, g, h]].map(|x| f32::from_be_bytes(x).to_ne_bytes());
+                let mut both = [0; 8];
+                both[..4].copy_from_slice(&real);
+                both[4..].copy_from_slice(&imaginary);
+                both
+            }),
+            Quantity::Flags => places.decode(bytes, out, |triple| {
+                [u8::from(weight(triple).is_nan() || weight(triple) <= 0.0)]
+            }),
+            _ => places.decode(bytes, out, |triple| weight(triple).abs().to_ne_bytes()),
+        }
+    }
+}
