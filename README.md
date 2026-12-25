@@ -91,4 +91,6 @@ It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` 
     python benchmarks/read.py FILE  # speed, next to other libraries
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
 
-[docs/tiled.md](docs/tiled.md) describes the tiled columns of casacore, which no other document does.
+[docs/speed.md](docs/speed.md) says how fast it is: 4.4 times casacore and 3.2 times arcae on average, 20 to 35 times
+pyuvdata and 50 to 250 times xradio. [docs/tiled.md](docs/tiled.md) describes the tiled columns of casacore, which no
+other document does.

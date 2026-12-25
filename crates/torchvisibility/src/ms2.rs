@@ -70,7 +70,12 @@ fn ask(path: &Path) {
     }
     gather::ask_each(files.len(), |i| {
         if let Ok(file) = File::open(&files[i]) {
-            file.prepare(0..file.size().min(SMALL));
+            let size = file.size();
+            file.prepare(0..size.min(SMALL));
+            // Behind the numbers of a large file, its last part says where they are.
+            if size > SMALL {
+                file.prepare((size - SMALL / 8).max(SMALL)..size);
+            }
         }
     });
 }
