@@ -77,6 +77,9 @@ impl Standard {
         let n = io.u32()? as usize;
         io.end(object)?;
 
+        if index_bytes > source.size() {
+            return Err(damaged!("the index has {index_bytes} bytes, and its file has {}", source.size()));
+        }
         // The index can be longer than a bucket. Every part begins with the number of the next bucket, twice.
         let mut index = Vec::new();
         for _ in 0..index_buckets {
@@ -88,6 +91,9 @@ impl Standard {
                 0 => (start + 8, left.min(bucket_bytes.saturating_sub(8))),
                 offset => (start + u64::from(offset), left),
             };
+            if length == 0 {
+                break;
+            }
             let next = source.read_range(start..start + 8)?;
             bucket = i32::from_be_bytes(next[4..].try_into().expect("it has four bytes"));
             index.extend(source.read_range(from..from + length)?);
@@ -254,6 +260,14 @@ impl Standard {
     }
 }
 
+/// An array of strings that nobody has written.
+fn nothing(shape: &[usize]) -> Result<Vec<String>> {
+    match volume(shape)? {
+        n @ 0..=0xffff => Ok(vec![String::new(); n]),
+        n => Err(damaged!("no cell has {n} strings")),
+    }
+}
+
 /// Whatever the order of bytes in the table is, buckets with strings have the highest byte first.
 fn heap_number(bytes: &[u8], at: usize) -> Result<usize> {
     let word = bytes.get(at..).and_then(|rest| rest.first_chunk());
@@ -348,6 +362,9 @@ impl StorageManager for Standard {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let description = &column.description;
         if !description.is_array && description.max_length > 0 {
+            if description.max_length as u64 > self.bucket_bytes.min(self.source.size()) {
+                return Err(damaged!("no bucket has room for a string of {} bytes", description.max_length));
+            }
             let mut bytes = vec![0; description.max_length];
             let encoding = Encoding::Plain {
                 size: bytes.len(),
@@ -372,8 +389,7 @@ impl StorageManager for Standard {
         }
         let fixed = description.shape.as_deref().filter(|_| description.is_direct);
         if length == 0 {
-            let n = volume(fixed.ok_or_else(|| damaged!("row {row} has no value"))?)?;
-            return Ok(vec![String::new(); n]);
+            return nothing(fixed.ok_or_else(|| damaged!("row {row} has no value"))?);
         }
         let bytes = self.heap(&place)?;
         // With a fixed shape there are only the strings, each with its length in front.
@@ -381,9 +397,9 @@ impl StorageManager for Standard {
             Some(shape) => (volume(shape)?, 0),
             None => {
                 let (shape, at) = heap_shape(&bytes)?;
-                // Somebody can say which shape an array has, and never write it. No real one has so many strings.
+                // Somebody can say which shape an array has, and never write it.
                 if heap_number(&bytes, at)? == 0 {
-                    return Ok(vec![String::new(); volume(&shape)?.min(1 << 20)]);
+                    return nothing(&shape);
                 }
                 (volume(&shape)?, at + 4)
             }

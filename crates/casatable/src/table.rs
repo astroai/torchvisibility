@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Result, pool};
 
-use crate::cells::{Rows, Section};
+use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
 use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
@@ -316,7 +316,10 @@ impl Column {
         }
         self.follow(row, &|column, row| {
             let (manager, place) = column.bound()?;
-            manager.shape(place, row)
+            let shape = manager.shape(place, row)?;
+            // Everything after this can count on numbers that make sense.
+            shape.iter().try_for_each(|shape| volume(shape).map(|_| ()))?;
+            Ok(shape)
         })
     }
 
@@ -342,13 +345,10 @@ impl Column {
     pub fn read(&self, rows: &Rows, section: &Section, out: &mut [u8], threads: usize) -> Result<()> {
         rows.check(self.table.rows()).map_err(|error| self.explain(error))?;
         let size = self.dtype()?.size();
-        let row_bytes = section.len() * size;
-        if out.len() != row_bytes * rows.len() {
-            return Err(argument!(
-                "{} bytes do not fit into {}",
-                row_bytes * rows.len(),
-                out.len()
-            ));
+        let row_bytes = section.len().saturating_mul(size);
+        let wanted = row_bytes.saturating_mul(rows.len());
+        if out.len() != wanted {
+            return Err(argument!("{wanted} bytes do not fit into {}", out.len()));
         }
         if out.is_empty() {
             return Ok(());

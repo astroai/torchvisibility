@@ -149,7 +149,7 @@ impl Section {
 
     /// The number of values that are read from every row.
     pub fn len(&self) -> usize {
-        self.spans.iter().map(|span| span.count).product()
+        self.spans.iter().fold(1, |all, span| all.saturating_mul(span.count))
     }
 
     pub fn is_empty(&self) -> bool {
