@@ -1,0 +1,219 @@
+"""Zarr stores as zarr-python writes them."""
+
+import numcodecs
+import numpy as np
+import pytest
+import torch
+import torchvisibility as tv
+import zarr
+import zarr.codecs
+from conftest import DATA
+
+rng = np.random.default_rng(7)
+
+COMPRESSORS_2 = {
+    "nothing": None,
+    "blosc lz4": numcodecs.Blosc("lz4", 5, numcodecs.Blosc.SHUFFLE),
+    "blosc lz4hc": numcodecs.Blosc("lz4hc", 9, numcodecs.Blosc.NOSHUFFLE),
+    "blosc zstd": numcodecs.Blosc("zstd", 3, numcodecs.Blosc.BITSHUFFLE),
+    "blosc zlib": numcodecs.Blosc("zlib", 3, numcodecs.Blosc.SHUFFLE, blocksize=1024),
+    "blosc stored": numcodecs.Blosc("lz4", 0),
+    "zstd": numcodecs.Zstd(3),
+    "gzip": numcodecs.GZip(3),
+    "zlib": numcodecs.Zlib(3),
+}
+COMPRESSORS_3 = {
+    "nothing": None,
+    "blosc lz4": zarr.codecs.BloscCodec(cname="lz4", shuffle="shuffle"),
+    "blosc zstd": zarr.codecs.BloscCodec(cname="zstd", shuffle="bitshuffle"),
+    "zstd": zarr.codecs.ZstdCodec(level=3),
+    "gzip": zarr.codecs.GzipCodec(level=3),
+}
+CASES = [(2, name) for name in COMPRESSORS_2] + [(3, name) for name in COMPRESSORS_3]
+TYPES = ["|b1", "|i1", "|u1", "<i2", ">i2", "<u2", "<i4", ">i4", "<i8", "<u8", "<f4", ">f4", "<f8", ">f8", "<c8"]
+TYPES += [">c8", "<c16", ">c16"]
+
+
+def write(path, version, values, chunks, compressor, **options):
+    """Write an array the way zarr-python does it, and return what that reads from it."""
+    group = zarr.open_group(path, mode="a", zarr_format=version)
+    if version == 3 and values.dtype.byteorder == ">":
+        options["serializer"] = zarr.codecs.BytesCodec(endian="big")
+        values = values.astype(values.dtype.newbyteorder("<"))
+    array = group.create_array(
+        "values",
+        shape=values.shape,
+        dtype=values.dtype,
+        chunks=chunks,
+        compressors=(COMPRESSORS_2 if version == 2 else COMPRESSORS_3)[compressor],
+        **options,
+    )
+    array[...] = values
+    return array
+
+
+def numbers(dtype, shape):
+    """Numbers that a compressor can do something with, but that differ from each other."""
+    count = int(np.prod(shape))
+    values = np.cumsum(rng.integers(-2, 3, 2 * count)).reshape(2, *shape)
+    if np.dtype(dtype).kind == "b":
+        return values[0] % 3 == 0
+    if np.dtype(dtype).kind == "c":
+        return (values[0] / 8 + 1j * values[1]).astype(dtype)
+    return values[0].astype(dtype)
+
+
+def section(shape):
+    """A random part, as somebody would write it between brackets."""
+    key = []
+    for length in shape:
+        start = int(rng.integers(0, length))
+        stop = int(rng.integers(start, length + 1))
+        choices = [start, slice(None), slice(start, stop), slice(start, stop, int(rng.integers(1, 9)))]
+        key.append(choices[rng.integers(4)])
+    return tuple(key)
+
+
+def same(ours, theirs):
+    assert isinstance(ours, torch.Tensor)
+    theirs = np.asarray(theirs)
+    theirs = theirs.astype(theirs.dtype.newbyteorder("="))
+    assert ours.numpy().dtype == theirs.dtype
+    np.testing.assert_array_equal(ours.numpy(), theirs)
+
+
+@pytest.mark.parametrize(("version", "compressor"), CASES)
+def test_all_types_and_random_parts(tmp_path, version, compressor):
+    for i, dtype in enumerate(TYPES):
+        shape = tuple(rng.integers(1, 40, 1 + i % 4))
+        chunks = tuple(int(rng.integers(1, length + 6)) for length in shape)
+        array = write(tmp_path / f"{i}.zarr", version, numbers(dtype, shape), chunks, compressor)
+        variable = tv.Group(tmp_path / f"{i}.zarr")["values"]
+        assert variable.shape == shape
+        assert variable.dtype == np.dtype(dtype).name
+        same(variable[...], array[...])
+        for _ in range(12):
+            key = section(shape)
+            same(variable[key], array[key])
+
+
+@pytest.mark.parametrize(("version", "compressor"), CASES)
+def test_large_chunks(tmp_path, version, compressor):
+    """Chunks with many blocks, of which some are not needed."""
+    array = write(tmp_path / "a.zarr", version, numbers("<c8", (3, 700, 300, 2)), (2, 512, 300, 2), compressor)
+    variable = tv.Group(tmp_path / "a.zarr")["values"]
+    for key in [..., (0, slice(100, 103)), (slice(None), 5, slice(None, None, 7), 1), (2, slice(600, None), 299)]:
+        for threads in (1, 4):
+            section = key if isinstance(key, tuple) else (key,)
+            same(variable.read(section, threads=threads), array[key])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("fill", [0, 1.5, np.nan, np.inf, -np.inf])
+def test_chunks_that_nobody_wrote(tmp_path, version, fill):
+    for dtype in ("<f4", ">f8", "<c8"):
+        path = tmp_path / f"{np.dtype(dtype).name}.zarr"
+        serializer = {"serializer": zarr.codecs.BytesCodec(endian="big")} if (version, dtype) == (3, ">f8") else {}
+        group = zarr.open_group(path, mode="w", zarr_format=version)
+        dtype = np.dtype(dtype).newbyteorder("<") if serializer else np.dtype(dtype)
+        array = group.create_array("values", shape=(9, 9), dtype=dtype, chunks=(2, 4), fill_value=fill, **serializer)
+        array[3:5, 2:7] = 3
+        same(tv.Group(path)["values"][...], array[...])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("separator", [".", "/"])
+def test_names_of_chunks(tmp_path, version, separator):
+    keys = {"name": "v2" if version == 2 else "default", "separator": separator}
+    values = numbers("<f4", (5, 6))
+    array = write(tmp_path, version, values, (2, 3), "zstd", chunk_key_encoding=keys)
+    same(tv.Group(tmp_path)["values"][...], array[...])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_no_axes_and_empty_axes(tmp_path, version):
+    group = zarr.open_group(tmp_path, mode="w", zarr_format=version)
+    group.create_array("one", shape=(), dtype="f8")[...] = 2.5
+    group.create_array("none", shape=(0, 4), dtype="f4", chunks=(1, 4))
+    ours = tv.Group(tmp_path)
+    assert ours["one"][...].item() == 2.5
+    assert ours["one"][...].shape == ()
+    assert ours["none"][...].shape == (0, 4)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("version", [2, 3])
+def test_text_attributes_and_groups(tmp_path, version):
+    group = zarr.open_group(tmp_path, mode="w", zarr_format=version)
+    texts = ["XX", "", "héllo", "a longer name"]
+    for name, dtype in {"letters": "<U13", "other": ">U20", "any": str, "bytes": "S20"}.items():
+        values = np.array(texts if name != "bytes" else [text.encode() for text in texts], dtype=dtype)
+        array = group.create_array(name, shape=(4,), dtype=values.dtype if dtype is not str else str, chunks=(3,))
+        array[...] = values
+        variable = tv.Group(tmp_path)[name]
+        assert variable.dtype == "string"
+        assert variable[...] == texts
+        assert variable[1:3] == texts[1:3]
+        assert variable[-1] == texts[-1]
+    attributes = {"a": [1, 2.5, None, True, "x"], "b": {"c": {"d": -1}, "e": 2**63}}
+    inner = group.create_group("inner/deep", attributes=attributes)
+    options = {"dimension_names": ["time", "row"]} if version == 3 else {}
+    array = inner.create_array("x", shape=(2, 3), dtype="i4", attributes={"units": "s"}, **options)
+    if version == 2:
+        array.attrs["_ARRAY_DIMENSIONS"] = ["time", "row"]
+    ours = tv.Group(tmp_path)
+    assert ours.groups == ["inner"]
+    assert ours.variables == ["any", "bytes", "letters", "other"]
+    assert ours["inner/deep"].attributes == attributes
+    assert ours["inner"]["deep"]["x"].dimensions == ["time", "row"]
+    assert ours["inner/deep/x"].attributes["units"] == "s"
+    assert "inner/deep/y" not in ours
+    for name in ("y", "../x", "/etc"):
+        with pytest.raises(KeyError):
+            ours[name]
+
+
+def test_out_and_libraries(tmp_path):
+    array = write(tmp_path, 3, numbers("<f4", (7, 5)), (3, 5), "blosc lz4")
+    variable = tv.Group(tmp_path)["values"]
+    out = torch.empty(2, 5)
+    assert variable.read((slice(1, 3),), out=out) is out
+    same(out, array[1:3])
+    np.testing.assert_array_equal(np.asarray(variable.read(library="jax")), array[...])
+    with pytest.raises(ValueError, match="out is a tensor of"):
+        variable.read(out=out)
+    with pytest.raises(IndexError):
+        variable[7]
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_what_it_refuses(tmp_path):
+    group = zarr.open_group(tmp_path / "2", mode="w", zarr_format=2)
+    group.create_array("fortran", shape=(2, 2), dtype="f4", order="F")
+    group.create_array("filter", shape=(2, 2), dtype="f4", filters=[numcodecs.Delta("f4")])
+    group.create_array("lzma", shape=(2, 2), dtype="f4", compressors=numcodecs.LZMA())
+    group.create_array("blosclz", shape=(2000,), dtype="f4", compressors=numcodecs.Blosc("blosclz"))[...] = 1
+    group = zarr.open_group(tmp_path / "3", mode="w", zarr_format=3)
+    group.create_array("shards", shape=(4, 4), dtype="f4", chunks=(2, 2), shards=(4, 4))
+    group.create_array("transpose", shape=(4, 4), dtype="f4", filters=[zarr.codecs.TransposeCodec(order=(1, 0))])
+    codecs = [zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec()]
+    group.create_array("checksum", shape=(4, 4), dtype="f4", compressors=codecs)
+    names = [f"2/{name}" for name in ("fortran", "filter", "lzma", "blosclz")]
+    for name in names + [f"3/{name}" for name in ("shards", "transpose", "checksum")]:
+        store, name = name.split("/")
+        with pytest.raises(NotImplementedError):
+            tv.Group(tmp_path / store)[name][...]
+
+
+@pytest.mark.parametrize("store", sorted(DATA.glob("*.ps.zarr")), ids=lambda path: path.name)
+def test_real_stores(store):
+    """Some variables of real processing sets, among them those that no Measurement Set of ours needs."""
+    paths = [path.parent for path in [*store.glob("**/.zarray"), *store.glob("**/zarr.json")]]
+    for path in sorted(paths)[::7]:
+        theirs, ours = zarr.open(path, mode="r"), tv.Group(store)[str(path.relative_to(store))]
+        if isinstance(ours, tv.Group):
+            continue
+        if ours.dtype == "string":
+            assert ours[...] == theirs[...].tolist()
+        else:
+            same(ours[...], theirs[...])

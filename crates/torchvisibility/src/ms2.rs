@@ -244,9 +244,9 @@ impl Reading {
         })
     }
 
-    fn column(&self, quantity: Quantity) -> &Column {
+    fn column(&self, quantity: Quantity, data: usize) -> &Column {
         match quantity {
-            Quantity::Vis(i) => &self.data[i],
+            Quantity::Vis => &self.data[data],
             Quantity::Flags => &self.flags,
             Quantity::Weights => &self.weights,
             Quantity::Uvw => &self.uvw,
@@ -261,20 +261,20 @@ impl Reading {
 }
 
 impl Reader for Reading {
-    fn has(&self, quantity: Quantity) -> bool {
+    fn has(&self, quantity: Quantity, _data: usize) -> bool {
         quantity != Quantity::Weights || self.has_weights
     }
 
-    fn dtype(&self, quantity: Quantity) -> DType {
+    fn dtype(&self, quantity: Quantity, data: usize) -> DType {
         // `open` has refused tables whose columns have no such type.
-        self.column(quantity).dtype().unwrap_or(DType::Float32)
+        self.column(quantity, data).dtype().unwrap_or(DType::Float32)
     }
 
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
         let rows = selection.rows.among(&self.rows);
         let (channels, polarizations) = (selection.channels, selection.polarizations);
         for (quantity, out) in outputs {
-            let column = self.column(quantity);
+            let column = self.column(quantity, selection.data);
             // Every cell has the shape of the first one, or reading fails.
             let shape = column.shape(rows.get(0))?.ok_or_else(|| {
                 let (path, name) = (column.table().path().display(), &column.description().name);
@@ -284,7 +284,7 @@ impl Reader for Reading {
                 )
             })?;
             match quantity {
-                Quantity::Vis(_) => {
+                Quantity::Vis => {
                     column.read(
                         &rows,
                         &Section::new(&shape, vec![channels, polarizations])?,

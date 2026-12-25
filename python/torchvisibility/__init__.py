@@ -1,8 +1,8 @@
 """Radio visibilities of all common formats, straight into tensors of PyTorch and JAX."""
 
-from ._core import Array, Column, Observation, Part, Table
+from ._core import Array, Column, Group, Observation, Part, Table, Variable
 
-__all__ = ["Array", "Column", "Observation", "Part", "Table", "open"]
+__all__ = ["Array", "Column", "Group", "Observation", "Part", "Table", "Variable", "open"]
 
 
 def open(path, library="torch"):

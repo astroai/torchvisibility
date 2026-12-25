@@ -1,0 +1,583 @@
+//! Version 4 of the Measurement Set: a folder of Zarr with a group for each part of the observation.
+//!
+//! <https://xradio.readthedocs.io/en/latest/measurement_set/schema_and_api/measurement_set_schema.html> describes it.
+//!
+//! A part is a grid of times and baselines. A row here is one place of this grid, and the baseline changes fastest. Where
+//! the telescope has nothing for a baseline at some time, all its numbers are NaN. The files do not flag these rows, but
+//! we do.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::Path;
+use std::sync::Arc;
+
+use bolide_base::{DType, Result, pool};
+use zarray::{Array, Group, Map, Span, Value};
+
+use crate::convert::span;
+use crate::error::{damaged, unsupported};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+
+/// Seconds from the Modified Julian Date 0 to the beginning of 1970.
+const UNIX: f64 = 40587.0 * 86400.0;
+
+pub fn open(path: &Path) -> Result<Observation> {
+    let group = Group::open(path)?;
+    let mut names = group.names()?;
+    names.retain(|name| group.has_group(name));
+    names.sort_by_cached_key(|name| natural(name));
+    let groups = if is_partition(&group) {
+        vec![group]
+    } else {
+        names.iter().map(|name| group.group(name)).collect::<Result<_>>()?
+    };
+    let mut partitions: Vec<_> = groups
+        .into_iter()
+        .filter(is_partition)
+        .map(|group| (group, None))
+        .collect();
+    if partitions.is_empty() {
+        let text = "this is a store of Zarr, but no Measurement Set. `Group` reads it";
+        return Err(unsupported!("{}: {text}", path.display()));
+    }
+    // Every partition has a dozen small files to read.
+    pool::run_each(
+        partitions.iter_mut().collect(),
+        pool::available(),
+        |(group, partition)| {
+            *partition = Some(Partition::open(group)?);
+            Ok(())
+        },
+    )?;
+    let partitions: Vec<_> = partitions.into_iter().filter_map(|(_, partition)| partition).collect();
+    let (telescope, time_scale) = (partitions[0].telescope.clone(), partitions[0].time_scale.clone());
+    if let Some(other) = partitions.iter().find(|partition| partition.time_scale != time_scale) {
+        let text = format!("the times are in {time_scale} and in {}", other.time_scale);
+        return Err(unsupported!("{}: {text}", path.display()));
+    }
+    let mut known = Known::default();
+    let parts: Result<_> = partitions
+        .into_iter()
+        .map(|partition| known.part(partition).map(Arc::new))
+        .collect();
+    Ok(Observation {
+        parts: parts.map_err(|error: bolide_base::Error| error.at(path.display()))?,
+        path: path.to_owned(),
+        format: "Measurement Set v4",
+        telescope,
+        antennas: known.antennas,
+        fields: known.fields,
+        time_scale,
+    })
+}
+
+fn is_partition(group: &Group) -> bool {
+    group.attributes().contains_key("data_groups")
+}
+
+/// Sorts `part_10` behind `part_9`: numbers, and the text in front of each of them.
+fn natural(name: &str) -> Vec<(String, u64)> {
+    let is_digit = |letter: char| letter.is_ascii_digit();
+    let (mut parts, mut rest) = (Vec::new(), name);
+    while let Some(start) = rest.find(is_digit) {
+        let end = rest[start..]
+            .find(|letter| !is_digit(letter))
+            .map_or(rest.len(), |n| start + n);
+        parts.push((rest[..start].to_owned(), rest[start..end].parse().unwrap_or(u64::MAX)));
+        rest = &rest[end..];
+    }
+    parts.push((rest.to_owned(), 0));
+    parts
+}
+
+/// What the file says about one part.
+struct Partition {
+    telescope: String,
+    antennas: Antennas,
+    time_scale: String,
+    /// The names of both antennas of every baseline.
+    baselines: [Vec<String>; 2],
+    frequencies: Vec<f64>,
+    channel_widths: Vec<f64>,
+    polarizations: Vec<String>,
+    /// The fields that belong to each group of data: all of them, and for every time which it is.
+    fields: Vec<(Vec<Field>, Vec<usize>)>,
+    grid: Grid,
+}
+
+/// Where a part of the observation has its numbers.
+struct Grid {
+    /// Seconds since the Modified Julian Date 0.
+    times: Vec<f64>,
+    integration_time: IntegrationTime,
+    /// Both antennas of every baseline, as the observation counts them.
+    antennas: [Vec<i32>; 2],
+    scans: Option<Vec<i32>>,
+    data: Vec<Data>,
+}
+
+enum IntegrationTime {
+    /// For every time and baseline.
+    Each(Box<Array>),
+    Same(f64),
+    Unknown,
+}
+
+/// Visibilities, and what belongs to them. The file calls this a data group.
+struct Data {
+    name: String,
+    vis: Array,
+    flags: Option<Array>,
+    weights: Option<Array>,
+    uvw: Option<Array>,
+    /// For every time, as the observation counts them.
+    fields: Option<Vec<i32>>,
+}
+
+impl Partition {
+    fn open(group: &Group) -> Result<Partition> {
+        let read = || Partition::read(group);
+        read().map_err(|error| error.at(group.path().display()))
+    }
+
+    fn read(group: &Group) -> Result<Partition> {
+        let time = group.array("time")?;
+        check_unit(&time, "s")?;
+        match text(&time.attributes, "format") {
+            Some(format) if format.eq_ignore_ascii_case("unix") => {}
+            format => return Err(unsupported!("the format of times is {format:?}, and has to be unix")),
+        }
+        let times: Vec<_> = time.values::<f64>()?.iter().map(|time| time + UNIX).collect();
+        let time_scale = text(&time.attributes, "scale").unwrap_or("utc").to_uppercase();
+        let frequency = group.array("frequency")?;
+        check_unit(&frequency, "Hz")?;
+        let frequencies = frequency.values::<f64>()?;
+        let polarizations = group.array("polarization")?.texts()?;
+        // A single dish has antennas where all others have baselines.
+        let (axis, baselines) = if group.has("baseline_antenna1_name") {
+            let names = |name| group.array(name)?.texts();
+            (
+                "baseline_id",
+                [names("baseline_antenna1_name")?, names("baseline_antenna2_name")?],
+            )
+        } else {
+            let names = group.array("antenna_name")?.texts()?;
+            ("antenna_name", [names.clone(), names])
+        };
+        if baselines[0].len() != baselines[1].len() {
+            return Err(damaged!("some baselines have only one antenna"));
+        }
+        let lengths = [times.len(), baselines[0].len(), frequencies.len(), polarizations.len()];
+        let axes = Axes {
+            names: ["time", axis, "frequency", "polarization"],
+            lengths,
+        };
+        // Older files have small numbers instead of booleans.
+        let vis_types = [DType::Complex64, DType::Complex128, DType::Float32, DType::Float64];
+        let (flag_types, weight_types) = (
+            [DType::Bool, DType::Int8, DType::UInt8],
+            [DType::Float32, DType::Float64],
+        );
+        let about = group.group("antenna_xds")?;
+        let (mut data, mut fields) = (Vec::new(), Vec::new());
+        for (name, about) in map(group.attributes(), "data_groups")? {
+            let Some(vis) = about.get("correlated_data").and_then(Value::as_str) else {
+                return Err(damaged!("the data group {name} has no visibilities"));
+            };
+            let array = |key: &str, axes: &Axes, types: &[DType]| match about.get(key).and_then(Value::as_str) {
+                Some(name) => axes.check(group.array(name)?, types).map(Some),
+                None => Ok(None),
+            };
+            let uvw = array("uvw", &axes.with_uvw(), &[DType::Float64])?;
+            uvw.iter().try_for_each(|uvw| check_unit(uvw, "m"))?;
+            data.push(Data {
+                name: name.clone(),
+                vis: axes.check(group.array(vis)?, &vis_types)?,
+                flags: array("flag", &axes, &flag_types)?,
+                weights: array("weight", &axes, &weight_types)?,
+                uvw,
+                fields: None,
+            });
+            fields.push(match about.get("field_and_source").and_then(Value::as_str) {
+                Some(name) => fields_of(group, &group.group(name)?, times.len())?,
+                None => (Vec::new(), Vec::new()),
+            });
+        }
+        // The first is the one that one gets without asking for another.
+        if let Some(base) = data.iter().position(|data| data.name == "base") {
+            data[..=base].rotate_right(1);
+            fields[..=base].rotate_right(1);
+        }
+        let constant = |attributes: &Map, name| attributes.get(name)?.get("data")?.as_f64();
+        let integration_time = if group.has("EFFECTIVE_INTEGRATION_TIME") {
+            let array = group.array("EFFECTIVE_INTEGRATION_TIME")?;
+            let array = axes.with_rows_only().check(array, &[DType::Float64])?;
+            check_unit(&array, "s")?;
+            IntegrationTime::Each(Box::new(array))
+        } else {
+            constant(&time.attributes, "integration_time").map_or(IntegrationTime::Unknown, IntegrationTime::Same)
+        };
+        let scans = if group.has("scan_name") {
+            group.array("scan_name")?.texts()?
+        } else {
+            Vec::new()
+        };
+        let scans: Option<Vec<i32>> = scans.iter().map(|scan| scan.parse().ok()).collect();
+        let width = constant(&frequency.attributes, "channel_width");
+        Ok(Partition {
+            telescope: telescope(&about)?,
+            antennas: antennas(group, &about)?,
+            time_scale,
+            baselines,
+            channel_widths: width.map(|width| vec![width; frequencies.len()]).unwrap_or_default(),
+            frequencies,
+            polarizations,
+            fields,
+            grid: Grid {
+                scans: scans.filter(|scans| scans.len() == times.len()),
+                times,
+                integration_time,
+                antennas: Default::default(),
+                data,
+            },
+        })
+    }
+}
+
+/// The axes that all large arrays of a part have in common.
+struct Axes {
+    names: [&'static str; 4],
+    lengths: [usize; 4],
+}
+
+impl Axes {
+    fn with_uvw(&self) -> Axes {
+        Axes {
+            names: [self.names[0], self.names[1], "uvw_label", ""],
+            lengths: [self.lengths[0], self.lengths[1], 3, 0],
+        }
+    }
+
+    fn with_rows_only(&self) -> Axes {
+        Axes {
+            names: [self.names[0], self.names[1], "", ""],
+            lengths: [self.lengths[0], self.lengths[1], 0, 0],
+        }
+    }
+
+    fn check(&self, array: Array, types: &[DType]) -> Result<Array> {
+        let dtype = array.dtype()?;
+        if !types.contains(&dtype) {
+            return Err(unsupported!("{}: its type is {}", array.path().display(), dtype.name()));
+        }
+        let n = self.names.iter().take_while(|name| !name.is_empty()).count();
+        let (names, lengths) = (&self.names[..n], &self.lengths[..n]);
+        let has_names = array.dimensions.is_empty() || array.dimensions == names;
+        if has_names && array.shape == lengths {
+            return Ok(array);
+        }
+        let (path, shape, dimensions) = (array.path().display(), &array.shape, &array.dimensions);
+        Err(unsupported!(
+            "{path}: its axes are {dimensions:?} {shape:?}, and should be {names:?} {lengths:?}"
+        ))
+    }
+}
+
+/// All fields that a data group speaks of, and for each time which of them it is.
+fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, Vec<usize>)> {
+    // A single dish has no phase center.
+    let centers = ["FIELD_PHASE_CENTER_DIRECTION", "FIELD_REFERENCE_CENTER_DIRECTION"];
+    let Some(center) = centers.into_iter().find(|name| about.has(name)) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let center = about.array(center)?;
+    check_unit(&center, "rad")?;
+    let (names, directions) = (about.array("field_name")?.texts()?, center.values::<f64>()?);
+    if directions.len() != 2 * names.len() {
+        return Err(damaged!(
+            "{}: {} fields have {} angles",
+            about.path().display(),
+            names.len(),
+            directions.len()
+        ));
+    }
+    // The names that casacore has for the common ones.
+    let frame = match text(&center.attributes, "frame").unwrap_or_default().to_uppercase() {
+        frame if frame == "FK5" => "J2000".to_owned(),
+        frame if frame == "FK4" => "B1950".to_owned(),
+        frame => frame,
+    };
+    // Something that moves has a direction for each time. As in version 2, the first of them is the one of the field.
+    let mut places = HashMap::new();
+    for (i, name) in names.iter().enumerate() {
+        places.entry(name.as_str()).or_insert(i);
+    }
+    let mut fields = Vec::new();
+    let mut numbers = HashMap::new();
+    let mut seen = Vec::new();
+    for name in group.array("field_name")?.texts()? {
+        let Some(&place) = places.get(name.as_str()) else {
+            return Err(damaged!(
+                "{}: there is nothing about the field {name}",
+                about.path().display()
+            ));
+        };
+        seen.push(*numbers.entry(place).or_insert_with(|| {
+            fields.push(Field {
+                name,
+                direction: [directions[2 * place], directions[2 * place + 1]],
+                frame: frame.clone(),
+            });
+            fields.len() - 1
+        }));
+    }
+    if seen.len() != times {
+        return Err(damaged!(
+            "there are {times} times, and {} of them have a field",
+            seen.len()
+        ));
+    }
+    Ok((fields, seen))
+}
+
+fn telescope(about: &Group) -> Result<String> {
+    if let Some(name) = text(about.attributes(), "overall_telescope_name") {
+        return Ok(name.to_owned());
+    }
+    let names = if about.has("telescope_name") {
+        about.array("telescope_name")?.texts()?
+    } else {
+        Vec::new()
+    };
+    Ok(names.into_iter().next().unwrap_or_default())
+}
+
+fn antennas(group: &Group, about: &Group) -> Result<Antennas> {
+    let numbers = |name, unit| {
+        let array = about.array(name)?;
+        check_unit(&array, unit)?;
+        array.values::<f64>()
+    };
+    // xarray leaves out what the group around it has as well.
+    let owner = if about.has("antenna_name") { about } else { group };
+    let names = owner.array("antenna_name")?.texts()?;
+    let positions = numbers("ANTENNA_POSITION", "m")?;
+    let has_diameters = about.has("ANTENNA_DISH_DIAMETER");
+    let diameters = if has_diameters {
+        numbers("ANTENNA_DISH_DIAMETER", "m")?
+    } else {
+        Vec::new()
+    };
+    if positions.len() != 3 * names.len() || has_diameters && diameters.len() != names.len() {
+        return Err(damaged!(
+            "{}: not every antenna has a position and a diameter",
+            about.path().display()
+        ));
+    }
+    Ok(Antennas {
+        names,
+        positions,
+        diameters,
+    })
+}
+
+/// The antennas and fields of the parts so far. Every part has its own list, and the observation has one.
+#[derive(Default)]
+struct Known {
+    antennas: Antennas,
+    antenna_places: HashMap<String, usize>,
+    fields: Vec<Field>,
+    field_places: HashMap<(String, [u64; 2], String), usize>,
+}
+
+impl Known {
+    fn part(&mut self, partition: Partition) -> Result<Part> {
+        self.add_antennas(&partition.antennas)?;
+        let mut grid = partition.grid;
+        for (names, places) in partition.baselines.iter().zip(&mut grid.antennas) {
+            let place = |name: &String| self.antenna_places.get(name).map(|&place| place as i32);
+            let found: Option<Vec<_>> = names.iter().map(place).collect();
+            *places = found.ok_or_else(|| damaged!("a baseline has an antenna that the list of them does not have"))?;
+        }
+        for (data, (fields, seen)) in grid.data.iter_mut().zip(partition.fields) {
+            let places: Vec<_> = fields.into_iter().map(|field| self.add_field(field)).collect();
+            data.fields = (!places.is_empty()).then(|| seen.iter().map(|&field| places[field]).collect());
+        }
+        Ok(Part {
+            frequencies: partition.frequencies,
+            channel_widths: partition.channel_widths,
+            polarizations: partition.polarizations,
+            data: grid.data.iter().map(|data| data.name.clone()).collect(),
+            rows: grid.times.len() as u64 * grid.antennas[0].len() as u64,
+            reader: Box::new(grid),
+        })
+    }
+
+    fn add_antennas(&mut self, others: &Antennas) -> Result<()> {
+        let known = &mut self.antennas;
+        for (i, name) in others.names.iter().enumerate() {
+            let position = &others.positions[3 * i..][..3];
+            match self.antenna_places.entry(name.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(known.names.len());
+                    known.names.push(name.clone());
+                    known.positions.extend(position);
+                    known.diameters.extend(others.diameters.get(i));
+                }
+                Entry::Occupied(entry) if known.positions[3 * entry.get()..][..3] != *position => {
+                    return Err(unsupported!("the antenna {name} is at different places in the parts"));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        // If only some of them have a diameter, nobody could tell which.
+        if known.diameters.len() != known.names.len() {
+            known.diameters.clear();
+        }
+        Ok(())
+    }
+
+    fn add_field(&mut self, field: Field) -> i32 {
+        let key = (
+            field.name.clone(),
+            field.direction.map(f64::to_bits),
+            field.frame.clone(),
+        );
+        *self.field_places.entry(key).or_insert_with(|| {
+            self.fields.push(field);
+            self.fields.len() - 1
+        }) as i32
+    }
+}
+
+impl Reader for Grid {
+    fn has(&self, quantity: Quantity, data: usize) -> bool {
+        let data = &self.data[data];
+        match quantity {
+            Quantity::Flags => data.flags.is_some(),
+            Quantity::Weights => data.weights.is_some(),
+            Quantity::Uvw => data.uvw.is_some(),
+            Quantity::Field => data.fields.is_some(),
+            Quantity::Scan => self.scans.is_some(),
+            Quantity::IntegrationTime => !matches!(self.integration_time, IntegrationTime::Unknown),
+            Quantity::Vis | Quantity::Time | Quantity::Antenna1 | Quantity::Antenna2 => true,
+        }
+    }
+
+    fn dtype(&self, quantity: Quantity, data: usize) -> DType {
+        let dtype = |array: Option<&Array>| array.and_then(|array| array.dtype().ok());
+        let data = &self.data[data];
+        let array = match quantity {
+            Quantity::Vis => dtype(Some(&data.vis)),
+            Quantity::Weights => dtype(data.weights.as_ref()),
+            Quantity::Flags => Some(DType::Bool),
+            Quantity::Antenna1 | Quantity::Antenna2 | Quantity::Field | Quantity::Scan => Some(DType::Int32),
+            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => Some(DType::Float64),
+        };
+        // `open` has checked that all of them have numbers.
+        array.unwrap_or(DType::Float32)
+    }
+
+    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let rows: Vec<_> = (0..selection.rows.len()).map(|i| selection.rows.get(i)).collect();
+        let baselines = self.antennas[0].len();
+        let time = |row: u64| row as usize / baselines;
+        let baseline = |row: u64| row as usize % baselines;
+        let section = [span(selection.channels), span(selection.polarizations)];
+        let data = &self.data[selection.data];
+        for (quantity, out) in outputs {
+            let array = match quantity {
+                Quantity::Vis => Some(&data.vis),
+                Quantity::Flags => data.flags.as_ref(),
+                Quantity::Weights => data.weights.as_ref(),
+                _ => None,
+            };
+            if let Some(array) = array {
+                array.read_rows(2, &rows, &section, out, threads)?;
+            }
+            if quantity == Quantity::Flags {
+                out.iter_mut().for_each(|flag| *flag = u8::from(*flag != 0));
+                self.flag_missing(data, &rows, out, threads)?;
+            }
+            match quantity {
+                Quantity::Vis | Quantity::Flags | Quantity::Weights => {}
+                Quantity::Uvw => {
+                    let mut uvw = data.uvw.iter();
+                    uvw.try_for_each(|uvw| uvw.read_rows(2, &rows, &[Span::first(3)], out, threads))?;
+                }
+                Quantity::Time => each(&rows, out, |row| self.times[time(row)].to_ne_bytes()),
+                Quantity::IntegrationTime => match &self.integration_time {
+                    IntegrationTime::Each(array) => array.read_rows(2, &rows, &[], out, threads)?,
+                    IntegrationTime::Same(seconds) => each(&rows, out, |_| seconds.to_ne_bytes()),
+                    IntegrationTime::Unknown => {}
+                },
+                Quantity::Antenna1 => each(&rows, out, |row| self.antennas[0][baseline(row)].to_ne_bytes()),
+                Quantity::Antenna2 => each(&rows, out, |row| self.antennas[1][baseline(row)].to_ne_bytes()),
+                Quantity::Field => {
+                    let fields = data.fields.as_deref().unwrap_or_default();
+                    each(&rows, out, |row| fields[time(row)].to_ne_bytes());
+                }
+                Quantity::Scan => {
+                    let scans = self.scans.as_deref().unwrap_or_default();
+                    each(&rows, out, |row| scans[time(row)].to_ne_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Grid {
+    /// Flag all rows that are only there to fill the grid.
+    fn flag_missing(&self, data: &Data, rows: &[u64], flags: &mut [u8], threads: usize) -> Result<()> {
+        // One number of these is enough to know.
+        let (array, section) = match (&self.integration_time, &data.uvw) {
+            (IntegrationTime::Each(array), _) => (&**array, vec![]),
+            (_, Some(uvw)) => (uvw, vec![Span::first(1)]),
+            _ => return Ok(()),
+        };
+        let mut numbers = bolide_base::Array::new(DType::Float64, &[rows.len()])?;
+        array.read_rows(2, rows, &section, numbers.bytes_mut(), threads)?;
+        let size = (flags.len() / rows.len()).max(1);
+        for (flags, _) in flags
+            .chunks_mut(size)
+            .zip(numbers.numbers::<f64>())
+            .filter(|(_, number)| number.is_nan())
+        {
+            flags.fill(1);
+        }
+        Ok(())
+    }
+}
+
+/// Write one number for each row.
+fn each<const N: usize>(rows: &[u64], out: &mut [u8], number: impl Fn(u64) -> [u8; N]) {
+    for (&row, out) in rows.iter().zip(out.as_chunks_mut().0) {
+        *out = number(row);
+    }
+}
+
+fn text<'a>(attributes: &'a Map, name: &str) -> Option<&'a str> {
+    attributes.get(name).and_then(Value::as_str)
+}
+
+fn map<'a>(attributes: &'a Map, name: &str) -> Result<&'a Map> {
+    let map = attributes.get(name).and_then(Value::as_object);
+    map.ok_or_else(|| damaged!("the attribute {name} has the wrong form"))
+}
+
+/// Numbers in another unit than the one that the standard demands would be wrong without a word.
+fn check_unit(array: &Array, unit: &str) -> Result<()> {
+    // Older files have a list with one unit for each axis or value.
+    let is_right = |found: &Value| match found {
+        Value::Array(units) => units.iter().all(|found| found == unit),
+        found => found == unit,
+    };
+    match array.attributes.get("units") {
+        Some(found) if !is_right(found) => Err(unsupported!(
+            "{}: the unit is {found}, and has to be {unit}",
+            array.path().display()
+        )),
+        _ => Ok(()),
+    }
+}

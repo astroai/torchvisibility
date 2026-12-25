@@ -248,15 +248,7 @@ fn dictionary<'py>(py: Python<'py>, record: &Record) -> PyResult<Bound<'py, PyDi
 fn object<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
     Ok(match value {
         Value::Scalar(_, values) => list(py, values)?.get_item(0)?,
-        Value::Array { shape, values, .. } => {
-            let mut made = list(py, values)?;
-            for &n in shape.iter().skip(1).rev() {
-                let parts = made.len().checked_div(n).unwrap_or(0);
-                let parts = (0..parts).map(|i| made.get_slice(i * n, (i + 1) * n));
-                made = PyList::new(py, parts.collect::<Vec<_>>())?;
-            }
-            made.into_any()
-        }
+        Value::Array { shape, values, .. } => super::nested(list(py, values)?, shape)?.into_any(),
         Value::Table(name) => name.into_pyobject(py)?.into_any(),
         Value::Record(record) => dictionary(py, record)?.into_any(),
     })

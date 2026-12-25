@@ -1,0 +1,30 @@
+//! Reads arrays of Zarr, version 2 and 3, straight into the memory of the caller.
+//!
+//! An array is written in chunks, and each of them is a file that is compressed on its own. A thread reads and decodes
+//! one chunk at a time. If the result takes a chunk as it is, it is decoded there and never copied.
+//!
+//! ```no_run
+//! use zarray::{Group, Span};
+//!
+//! let group = Group::open("observation.zarr/part_0")?;
+//! let array = group.array("VISIBILITY")?;
+//! let mut bytes = vec![0; array.len() * array.dtype()?.size()];
+//! array.read(&Span::whole(&array.shape), &mut bytes, 4)?;
+//! # Ok::<_, bolide_base::Error>(())
+//! ```
+
+mod array;
+mod blosc;
+mod codec;
+mod error;
+mod group;
+mod kind;
+mod read;
+
+pub use array::Array;
+pub use group::Group;
+pub use kind::Kind;
+pub use read::Span;
+/// What attributes hold.
+pub use serde_json::Value;
+pub type Map = serde_json::Map<String, Value>;

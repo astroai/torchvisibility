@@ -7,6 +7,7 @@ mod convert;
 mod error;
 mod fits;
 mod ms2;
+mod ms4;
 mod observation;
 #[cfg(feature = "python")]
 pub mod python;

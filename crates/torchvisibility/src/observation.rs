@@ -8,7 +8,7 @@ use casatable::{Rows, Span};
 
 use crate::convert::convert;
 use crate::error::{argument, unsupported};
-use crate::{ms2, uvfits};
+use crate::{ms2, ms4, uvfits};
 
 /// A file with visibilities, or a folder of files.
 pub struct Observation {
@@ -50,8 +50,7 @@ pub struct Part {
     pub channel_widths: Vec<f64>,
     /// Such as `XX` or `RL`.
     pub polarizations: Vec<String>,
-    /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`. The first are the ones that one gets without
-    /// asking for others.
+    /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`. One gets the first without asking for others.
     pub data: Vec<String>,
     pub rows: u64,
     pub(crate) reader: Box<dyn Reader>,
@@ -60,8 +59,8 @@ pub struct Part {
 /// What can be read of every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantity {
-    /// Visibilities, by their place in [`Part::data`]: rows, channels, polarizations.
-    Vis(usize),
+    /// Visibilities: rows, channels, polarizations.
+    Vis,
     /// Where a visibility should not be used, in the same shape.
     Flags,
     /// How much a visibility counts, in the same shape.
@@ -82,7 +81,7 @@ pub enum Quantity {
 impl Quantity {
     /// How many axes follow the rows.
     fn is_spectral(self) -> bool {
-        matches!(self, Quantity::Vis(_) | Quantity::Flags | Quantity::Weights)
+        matches!(self, Quantity::Vis | Quantity::Flags | Quantity::Weights)
     }
 }
 
@@ -92,15 +91,17 @@ pub struct Selection<'a> {
     pub rows: Rows<'a>,
     pub channels: Span,
     pub polarizations: Span,
+    /// Which visibilities, by their place in [`Part::data`]. In some formats each has its own flags, weights and uvw.
+    pub data: usize,
 }
 
 /// How a format reads the rows of a part.
 pub(crate) trait Reader: Send + Sync {
-    /// Whether the file has this. Some have no weights, for example.
-    fn has(&self, quantity: Quantity) -> bool;
+    /// Whether the file has this for these visibilities. Some have no weights, for example.
+    fn has(&self, quantity: Quantity, data: usize) -> bool;
 
     /// The type in which the file has this, or the closest one that tensors have.
-    fn dtype(&self, quantity: Quantity) -> DType;
+    fn dtype(&self, quantity: Quantity, data: usize) -> DType;
 
     /// Fill each of these with the selected numbers, in the type that `dtype` says. Everything is asked at once,
     /// because in some formats visibilities, flags and weights are in the same place.
@@ -113,6 +114,9 @@ impl Observation {
         let path = path.as_ref();
         if path.join("table.dat").exists() {
             return ms2::open(path);
+        }
+        if zarray::Group::is_at(path) {
+            return ms4::open(path);
         }
         let mut start = [0; 80];
         if !path.is_dir() {
@@ -135,16 +139,16 @@ impl Part {
         self.frequencies.len()
     }
 
-    pub fn has(&self, quantity: Quantity) -> bool {
-        match quantity {
-            Quantity::Vis(i) if i >= self.data.len() => false,
-            _ => self.reader.has(quantity),
-        }
+    /// Whether there is this for the visibilities with the place `data` in [`Part::data`].
+    pub fn has(&self, quantity: Quantity, data: usize) -> bool {
+        // Some files have everything but visibilities.
+        let is_there = data < self.data.len() || data == 0 && quantity != Quantity::Vis;
+        is_there && self.reader.has(quantity, data)
     }
 
     /// The type in which this is read, if nobody asks for another one.
-    pub fn dtype(&self, quantity: Quantity) -> DType {
-        self.reader.dtype(quantity)
+    pub fn dtype(&self, quantity: Quantity, data: usize) -> DType {
+        self.reader.dtype(quantity, data)
     }
 
     /// The shape of what a selection reads.
@@ -179,10 +183,10 @@ impl Part {
         let mut direct = Vec::new();
         let mut converted = Vec::new();
         for (quantity, dtype, out) in outputs {
-            if !self.has(quantity) {
+            if !self.has(quantity, selection.data) {
                 return Err(argument!("the file has no {quantity:?} for this part"));
             }
-            let (native, shape) = (self.dtype(quantity), self.shape(quantity, selection));
+            let (native, shape) = (self.dtype(quantity, selection.data), self.shape(quantity, selection));
             let wanted = bolide_base::array::bytes_for(dtype, &shape)?;
             if out.len() != wanted {
                 return Err(argument!(

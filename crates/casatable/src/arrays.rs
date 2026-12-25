@@ -110,8 +110,7 @@ impl ArrayFile {
         if let Encoding::Plain { swapped, .. } = encoding(DataType::UInt, self.is_big)? {
             swap(&mut places, swapped);
         }
-        let place = |bytes: &[u8]| u64::from(u32::from_ne_bytes(bytes.try_into().expect("it has four bytes")));
-        let string = |bytes: &[u8]| match place(bytes) {
+        let string = |&place: &[u8; 4]| match u64::from(u32::from_ne_bytes(place)) {
             0 => Ok(String::new()),
             start => {
                 let length = self.number(&self.source.read_range(start..start + 4)?, 0);
@@ -119,6 +118,6 @@ impl ArrayFile {
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
             }
         };
-        places.chunks_exact(4).map(string).collect()
+        places.as_chunks::<4>().0.iter().map(string).collect()
     }
 }

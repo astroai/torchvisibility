@@ -12,6 +12,7 @@ license = "MIT"
 # The foundation that all formats share. A copy of github.com/astroai/bolide has to lie next to this folder.
 bolide-base = { path = "../bolide/crates/bolide-base" }
 casatable = { path = "crates/casatable" }
+zarray = { path = "crates/zarray" }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 
 [workspace.lints.rust]

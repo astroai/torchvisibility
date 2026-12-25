@@ -1,0 +1,135 @@
+//! Groups: folders of arrays and other groups, with attributes.
+
+use std::path::{Component, Path, PathBuf};
+
+use bolide_base::{Error, File, Result, Source};
+use serde_json::Value;
+
+use crate::error::{argument, damaged, unsupported};
+use crate::{Array, Map};
+
+/// The largest file with a description. Real ones have some kilobytes.
+const LONGEST: u64 = 1 << 26;
+
+/// A folder of arrays and other groups.
+#[derive(Clone, Debug)]
+pub struct Group {
+    path: PathBuf,
+    attributes: Map,
+}
+
+impl Group {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Group> {
+        let path = path.into();
+        let attributes = match json(&path.join("zarr.json"))? {
+            Some(about) => {
+                check_version(&path, &about)?;
+                if about.get("node_type").and_then(Value::as_str) != Some("group") {
+                    return Err(argument!("{}: this is no group", path.display()));
+                }
+                about.get("attributes").cloned()
+            }
+            None if json(&path.join(".zgroup"))?.is_some() => json(&path.join(".zattrs"))?,
+            None => return Err(Error::Missing(format!("{}: this is no group of Zarr", path.display()))),
+        };
+        Ok(Group {
+            path,
+            attributes: map(attributes),
+        })
+    }
+
+    /// Whether there is a group in this folder.
+    pub fn is_at(path: &Path) -> bool {
+        path.join(".zgroup").is_file() || path.join("zarr.json").is_file()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn attributes(&self) -> &Map {
+        &self.attributes
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.inside(name).is_ok_and(|path| path.is_dir())
+    }
+
+    pub fn has_group(&self, name: &str) -> bool {
+        let is_group = |path: PathBuf| match json(&path.join("zarr.json")) {
+            Ok(Some(about)) => about.get("node_type").and_then(Value::as_str) == Some("group"),
+            _ => path.join(".zgroup").is_file(),
+        };
+        self.inside(name).is_ok_and(is_group)
+    }
+
+    pub fn group(&self, name: &str) -> Result<Group> {
+        Group::open(self.inside(name)?)
+    }
+
+    pub fn array(&self, name: &str) -> Result<Array> {
+        let path = self.inside(name)?;
+        let open = || match json(&path.join("zarr.json"))? {
+            Some(about) => {
+                check_version(&path, &about)?;
+                Array::version_3(&path, &about)
+            }
+            None => {
+                let about = json(&path.join(".zarray"))?;
+                let about = about.ok_or_else(|| Error::Missing("this is no array of Zarr".into()))?;
+                Array::version_2(&path, &about, map(json(&path.join(".zattrs"))?))
+            }
+        };
+        open().map_err(|error| error.at(path.display()))
+    }
+
+    /// The names of all folders in this one, in the order of the alphabet.
+    pub fn names(&self) -> Result<Vec<String>> {
+        let entries = std::fs::read_dir(&self.path).map_err(|error| Error::io(&self.path, &error))?;
+        let folders = entries.flatten().filter(|entry| entry.path().is_dir());
+        let mut names: Vec<_> = folders
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// The path of something in this group. A name in a file could lead out of it.
+    fn inside(&self, name: &str) -> Result<PathBuf> {
+        let is_inside = Path::new(name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        if name.is_empty() || !is_inside {
+            return Err(damaged!("{}: {name:?} is not in this group", self.path.display()));
+        }
+        Ok(self.path.join(name))
+    }
+}
+
+fn check_version(path: &Path, about: &Value) -> Result<()> {
+    match about.get("zarr_format").and_then(Value::as_u64) {
+        Some(3) => Ok(()),
+        version => Err(unsupported!("{}: the version of Zarr is {version:?}", path.display())),
+    }
+}
+
+/// A description, if there is such a file.
+fn json(path: &Path) -> Result<Option<Value>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(Error::Missing(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.size() > LONGEST {
+        return Err(damaged!("{}: this file is too long", path.display()));
+    }
+    let value = serde_json::from_slice(&file.read_range(0..file.size())?);
+    value.map(Some).map_err(|error| damaged!("{}: {error}", path.display()))
+}
+
+fn map(value: Option<Value>) -> Map {
+    match value {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}

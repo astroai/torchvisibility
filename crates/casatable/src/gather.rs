@@ -349,7 +349,7 @@ const BYTES_OF_BITS: [[u8; 8]; 256] = {
     let mut table = [[0; 8]; 256];
     let mut i = 0;
     while i < 256 * 8 {
-        table[i / 8][i % 8] = (i / 8 >> (i % 8) & 1) as u8;
+        table[i / 8][i % 8] = ((i / 8) >> (i % 8) & 1) as u8;
         i += 1;
     }
     table

@@ -404,7 +404,7 @@ struct Band {
 }
 
 impl Reader for Band {
-    fn has(&self, quantity: Quantity) -> bool {
+    fn has(&self, quantity: Quantity, _data: usize) -> bool {
         let groups = &self.common.groups;
         match quantity {
             Quantity::Scan => false,
@@ -414,9 +414,9 @@ impl Reader for Band {
         }
     }
 
-    fn dtype(&self, quantity: Quantity) -> DType {
+    fn dtype(&self, quantity: Quantity, _data: usize) -> DType {
         match quantity {
-            Quantity::Vis(_) => DType::Complex64,
+            Quantity::Vis => DType::Complex64,
             Quantity::Flags => DType::Bool,
             Quantity::Weights => DType::Float32,
             Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => DType::Float64,
@@ -496,7 +496,7 @@ type Output<'a> = (Quantity, usize, &'a mut [u8]);
 
 impl Band {
     fn read_part(&self, rows: &Rows, places: &Places, outs: Vec<Output>) -> Result<()> {
-        let is_spectral = |out: &Output| matches!(out.0, Quantity::Vis(_) | Quantity::Flags | Quantity::Weights);
+        let is_spectral = |out: &Output| matches!(out.0, Quantity::Vis | Quantity::Flags | Quantity::Weights);
         let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.into_iter().partition(is_spectral);
         let groups = &self.common.groups;
         let (parameters, visibilities) = (0..groups.parameters.len() * NUMBER, places.bytes());
@@ -600,7 +600,7 @@ fn visibilities_of(row: usize, bytes: &[u8], places: &Places, outs: &mut [Output
     for (quantity, row_bytes, out) in outs {
         let out = &mut out[row * *row_bytes..][..*row_bytes];
         match quantity {
-            Quantity::Vis(_) => places.decode(bytes, out, |&[a, b, c, d, e, f, g, h, ..]| {
+            Quantity::Vis => places.decode(bytes, out, |&[a, b, c, d, e, f, g, h, ..]| {
                 let [real, imaginary] = [[a, b, c, d], [e, f, g, h]].map(|x| f32::from_be_bytes(x).to_ne_bytes());
                 let mut both = [0; 8];
                 both[..4].copy_from_slice(&real);

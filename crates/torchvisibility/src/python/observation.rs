@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, DType, Element, Error, pool};
+use bolide_base::{Array, DType, Element, pool};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -13,7 +13,7 @@ use super::select;
 use crate::{Observation, Part, Quantity, Selection, Span};
 
 const QUANTITIES: [(&str, Quantity); 10] = [
-    ("vis", Quantity::Vis(0)),
+    ("vis", Quantity::Vis),
     ("flags", Quantity::Flags),
     ("weights", Quantity::Weights),
     ("uvw", Quantity::Uvw),
@@ -192,7 +192,7 @@ impl PyPart {
     /// What can be read, such as `vis` and `uvw`.
     #[getter]
     fn quantities(&self) -> Vec<&'static str> {
-        let has = |(_, quantity): &&(_, Quantity)| self.part.has(*quantity);
+        let has = |(_, quantity): &&(_, Quantity)| self.part.has(*quantity, 0);
         QUANTITIES.iter().filter(has).map(|(name, _)| *name).collect()
     }
 
@@ -232,7 +232,7 @@ impl PyPart {
     ///     polarizations: a number, a slice, a name or a list of names.
     ///     quantities: any of vis, flags, weights, uvw, time, integration_time, antenna1, antenna2, field and scan.
     ///         Without this it is the first four, or those of them that the file has.
-    ///     data: which visibilities, by their name in `data`. The first ones are the ones that were measured.
+    ///     data: which visibilities, by their name in `data`. Without this it is the first name there.
     ///     dtypes: a type for each quantity that should not have the type of the file, as in {"uvw": "float32"}.
     ///     out: a dictionary of tensors of any library for the results, in the memory of the CPU.
     ///     library: torch, jax or numpy, if it is not the one that the observation was opened with.
@@ -257,7 +257,9 @@ impl PyPart {
         let (rows, is_single) = select::rows(rows, part.rows)?;
         let (channels, keeps_channels) = select::axis(channels, part.channels())?;
         let (polarizations, keeps_polarizations) = self.polarization_span(polarizations)?;
+        let data = data.map_or(Ok(0), |data| self.data_named(data))?;
         let selection = Selection {
+            data,
             rows,
             channels,
             polarizations,
@@ -266,7 +268,9 @@ impl PyPart {
             (Some(names), _) => names,
             (None, Some(out)) => out.keys().extract()?,
             (None, None) => {
-                let usual = QUANTITIES[..USUAL].iter().filter(|(_, quantity)| part.has(*quantity));
+                let usual = QUANTITIES[..USUAL]
+                    .iter()
+                    .filter(|(_, quantity)| part.has(*quantity, data));
                 usual.map(|(name, _)| name.to_string()).collect()
             }
         };
@@ -292,7 +296,7 @@ impl PyPart {
             let dtype = match (wanted, &view) {
                 (Some(wanted), _) => dtype_of(&wanted)?,
                 (None, Some(view)) => view.dtype(),
-                (None, None) => part.dtype(quantity),
+                (None, None) => part.dtype(quantity, data),
             };
             let target = match view {
                 Some(view) => {
@@ -327,9 +331,9 @@ impl PyPart {
         Ok(result)
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Py<PyObservation>, usize))> {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let module = py.import("torchvisibility._core")?;
-        Ok((module.getattr("_part")?, (self.observation.clone_ref(py), self.i)))
+        (module.getattr("_part")?, (self.observation.clone_ref(py), self.i)).into_pyobject(py)
     }
 
     fn __repr__(&self) -> String {
@@ -363,29 +367,23 @@ enum Target {
 }
 
 impl PyPart {
-    fn quantity(&self, name: &str, data: Option<&str>) -> PyResult<Quantity> {
-        let found = QUANTITIES
-            .iter()
-            .find(|(other, _)| *other == name)
-            .map(|(_, quantity)| *quantity);
-        let quantity = found.ok_or_else(|| {
+    fn quantity(&self, name: &str, data: usize) -> PyResult<Quantity> {
+        let found = QUANTITIES.iter().find(|(other, _)| *other == name);
+        let Some(&(_, quantity)) = found else {
             let names: Vec<_> = QUANTITIES.iter().map(|(name, _)| *name).collect();
-            PyValueError::new_err(format!("there is no quantity {name}, but {}", names.join(", ")))
-        })?;
-        let (Quantity::Vis(_), names) = (quantity, &self.part.data) else {
-            return match self.part.has(quantity) {
-                true => Ok(quantity),
-                false => Err(PyValueError::new_err(format!("the file has no {name} for this part"))),
-            };
+            let text = format!("there is no quantity {name}, but {}", names.join(", "));
+            return Err(PyValueError::new_err(text));
         };
-        let i = data.map_or((!names.is_empty()).then_some(0), |data| {
-            names.iter().position(|name| name == data)
-        });
-        let i = i.ok_or_else(|| {
-            let text = format!("there are no visibilities {}, but {names:?}", data.unwrap_or_default());
-            PyValueError::new_err(text)
-        })?;
-        Ok(Quantity::Vis(i))
+        if !self.part.has(quantity, data) {
+            return Err(PyValueError::new_err(format!("the file has no {name} for this part")));
+        }
+        Ok(quantity)
+    }
+
+    fn data_named(&self, name: &str) -> PyResult<usize> {
+        let names = &self.part.data;
+        let place = names.iter().position(|other| other == name);
+        place.ok_or_else(|| PyValueError::new_err(format!("there are no visibilities {name}, but {names:?}")))
     }
 
     /// Polarizations can also be chosen by their names, if they are equally far from each other in the file.
@@ -445,6 +443,6 @@ fn tensor<'py, T: Element>(
     shape: &[usize],
     library: Library,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let array = Array::of(numbers, shape).map_err(Error::from)?;
+    let array = Array::of(numbers, shape)?;
     array.into_python(py, library)
 }

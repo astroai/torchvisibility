@@ -34,3 +34,12 @@ fn each<const A: usize, const B: usize>(one: impl Fn([u8; A]) -> [u8; B] + Sync)
         }
     }
 }
+
+/// The same part of an axis, for arrays of Zarr.
+pub fn span(span: casatable::Span) -> zarray::Span {
+    zarray::Span {
+        start: span.start,
+        count: span.count,
+        step: span.step,
+    }
+}
