@@ -1,5 +1,7 @@
 """How long the first read of an observation takes, when nothing of it is in the memory of the system.
 
+The libraries take turns, because shared storage is faster at some times than at others, and what counts is the median.
+
 python benchmarks/cold.py FILE... [--threads 1 4] [--only torchvisibility casacore arcae xradio] [--what all channels rows]
 """
 
@@ -9,6 +11,7 @@ import io
 import itertools
 import os
 import pathlib
+import statistics
 import time
 import warnings
 
@@ -28,24 +31,20 @@ def main():
     parser.add_argument("files", nargs="+", type=pathlib.Path)
     parser.add_argument("--what", nargs="+", default=["all", "channels", "rows"])
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 4])
-    parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--only", nargs="+", default=["torchvisibility", "casacore", "arcae", "xradio"])
     options = parser.parse_args()
     warnings.filterwarnings("ignore")
     for path, what, threads in itertools.product(options.files, options.what, options.threads):
-        line = []
-        for name in options.only:
-            work = getattr(read, name)(path, what, threads)
-            if work is None:
-                continue
-            times = []
-            for _ in range(options.repeat):
-                forget(path)
-                start = time.perf_counter()
-                with contextlib.redirect_stderr(io.StringIO()):
-                    work()
-                times.append(time.perf_counter() - start)
-            line.append(f"{name} {min(times):.3f}")
+        works = {name: getattr(read, name)(path, what, threads) for name in options.only}
+        times = {name: [] for name, work in works.items() if work}
+        for name in list(times) * options.repeat:
+            forget(path)
+            start = time.perf_counter()
+            with contextlib.redirect_stderr(io.StringIO()):
+                works[name]()
+            times[name].append(time.perf_counter() - start)
+        line = [f"{name} {statistics.median(values):.3f}" for name, values in times.items()]
         print(f"{path.name[:30]:30} {what:8} {threads} threads, s: {', '.join(line)}", flush=True)
 
 

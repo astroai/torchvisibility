@@ -1,1 +1,94 @@
 # torchvisibility
+
+Reads radio visibilities straight into tensors of PyTorch and JAX: Measurement Sets of version 2 and 4, UVFITS and UVH5.
+It is written in Rust from the descriptions of the formats, and needs neither casacore, HDF5, dask nor NumPy.
+
+```python
+import torchvisibility as tv
+
+observation = tv.open("observation.ms")  # or .ps.zarr, .uvfits, .uvh5; tv.open(path, "jax") gives arrays of JAX
+observation.antenna_names, observation.antenna_positions, observation.field_names
+part = observation.parts[0]  # rows with the same frequencies and polarizations
+part.shape  # (75895, 166, 2): rows, channels, polarizations
+part.frequencies, part.polarizations  # hertz, and ['XX', 'YY']
+
+part[:1000]  # a dict of tensors: vis, flags, weights and uvw
+part[[7, 3, 900], 10:20, "XX"]  # rows in any order, ten channels, one polarization
+part.read(slice(0, 512), quantities=["vis", "uvw", "time", "antenna1", "antenna2"], dtypes={"uvw": "float32"})
+part.read(slice(512, 1024), out=batch)  # into tensors that are there already
+part.read(data="CORRECTED_DATA")  # part.data has the names
+```
+
+Whatever the file is, the numbers mean the same: one sign for the phases, metres, seconds and hertz.
+[docs/conventions.md](docs/conventions.md) has the details, and what is refused. It never guesses.
+
+## Training
+
+An observation and its parts can be pickled, and are safe to use from several threads and processes:
+
+```python
+class Batches(torch.utils.data.Dataset):
+    def __init__(self, part, size):
+        self.part, self.size = part, size
+
+    def __len__(self):
+        return -(-len(self.part) // self.size)
+
+    def __getitem__(self, i):
+        return self.part[i * self.size : (i + 1) * self.size]
+
+
+loader = torch.utils.data.DataLoader(Batches(part, 4096), batch_size=None, shuffle=True, num_workers=4)
+```
+
+A read uses all processors, or as many as `threads=` says. On a disk or a network that takes a while to answer, it asks
+for what comes next before it needs it.
+
+## Tables and stores
+
+What an observation does not show is a level below:
+
+```python
+table = tv.Table("observation.ms")  # any table of casacore, also calibration tables and images
+table.columns, table.keywords, table.subtables
+table["SIGMA"][:100]
+table.subtable("SPECTRAL_WINDOW")["NAME"].read()  # a list of str
+
+group = tv.Group("observation.ps.zarr")  # any folder of Zarr, version 2 or 3
+group.groups, group.attributes
+group["part_0/VISIBILITY"][:10]
+```
+
+## Rust
+
+`crates/` has four crates that need no Python:
+
+| crate | what it does |
+| --- | --- |
+| `torchvisibility` | observations of all formats; the feature `python` adds the module |
+| `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
+| `zarray` | arrays of Zarr 2 and 3, with Blosc, Zstandard, gzip and zlib |
+| `gather` | reads many small pieces of a file with few reads, and asks for them ahead of time where that helps |
+
+```rust,no_run
+use torchvisibility::Observation;
+
+let observation = Observation::open("observation.ms")?;
+for part in &observation.parts {
+    println!("{} rows, {} channels, {:?}", part.rows, part.channels(), part.polarizations);
+}
+# Ok::<_, bolide_base::Error>(())
+```
+
+It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` (HDF5, and the decoders for Zarr).
+
+## Work on it
+
+    python tools/corpus.py          # fetches 45 public observations, 2 GB, to $TORCHVISIBILITY_DATA
+    python tools/make_ms4.py        # converts them to version 4 with xradio
+    maturin develop --release
+    pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
+    python benchmarks/read.py FILE  # speed, next to other libraries
+    cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
+
+[docs/tiled.md](docs/tiled.md) describes the tiled columns of casacore, which no other document does.
