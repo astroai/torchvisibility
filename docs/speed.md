@@ -45,14 +45,17 @@ Seconds from opening to the end (`benchmarks/cold.py`), for everything, or only 
 
 | question | torchvisibility | casacore | arcae | xradio |
 | --- | --- | --- | --- | --- |
-| Antennae, 200 MB, everything, 1 thread | 0.67 | 0.94 | 0.98 | |
-| everything, 4 threads | 0.36 | | 0.62 | |
-| visibilities of an eighth of the channels, 1 thread | 0.44 | 0.78 | 0.68 | |
-| visibilities of 1000 random rows, 1 thread | 0.42 | 0.61 | 0.73 | |
-| the same with 4 threads | 0.29 | | 1.09 | |
-| twelve times Antennae, 2.4 GB, an eighth of the channels | 1.3 | | 3.7 | |
-| visibilities of 1000 random rows of it | 1.5 | | 7.9 | |
-| a small processing set, everything | 0.93 | | | 2.9 |
+| Antennae, 200 MB, everything, 1 thread | 0.56 | 0.88 | 1.27 | |
+| everything, 4 threads | 0.37 | | 0.65 | |
+| visibilities of an eighth of the channels, 1 thread | 0.39 | 0.75 | 0.83 | |
+| visibilities of 1000 random rows, 1 thread | 0.29 | 0.58 | 0.93 | |
+| the same with 4 threads | 0.29 | | 0.74 | |
+| twelve times Antennae, 2.4 GB, an eighth of the channels, 4 threads | 1.1 | | 4.0 | |
+| visibilities of 1000 random rows of it, 4 threads | 1.1 | | 8.3 | |
+| HL Tau, 2.9 GB, 25 million rows × 4 channels × 2, everything, 4 threads | 3.7 to 6.5 | | 19 | |
+| visibilities of one of its channels, 1 thread | 2.5 | 17 | 14 | |
+| visibilities of 1000 random rows of it, 1 thread | 1.0 | 11 | 8.3 | |
+| Antennae in version 4, all four partitions, 4 threads | 0.83 | | | 2.2 |
 
 A folder that answers each question after 20 milliseconds, and as many at once as one likes, gives the 200 MB of
 visibilities of Antennae after 0.28 seconds. That is as long as it takes to ask for all of them at once, and one read
