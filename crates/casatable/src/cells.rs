@@ -142,6 +142,10 @@ impl Section {
         })
     }
 
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
     /// The shape of what is read from every row.
     pub fn counts(&self) -> Vec<usize> {
         self.spans.iter().map(|span| span.count).collect()

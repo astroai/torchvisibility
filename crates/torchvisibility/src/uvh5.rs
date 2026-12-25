@@ -200,8 +200,8 @@ impl Header {
             .map(|part| part.values)
         {
             Some(Values::Texts(texts)) => {
-                let text = |text: Vec<u8>| String::from_utf8_lossy(&text).trim_end_matches('\0').to_owned();
-                Ok(Some(texts.into_iter().map(text).collect()))
+                let text = |text: &[u8]| String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
+                Ok(Some(texts.iter().map(text).collect()))
             }
             _ => Err(damaged!("{name} is no text")),
         }

@@ -143,6 +143,11 @@ fn frames(directions: &Column, rows: &Rows) -> Result<Vec<String>> {
     Ok(column.values::<i32>(rows)?.iter().map(name).collect())
 }
 
+/// Several threads work on a result with as many bytes as this, and one on a shorter one.
+const LARGE: usize = 1 << 22;
+/// Fewer bytes than this are read before another thread has woken up.
+const WORTH_THREADS: usize = 1 << 18;
+
 /// One part for each description of data that has rows.
 fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
     let kinds = table
@@ -298,7 +303,7 @@ impl Reader for Reading {
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
         let rows = selection.rows.among(&self.rows);
         let (channels, polarizations) = (selection.channels, selection.polarizations);
-        let mut reads = VecDeque::with_capacity(outputs.len());
+        let (mut large, mut small) = (VecDeque::new(), Vec::new());
         for (quantity, out) in outputs {
             let column = self.column(quantity, selection.data);
             // Every cell has the shape of the first one, or reading fails.
@@ -309,38 +314,62 @@ impl Reader for Reading {
                     rows.get(0)
                 )
             })?;
-            let section = match quantity {
-                Quantity::Vis | Quantity::Flags => Section::new(&shape, vec![channels, polarizations])?,
-                Quantity::Weights if self.has_channel_weights => Section::new(&shape, vec![channels, polarizations])?,
-                Quantity::Weights => Section::new(&shape, vec![polarizations])?,
-                _ => Section::all(&shape),
+            let spans = match quantity {
+                Quantity::Vis | Quantity::Flags => vec![channels, polarizations],
+                Quantity::Weights if self.has_channel_weights => vec![channels, polarizations],
+                Quantity::Weights => vec![polarizations],
+                _ => Section::all(&shape).spans().to_vec(),
             };
-            reads.push_back((quantity, column, section, out));
+            let section = Section::new(&shape, spans)?;
+            if out.len() < LARGE {
+                small.push((quantity, section, out));
+            } else {
+                large.push_back((quantity, section, out));
+            }
         }
         let mut is_asked = false;
-        while let Some((quantity, column, section, out)) = reads.pop_front() {
+        while let Some((quantity, section, out)) = large.pop_front() {
             if gather::is_slow() && !std::mem::replace(&mut is_asked, true) {
-                reads
-                    .iter()
-                    .for_each(|(_, column, section, _)| column.ask(&rows, section));
+                for (quantity, section, _) in large.iter().chain(&small) {
+                    self.column(*quantity, selection.data).ask(&rows, section);
+                }
             }
-            if quantity == Quantity::Weights && !self.has_channel_weights {
-                let size = section.len() * column.dtype()?.size();
-                let mut weights = vec![0; rows.len() * size];
-                column.read(&rows, &section, &mut weights, threads)?;
-                repeat(&weights, size, channels.count, out, threads)?;
-                continue;
-            }
-            column.read(&rows, &section, out, threads)?;
-            if quantity == Quantity::Flags {
-                self.flag_rows(&rows, section.len(), out)?;
-            }
+            let column = self.column(quantity, selection.data);
+            self.read_one(quantity, column, &rows, &section, out, threads)?;
         }
-        Ok(())
+        // Several threads share a large column, and take one small column each.
+        let bytes: usize = small.iter().map(|(_, _, out)| out.len()).sum();
+        let threads = if bytes < WORTH_THREADS { 1 } else { threads };
+        pool::run_each(small, threads, |(quantity, section, out)| {
+            let column = self.column(quantity, selection.data);
+            self.read_one(quantity, column, &rows, &section, out, 1)
+        })
     }
 }
 
 impl Reading {
+    fn read_one(
+        &self,
+        quantity: Quantity,
+        column: &Column,
+        rows: &Rows,
+        section: &Section,
+        out: &mut [u8],
+        threads: usize,
+    ) -> Result<()> {
+        if quantity == Quantity::Weights && !self.has_channel_weights {
+            let size = section.len() * column.dtype()?.size();
+            let mut weights = vec![0; rows.len() * size];
+            column.read(rows, section, &mut weights, threads)?;
+            return repeat(&weights, size, out.len() / weights.len().max(1), out, threads);
+        }
+        column.read(rows, section, out, threads)?;
+        if quantity == Quantity::Flags {
+            self.flag_rows(rows, section.len(), out)?;
+        }
+        Ok(())
+    }
+
     /// A row can be flagged as a whole, whatever its other flags are.
     fn flag_rows(&self, rows: &Rows, size: usize, out: &mut [u8]) -> Result<()> {
         let mut is_flagged = vec![0; rows.len()];
