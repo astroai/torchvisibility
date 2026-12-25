@@ -10,7 +10,7 @@ use bolide_base::{Error, Result, Source};
 use smallvec::{SmallVec, smallvec};
 
 use slow::Ahead;
-pub use slow::{WINDOW, each_part, expect_slow, is_slow, read};
+pub use slow::{WINDOW, ask_each, each_part, expect_slow, is_slow, read, read_range};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;

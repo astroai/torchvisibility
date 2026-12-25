@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{DType, Error, Result, pool};
+use bolide_base::{DType, Error, File, Result, Source, pool};
 use casatable::{Column, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
@@ -15,6 +15,8 @@ use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, S
 
 /// Columns with visibilities. The first of them is what an instrument has measured.
 const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
+/// Before anything is read, no more bytes than this are asked for from a file.
+const SMALL: u64 = 1 << 20;
 /// What the numbers in the table POLARIZATION mean, from 1 on.
 const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "RL", "LR", "LL", "XX", "XY", "YX", "YY"];
 
@@ -26,6 +28,7 @@ pub fn open(path: &Path) -> Result<Observation> {
             path.display()
         ));
     }
+    ask(path);
     let time = table.column("TIME")?;
     check_unit(&time, "s")?;
     check_unit(&table.column("UVW")?, "m")?;
@@ -42,6 +45,34 @@ pub fn open(path: &Path) -> Result<Observation> {
         time_scale: reference(&time).unwrap_or("UTC").to_owned(),
         parts: parts(&table)?,
     })
+}
+
+/// If reads are slow, ask the system for all small files that are needed before any data.
+fn ask(path: &Path) {
+    if !gather::is_slow() {
+        return;
+    }
+    let mut files = Vec::new();
+    for table in [
+        "",
+        "ANTENNA",
+        "DATA_DESCRIPTION",
+        "FIELD",
+        "OBSERVATION",
+        "POLARIZATION",
+        "SPECTRAL_WINDOW",
+    ] {
+        let entries = std::fs::read_dir(path.join(table)).into_iter().flatten().flatten();
+        // Tiles have the data, and all other files say where they are.
+        let is_small = |name: &str| name.starts_with("table.") && !name.contains("_TSM");
+        let entries = entries.filter(|entry| entry.file_name().to_str().is_some_and(is_small));
+        files.extend(entries.map(|entry| entry.path()));
+    }
+    gather::ask_each(files.len(), |i| {
+        if let Ok(file) = File::open(&files[i]) {
+            file.prepare(0..file.size().min(SMALL));
+        }
+    });
 }
 
 /// The text in each of these rows.

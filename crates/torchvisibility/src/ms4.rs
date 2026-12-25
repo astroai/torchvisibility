@@ -21,35 +21,40 @@ use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, S
 /// Seconds from the Modified Julian Date 0 to the beginning of 1970.
 const UNIX: f64 = 40587.0 * 86400.0;
 
+/// Arrays that every partition needs before anything else is read.
+const SMALL: [&str; 10] = [
+    "time",
+    "frequency",
+    "polarization",
+    "baseline_antenna1_name",
+    "baseline_antenna2_name",
+    "scan_name",
+    "field_name",
+    "antenna_xds/antenna_name",
+    "antenna_xds/ANTENNA_POSITION",
+    "antenna_xds/ANTENNA_DISH_DIAMETER",
+];
+
 pub fn open(path: &Path) -> Result<Observation> {
     let group = Group::open(path)?;
-    let mut names = group.names()?;
-    names.retain(|name| group.has_group(name));
-    names.sort_by_cached_key(|name| natural(name));
-    let groups = if is_partition(&group) {
-        vec![group]
+    let partitions = if is_partition(&group) {
+        vec![Partition::open(&group)?]
     } else {
-        names.iter().map(|name| group.group(name)).collect::<Result<_>>()?
+        let mut names = group.names()?;
+        names.sort_by_cached_key(|name| natural(name));
+        // Every partition has a dozen small files to read.
+        let mut found: Vec<_> = names.iter().map(|name| (name, None)).collect();
+        pool::run_each(found.iter_mut().collect(), pool::available(), |(name, partition)| {
+            let inner = group.find_group(name)?.filter(is_partition);
+            *partition = inner.as_ref().map(Partition::open).transpose()?;
+            Ok::<_, bolide_base::Error>(())
+        })?;
+        found.into_iter().filter_map(|(_, partition)| partition).collect()
     };
-    let mut partitions: Vec<_> = groups
-        .into_iter()
-        .filter(is_partition)
-        .map(|group| (group, None))
-        .collect();
     if partitions.is_empty() {
         let text = "this is a store of Zarr, but no Measurement Set. `Group` reads it";
         return Err(unsupported!("{}: {text}", path.display()));
     }
-    // Every partition has a dozen small files to read.
-    pool::run_each(
-        partitions.iter_mut().collect(),
-        pool::available(),
-        |(group, partition)| {
-            *partition = Some(Partition::open(group)?);
-            Ok(())
-        },
-    )?;
-    let partitions: Vec<_> = partitions.into_iter().filter_map(|(_, partition)| partition).collect();
     let (telescope, time_scale) = (partitions[0].telescope.clone(), partitions[0].time_scale.clone());
     if let Some(other) = partitions.iter().find(|partition| partition.time_scale != time_scale) {
         let text = format!("the times are in {time_scale} and in {}", other.time_scale);
@@ -141,6 +146,11 @@ impl Partition {
     }
 
     fn read(group: &Group) -> Result<Partition> {
+        gather::ask_each(SMALL.len(), |i| {
+            if let Ok(array) = group.array(SMALL[i]) {
+                array.ask();
+            }
+        });
         let time = group.array("time")?;
         check_unit(&time, "s")?;
         match text(&time.attributes, "format") {

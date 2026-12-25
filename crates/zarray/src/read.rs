@@ -147,6 +147,13 @@ impl Array {
 }
 
 impl Array {
+    /// If reads are slow at the moment, ask the system for the first chunk, which is all of a small array.
+    pub fn ask(&self) {
+        if let (true, Ok(Some(file))) = (is_slow(), self.chunk(&vec![0; self.shape.len()], usize::MAX)) {
+            file.prepare(0..file.size().min(WINDOW));
+        }
+    }
+
     /// If reads are slow at the moment, ask the system to get the chunks ready that [`Array::read_rows`] needs for the
     /// same. It does not ask for more than makes sense.
     pub fn ask_rows(&self, axes: usize, rows: &[u64], section: &[Span]) {

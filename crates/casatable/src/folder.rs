@@ -17,7 +17,7 @@ pub trait Folder: Send + Sync {
 
     fn read(&self, name: &str) -> Result<Vec<u8>> {
         let file = self.open(name)?;
-        file.read_range(0..file.size())
+        gather::read_range(&*file, 0..file.size())
     }
 }
 

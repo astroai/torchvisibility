@@ -1,11 +1,13 @@
 //! Groups: folders of arrays and other groups, with attributes.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use bolide_base::{Error, File, Result, Source};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
-use crate::error::{argument, damaged, unsupported};
+use crate::error::{damaged, unsupported};
 use crate::{Array, Map};
 
 /// The largest file with a description. Real ones have some kilobytes.
@@ -21,21 +23,30 @@ pub struct Group {
 impl Group {
     pub fn open(path: impl Into<PathBuf>) -> Result<Group> {
         let path = path.into();
-        let attributes = match json(&path.join("zarr.json"))? {
-            Some(about) => {
-                check_version(&path, &about)?;
-                if about.get("node_type").and_then(Value::as_str) != Some("group") {
-                    return Err(argument!("{}: this is no group", path.display()));
+        Group::find(&path)?.ok_or_else(|| Error::Missing(format!("{}: this is no group of Zarr", path.display())))
+    }
+
+    /// The group in a folder, if there is one.
+    fn find(path: &Path) -> Result<Option<Group>> {
+        let attributes = match read(&path.join("zarr.json"))? {
+            Some(bytes) => {
+                // The description can hold those of everything in the group once more. They are not even looked at.
+                let explain = |error| damaged!("{}: {error}", path.display());
+                let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&bytes).map_err(explain)?;
+                let field = |name| fields.get(name).map(|text| serde_json::from_str::<Value>(text.get()));
+                check_version(path, field("zarr_format").transpose().map_err(explain)?.as_ref())?;
+                if field("node_type").transpose().map_err(explain)? != Some("group".into()) {
+                    return Ok(None);
                 }
-                about.get("attributes").cloned()
+                field("attributes").transpose().map_err(explain)?
             }
-            None if json(&path.join(".zgroup"))?.is_some() => json(&path.join(".zattrs"))?,
-            None => return Err(Error::Missing(format!("{}: this is no group of Zarr", path.display()))),
+            None if path.join(".zgroup").is_file() => json(&path.join(".zattrs"))?,
+            None => return Ok(None),
         };
-        Ok(Group {
-            path,
+        Ok(Some(Group {
+            path: path.to_owned(),
             attributes: map(attributes),
-        })
+        }))
     }
 
     /// Whether there is a group in this folder.
@@ -56,11 +67,12 @@ impl Group {
     }
 
     pub fn has_group(&self, name: &str) -> bool {
-        let is_group = |path: PathBuf| match json(&path.join("zarr.json")) {
-            Ok(Some(about)) => about.get("node_type").and_then(Value::as_str) == Some("group"),
-            _ => path.join(".zgroup").is_file(),
-        };
-        self.inside(name).is_ok_and(is_group)
+        self.find_group(name).is_ok_and(|group| group.is_some())
+    }
+
+    /// A group in this one, or nothing if there is something else by this name.
+    pub fn find_group(&self, name: &str) -> Result<Option<Group>> {
+        Group::find(&self.inside(name)?)
     }
 
     pub fn group(&self, name: &str) -> Result<Group> {
@@ -71,7 +83,7 @@ impl Group {
         let path = self.inside(name)?;
         let open = || match json(&path.join("zarr.json"))? {
             Some(about) => {
-                check_version(&path, &about)?;
+                check_version(&path, about.get("zarr_format"))?;
                 Array::version_3(&path, &about)
             }
             None => {
@@ -106,8 +118,8 @@ impl Group {
     }
 }
 
-fn check_version(path: &Path, about: &Value) -> Result<()> {
-    match about.get("zarr_format").and_then(Value::as_u64) {
+fn check_version(path: &Path, version: Option<&Value>) -> Result<()> {
+    match version.and_then(Value::as_u64) {
         Some(3) => Ok(()),
         version => Err(unsupported!("{}: the version of Zarr is {version:?}", path.display())),
     }
@@ -115,6 +127,13 @@ fn check_version(path: &Path, about: &Value) -> Result<()> {
 
 /// A description, if there is such a file.
 fn json(path: &Path) -> Result<Option<Value>> {
+    let value = read(path)?.map(|bytes| serde_json::from_slice(&bytes));
+    value
+        .transpose()
+        .map_err(|error| damaged!("{}: {error}", path.display()))
+}
+
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(Error::Missing(_)) => return Ok(None),
@@ -123,8 +142,7 @@ fn json(path: &Path) -> Result<Option<Value>> {
     if file.size() > LONGEST {
         return Err(damaged!("{}: this file is too long", path.display()));
     }
-    let value = serde_json::from_slice(&file.read_range(0..file.size())?);
-    value.map(Some).map_err(|error| damaged!("{}: {error}", path.display()))
+    gather::read_range(&file, 0..file.size()).map(Some)
 }
 
 fn map(value: Option<Value>) -> Map {

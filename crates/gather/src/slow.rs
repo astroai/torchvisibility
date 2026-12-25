@@ -2,7 +2,7 @@
 //! them, 50 milliseconds on some shared storage. Asked for all at once, they arrive together.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ pub const WINDOW: u64 = 1 << 27;
 const FAR_GAP: u64 = 1 << 18;
 /// One question is about so many bytes of a long piece.
 const LONG: u64 = 1 << 23;
+/// Threads that wait for files at the same time.
+const MOST_WAITING: usize = 24;
 /// Milliseconds after a slow read in which others may be slow as well.
 const WHILE: u64 = 2000;
 
@@ -41,9 +43,13 @@ pub fn expect_slow() {
 
 /// Read bytes, and remember when that takes longer than it does to copy them from the memory of the system.
 pub fn read(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
+    timed(out.len() as u64, || source.read_at(out, at))
+}
+
+fn timed(bytes: u64, read: impl FnOnce() -> Result<()>) -> Result<()> {
     let start = Instant::now();
-    source.read_at(out, at)?;
-    if start.elapsed() > Duration::from_nanos(50_000 + out.len() as u64 / 2) {
+    read()?;
+    if start.elapsed() > Duration::from_nanos(50_000 + bytes / 2) {
         expect_slow();
     }
     Ok(())
@@ -75,6 +81,40 @@ pub fn each_part<T: Send>(
         }
         read(part)
     })
+}
+
+/// The same for a whole file, or a small part of one, in memory of its own.
+pub fn read_range(source: &dyn Source, range: Range<u64>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    timed(range.end.saturating_sub(range.start), || {
+        bytes = source.read_range(range)?;
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+/// Calls `ask` with every number below `n`, if reads are slow at the moment. Opening a file is a question that nobody
+/// can ask ahead of time, so many threads wait for the answers, however few processors there are.
+pub fn ask_each(n: usize, ask: impl Fn(usize) + Sync) {
+    if !is_slow() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let i = next.fetch_add(1, Ordering::Relaxed)
+            && i < n
+        {
+            ask(i);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..n.min(MOST_WAITING) {
+            // Without more threads, there are fewer answers ahead of time.
+            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Asks for pieces of a file that are read in this order.
