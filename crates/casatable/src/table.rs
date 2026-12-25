@@ -158,7 +158,7 @@ impl Table {
             context: Context {
                 folder: folder.clone(),
                 number: manager.number,
-                is_big: plain.is_big
+                is_big: plain.is_big,
             },
             columns: manager
                 .columns
@@ -260,6 +260,10 @@ pub struct Column {
 }
 
 impl Column {
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
     pub fn description(&self) -> &ColumnDescription {
         &self.table.0.columns[self.number]
     }

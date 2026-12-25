@@ -87,7 +87,8 @@ impl Tiled {
         number(&mut io)?; // the size of the cache
         let axes = io.u32()? as usize;
 
-        // Of the columns that share tiles, the one with the largest values comes first.
+        // Of the columns that share tiles, the one with the largest values comes first. Among equals it is the last one,
+        // because casacore sorts them the other way round and then reverses them.
         let data = data_columns(hypercolumns, &name, columns)?;
         let encodings = columns
             .iter()
@@ -101,7 +102,8 @@ impl Tiled {
                 encodings[column].size()
             }
         };
-        sorted.sort_by_key(|column| std::cmp::Reverse(size(column)));
+        sorted.sort_by_key(size);
+        sorted.reverse();
         let order = (0..n)
             .map(|column| sorted.iter().position(|&other| other == column))
             .collect();
