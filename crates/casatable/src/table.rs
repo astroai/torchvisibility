@@ -357,7 +357,7 @@ impl Column {
             return Ok(());
         }
         if threads < 2 || out.len() < 2 * PART {
-            return self.read_part(rows, section, out);
+            return self.read_part(rows, section, Some(out));
         }
         // Every thread fills its own rows. When there are too few of them, it fills a range of the first axis.
         if rows.len() < threads && section.spans.first().is_some_and(|first| first.count >= threads) {
@@ -371,7 +371,7 @@ impl Column {
                 }
             }
             return pool::run_each(parts, threads, |(row, part, out)| {
-                self.read_part(&rows.part(row..row + 1), &section.part(part), out)
+                self.read_part(&rows.part(row..row + 1), &section.part(part), Some(out))
             });
         }
         // It is faster when threads do not share a tile.
@@ -380,10 +380,15 @@ impl Column {
         if together <= step {
             step -= step % together;
         }
-        let parts = out.chunks_mut(step * row_bytes).enumerate().collect();
-        pool::run_each(parts, threads, |(i, out): (usize, &mut [u8])| {
-            self.read_part(&rows.part(i * step..i * step + out.len() / row_bytes), section, out)
-        })
+        let part = |i: usize| rows.part(i * step..rows.len().min((i + 1) * step));
+        gather::each_part(
+            out.chunks_mut(step * row_bytes).enumerate().collect(),
+            step * row_bytes,
+            threads,
+            // What fails here fails again when the part is read.
+            |i| drop(self.read_part(&part(i), section, None)),
+            |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, Some(out)),
+        )
     }
 
     /// Everything in these rows, one cell after the other, for columns that are small. All cells need the same shape.
@@ -416,19 +421,33 @@ impl Column {
         }
     }
 
-    fn read_part(&self, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+    /// If reads are slow at the moment, ask the system to get this ready, or the first part of it.
+    pub fn ask(&self, rows: &Rows, section: &Section) {
+        let Ok(dtype) = self.dtype() else { return };
+        if gather::is_slow() && !rows.is_empty() && rows.check(self.table.rows()).is_ok() {
+            let row_bytes = section.len().saturating_mul(dtype.size()).max(1);
+            let most = (gather::WINDOW as usize / row_bytes).clamp(1, rows.len());
+            // What fails here fails again when somebody reads it.
+            drop(self.read_part(&rows.part(0..most), section, None));
+        }
+    }
+
+    fn read_part(&self, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
         if let Content::Plain(_) = &self.table.0.content {
-            let mut read = || {
+            let read = || {
                 let (manager, place) = self.bound()?;
                 manager.read(place, rows, section, out)
             };
             return read().map_err(|error| self.explain(error));
         }
-        let (row_bytes, mut rest) = (out.len() / rows.len(), out);
+        let mut parts = out.map(|out| (out.len() / rows.len(), out));
         for (column, rows) in self.behind(rows)? {
-            let (out, after) = rest.split_at_mut(rows.len() * row_bytes);
-            column.read_part(&rows, section, out)?;
-            rest = after;
+            let part = parts.take().map(|(row_bytes, out)| {
+                let (out, after) = out.split_at_mut(rows.len() * row_bytes);
+                parts = Some((row_bytes, after));
+                out
+            });
+            column.read_part(&rows, section, part)?;
         }
         Ok(())
     }

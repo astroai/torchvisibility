@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{DType, Error, File, Result, Source, pool};
+use bolide_base::{DType, Error, File, Result};
 use casatable::Rows;
 
 use crate::error::{damaged, unsupported};
@@ -369,6 +369,14 @@ impl Groups {
         Ok(Rows::List(rows.into()))
     }
 
+    /// Ask the system for the groups of these rows.
+    fn ask(&self, rows: &Rows) {
+        for (first, n) in rows.runs() {
+            let start = self.start + first * self.size as u64;
+            self.file.prepare(start..start + (n * self.size) as u64);
+        }
+    }
+
     /// Call `work` for every row, with its place in `rows` and with these bytes of its group.
     fn visit(&self, rows: &Rows, bytes: Range<usize>, mut work: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
         let length = bytes.len();
@@ -384,7 +392,7 @@ impl Groups {
                 let count = together.min(n - done);
                 buffer.resize((count - 1) * self.size + length, 0);
                 let at = self.start + (first + done as u64) * self.size as u64 + bytes.start as u64;
-                self.file.read_at(&mut buffer, at)?;
+                gather::read(&self.file, &mut buffer, at)?;
                 for group in buffer.chunks(self.size) {
                     work(place, &group[..length])?;
                     place += 1;
@@ -441,9 +449,14 @@ impl Reader for Band {
                 }
             }
         }
-        pool::run_each(parts, threads, |(part, outs)| {
-            self.read_part(&rows.part(part), &places, outs)
-        })
+        let ranges: Vec<_> = parts.iter().map(|(part, _)| part.clone()).collect();
+        gather::each_part(
+            parts,
+            step * groups.size,
+            threads,
+            |i| groups.ask(&rows.part(ranges[i].clone())),
+            |(part, outs)| self.read_part(&rows.part(part), &places, outs),
+        )
     }
 }
 

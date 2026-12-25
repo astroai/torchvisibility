@@ -16,8 +16,9 @@ pub(crate) trait StorageManager: Send + Sync {
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
 
     /// Write a section of every cell to `out`, which has room for exactly that. All cells need the shape that the
-    /// section is about. A scalar is a cell without axes.
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()>;
+    /// section is about. A scalar is a cell without axes. Without `out`, it only asks the system to get the bytes ready,
+    /// as far as it knows where they are.
+    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()>;
 
     /// The strings of every cell.
     fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::{Result, Source};
-use gather::scatter;
+use gather::{is_slow, scatter};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -118,7 +118,9 @@ impl Incremental {
         let number = i.checked_sub(1).and_then(|i| self.buckets.get(i));
         let number = *number.ok_or_else(|| damaged!("no bucket has row {row}"))?;
         let start = HEADER + number * self.bucket_bytes;
-        let bytes = self.source.read_range(start..start + self.bucket_bytes)?;
+        // The index has checked that the file has this bucket.
+        let mut bytes = vec![0; self.bucket_bytes as usize];
+        gather::read(&*self.source, &mut bytes, start)?;
         let mut io = AipsIo::new(&bytes, self.context.is_big);
         let place = io.u32()?;
         let is_long = place >> 28 != 0;
@@ -145,6 +147,23 @@ impl Incremental {
         unreachable!("the loop ends with the column")
     }
 
+    /// If reading is slow, ask the system for all buckets that these rows need.
+    fn ask(&self, rows: &Rows) {
+        if !is_slow() {
+            return;
+        }
+        let mut asked = 0;
+        for (row, n) in rows.runs() {
+            let place = |row: u64| self.first_rows.partition_point(|&first| first <= row);
+            let buckets = place(row).max(asked + 1)..=place(row + n as u64 - 1).min(self.buckets.len());
+            for i in buckets {
+                let start = HEADER + self.buckets[i - 1] * self.bucket_bytes;
+                self.source.prepare(start..start + self.bucket_bytes);
+                asked = i;
+            }
+        }
+    }
+
     /// Call `each` with every value that some rows share: the bucket, where the value is, and which of the rows have it.
     fn values(
         &self,
@@ -153,10 +172,13 @@ impl Incremental {
         mut each: impl FnMut(&[u8], usize, Range<usize>) -> Result<()>,
     ) -> Result<()> {
         let mut open: Option<(Range<u64>, Bucket)> = None;
-        let mut done = 0;
+        let (mut done, mut is_asked) = (0, false);
         for (mut row, mut n) in rows.runs() {
             while n > 0 {
                 if open.as_ref().is_none_or(|(rows, _)| !rows.contains(&row)) {
+                    if open.is_some() && !std::mem::replace(&mut is_asked, true) {
+                        self.ask(rows);
+                    }
                     let bucket = self.bucket(column, row)?;
                     let i = self.first_rows.partition_point(|&first| first <= row);
                     // The last bucket can have fewer rows in its index than the table has.
@@ -207,7 +229,11 @@ impl StorageManager for Incremental {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
+        let Some(out) = out else {
+            self.ask(rows);
+            return Ok(());
+        };
         let encoding = encoding(self.columns[column].dtype, self.context.is_big)?;
         let bytes = section.len() * encoding.size();
         // Rows with the same value get copies of the first one.

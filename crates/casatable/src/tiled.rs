@@ -355,7 +355,7 @@ impl StorageManager for Tiled {
         self.find(row)?.0.map(|cube| cube.cell(self.ndim)).transpose()
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, mut out: Option<&mut [u8]>) -> Result<()> {
         let place_in_tile = self.order[column].ok_or_else(|| unsupported!("it is a coordinate of tiles"))?;
         let (encoding, size) = (self.encodings[column], section.len());
         let bytes = encoding.size() * size;
@@ -383,7 +383,9 @@ impl StorageManager for Tiled {
             }
             let source = &*open.as_ref().expect("it was just opened").1;
             let (first, last) = (same[0].3, same[same.len() - 1]);
-            let out = &mut out[first * bytes..(last.3 + last.2) * bytes];
+            let out = out
+                .as_deref_mut()
+                .map(|out| &mut out[first * bytes..(last.3 + last.2) * bytes]);
             let mut gather = Gather::new(source, encoding, out);
             for &(cube, place, count, done) in same {
                 cube.add(

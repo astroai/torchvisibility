@@ -3,9 +3,14 @@
 //! Somebody who knows a format says where its values are: [`Block`]s of a file that repeat at fixed distances, as they
 //! do in tiles and chunks. How they are read does not depend on the format, and is decided here.
 
+mod slow;
+
 use bolide_base::file::check;
 use bolide_base::{Error, Result, Source};
 use smallvec::{SmallVec, smallvec};
+
+use slow::Ahead;
+pub use slow::{WINDOW, each_part, is_slow, read};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;
@@ -14,8 +19,9 @@ const DIRECT: u64 = 1 << 13;
 /// What is between two pieces is read as well when they are closer than this, because one more read takes as long as
 /// so many bytes.
 const GAP: u64 = 1 << 14;
-/// So many blocks are looked at together.
+/// So many blocks are looked at together, or more if that gives a slow disk enough to do.
 const MOST_BLOCKS: usize = 1 << 12;
+const MOST_SLOW_BLOCKS: usize = 1 << 15;
 
 /// How a value is written in the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +109,15 @@ impl Block {
 pub struct Gather<'a> {
     source: &'a dyn Source,
     encoding: Encoding,
-    out: &'a mut [u8],
+    out: Option<&'a mut [u8]>,
     /// Blocks that are read together soon, with their bytes in the file.
     blocks: Vec<(u64, u64, Block)>,
     scratch: Vec<u8>,
 }
 
 impl<'a> Gather<'a> {
-    pub fn new(source: &'a dyn Source, encoding: Encoding, out: &'a mut [u8]) -> Self {
+    /// Without memory for the values, it only asks the system to get them ready.
+    pub fn new(source: &'a dyn Source, encoding: Encoding, out: Option<&'a mut [u8]>) -> Self {
         Gather {
             source,
             encoding,
@@ -168,11 +175,11 @@ impl<'a> Gather<'a> {
             return Ok(());
         }
         self.blocks.push((block.base + start, block.base + end, block));
-        if self.blocks.len() >= MOST_BLOCKS {
-            self.flush()
-        } else {
-            Ok(())
+        let n = self.blocks.len();
+        if n.is_multiple_of(MOST_BLOCKS) && (n >= MOST_SLOW_BLOCKS || !is_slow()) {
+            return self.flush();
         }
+        Ok(())
     }
 
     /// Read what is left. Nothing is complete before that.
@@ -185,24 +192,31 @@ impl<'a> Gather<'a> {
         if !blocks.is_sorted_by_key(|block| block.0) {
             blocks.sort_by_key(|block| block.0);
         }
-        let mut rest = &blocks[..];
-        while let Some((start, mut end, first)) = rest.first().map(|(start, end, block)| (*start, *end, block)) {
+        let mut ahead = Ahead::new(self.source, &blocks, |&(start, end, _)| start..end);
+        let Some(out) = self.out.as_deref_mut() else {
+            ahead.fill();
+            return Ok(());
+        };
+        let mut i = 0;
+        while let Some(&(start, mut end, ref first)) = blocks.get(i) {
             check(&(start..end), self.source.size())?;
             if let Encoding::Plain { size, swapped } = self.encoding
                 && first.repeats.is_empty()
                 && end - start >= DIRECT
             {
                 let to = first.to * size..(first.to + first.run) * size;
-                let out = self.out.get_mut(to).ok_or_else(outside)?;
-                for (i, part) in out.chunks_mut(LONGEST as usize).enumerate() {
-                    self.source.read_at(part, start + i as u64 * LONGEST)?;
+                let (out, mut at) = (out.get_mut(to).ok_or_else(outside)?, start);
+                for part in out.chunks_mut(LONGEST as usize) {
+                    ahead.ask((i, at), part.len() as u64);
+                    read(self.source, part, at)?;
                     swap(part, swapped);
+                    at += part.len() as u64;
                 }
-                rest = &rest[1..];
+                i += 1;
                 continue;
             }
             let mut n = 1;
-            for (next, next_end, _) in &rest[1..] {
+            for (next, next_end, _) in &blocks[i + 1..] {
                 if *next > end.saturating_add(GAP) || next_end.max(&end) - start > LONGEST {
                     break;
                 }
@@ -215,11 +229,12 @@ impl<'a> Gather<'a> {
                 self.scratch.resize(length, 0);
             }
             let bytes = &mut self.scratch[..length];
-            self.source.read_at(bytes, start)?;
-            for (_, _, block) in &rest[..n] {
-                scatter(bytes, start, block, self.encoding, self.out)?;
+            ahead.ask((i, start), end - start);
+            read(self.source, bytes, start)?;
+            for (_, _, block) in &blocks[i..i + n] {
+                scatter(bytes, start, block, self.encoding, out)?;
             }
-            rest = &rest[n..];
+            i += n;
         }
         blocks.clear();
         self.blocks = blocks;
@@ -475,7 +490,7 @@ mod tests {
                 blocks.push(block);
             }
             let mut out = vec![0; to * encoding.size()];
-            let mut gather = Gather::new(&source, encoding, &mut out);
+            let mut gather = Gather::new(&source, encoding, Some(&mut out));
             blocks.into_iter().for_each(|block| gather.add(block).unwrap());
             gather.finish().unwrap();
             assert_eq!(wanted.len(), to);

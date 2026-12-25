@@ -6,8 +6,8 @@
 //! the telescope has nothing for a baseline at some time, all its numbers are NaN. The files do not flag these rows, but
 //! we do.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -480,14 +480,20 @@ impl Reader for Grid {
         let baseline = |row: u64| row as usize % baselines;
         let section = [span(selection.channels), span(selection.polarizations)];
         let data = &self.data[selection.data];
+        let large = |quantity: Quantity| match quantity {
+            Quantity::Vis => Some(&data.vis),
+            Quantity::Flags => data.flags.as_ref(),
+            Quantity::Weights => data.weights.as_ref(),
+            _ => None,
+        };
+        let mut later: VecDeque<_> = outputs.iter().map(|(quantity, _)| *quantity).collect();
         for (quantity, out) in outputs {
-            let array = match quantity {
-                Quantity::Vis => Some(&data.vis),
-                Quantity::Flags => data.flags.as_ref(),
-                Quantity::Weights => data.weights.as_ref(),
-                _ => None,
-            };
-            if let Some(array) = array {
+            later.pop_front();
+            if gather::is_slow() {
+                let arrays = later.drain(..).filter_map(large);
+                arrays.for_each(|array| array.ask_rows(2, &rows, &section));
+            }
+            if let Some(array) = large(quantity) {
                 array.read_rows(2, &rows, &section, out, threads)?;
             }
             if quantity == Quantity::Flags {

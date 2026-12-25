@@ -141,7 +141,7 @@ impl Standard {
         rows: &Rows,
         encoding: Encoding,
         section: &Section,
-        out: &mut [u8],
+        out: Option<&mut [u8]>,
     ) -> Result<()> {
         let mut gather = Gather::new(&*self.source, encoding, out);
         let (size, mut to) = (section.len(), 0);
@@ -185,7 +185,7 @@ impl Standard {
             rows,
             encoding(DataType::Int64, self.context.is_big)?,
             &Section::all(&[]),
-            &mut bytes,
+            Some(&mut bytes),
         )?;
         Ok(bytes
             .as_chunks()
@@ -213,7 +213,13 @@ impl Standard {
             size: 12,
             swapped: None,
         };
-        self.gather(column, rows, encoding, &Section::all(&[]), places.as_flattened_mut())?;
+        self.gather(
+            column,
+            rows,
+            encoding,
+            &Section::all(&[]),
+            Some(places.as_flattened_mut()),
+        )?;
         Ok(places)
     }
 
@@ -384,7 +390,7 @@ impl StorageManager for Standard {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
         let column = &self.columns[column];
         let encoding = encoding(column.description.dtype, self.context.is_big)?;
         if !column.description.is_array || column.description.is_direct {
@@ -394,6 +400,7 @@ impl StorageManager for Standard {
             }
             return self.gather(column, rows, encoding, section, out);
         }
+        let Some(out) = out else { return Ok(()) };
         let starts = self.starts(column, rows)?;
         if let Some(i) = starts.iter().position(|&start| start == 0) {
             return Err(damaged!("row {} has no value", rows.get(i)));
@@ -412,7 +419,7 @@ impl StorageManager for Standard {
             self.check_room(rows, size)?;
             let mut bytes = vec![0; size * rows.len()];
             let encoding = Encoding::Plain { size, swapped: None };
-            self.gather(column, rows, encoding, &Section::all(&[]), &mut bytes)?;
+            self.gather(column, rows, encoding, &Section::all(&[]), Some(&mut bytes))?;
             let before_zero = |bytes: &[u8]| text(bytes.split(|&byte| byte == 0).next().unwrap_or_default());
             return Ok(bytes.chunks(size).map(|bytes| vec![before_zero(bytes)]).collect());
         }

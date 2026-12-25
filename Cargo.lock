@@ -370,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "bolide-base",
  "casatable",
+ "gather",
  "pyo3",
  "torchhdf5",
  "zarray",

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bolide_base::{DType, Element, Result, Source, pool};
-use gather::{Block, Encoding, Gather};
+use bolide_base::{DType, Element, Result, Source};
+use gather::{Block, Encoding, Gather, WINDOW, each_part, is_slow};
 
 use crate::codec::{Codec, Desk, PART, Stored, fetch};
 use crate::error::{argument, damaged, unsupported};
@@ -146,6 +146,33 @@ impl Array {
     }
 }
 
+impl Array {
+    /// If reads are slow at the moment, ask the system to get the chunks ready that [`Array::read_rows`] needs for the
+    /// same. It does not ask for more than makes sense.
+    pub fn ask_rows(&self, axes: usize, rows: &[u64], section: &[Span]) {
+        let (true, Ok(()), Ok(size)) = (is_slow(), self.check(axes, section), self.size()) else {
+            return;
+        };
+        let read = Read {
+            array: self,
+            axes,
+            rows,
+            section,
+            size,
+        };
+        let chunk_bytes = self.chunks.iter().product::<usize>() * size;
+        let mut left = (WINDOW as usize / chunk_bytes.max(1)).clamp(1, 512);
+        let mut last = None;
+        for &row in rows {
+            let chunk = Some(read.place(row).0);
+            if chunk != last && left > 0 {
+                read.ask(&read.unfold(read.place(row).0), section);
+                (last, left) = (chunk, left - 1);
+            }
+        }
+    }
+}
+
 /// One call of [`Array::read_rows`].
 struct Read<'a> {
     array: &'a Array,
@@ -178,7 +205,36 @@ impl Read<'_> {
         if tasks.len() < threads && self.array.codec == Codec::Blosc {
             return tasks.into_iter().try_for_each(|task| self.run(task, threads));
         }
-        pool::run_each(tasks, threads, |task| self.run(task, 1))
+        let places: Vec<_> = tasks
+            .iter()
+            .map(|task| (task.place.clone(), task.range.clone()))
+            .collect();
+        each_part(
+            tasks,
+            self.array.chunks.iter().product::<usize>() * self.size,
+            threads,
+            |i| self.ask(&places[i].0, &self.section_of(&places[i].1)),
+            |task| self.run(task, 1),
+        )
+    }
+
+    /// The section with only this range of its first axis.
+    fn section_of(&self, range: &Range<usize>) -> Vec<Span> {
+        let mut section = self.section.to_vec();
+        if let Some(span) = section.first_mut() {
+            span.start += range.start * span.step;
+            span.count = range.len();
+        }
+        section
+    }
+
+    /// Ask the system for the chunks that the section needs at this place of the rows. If that fails, so will reading.
+    fn ask(&self, place: &[usize], section: &[Span]) {
+        for trailing in chunks_of(section, &self.array.chunks[self.axes..]) {
+            if let Ok(Some(file)) = self.array.chunk(&[place, &trailing].concat(), usize::MAX) {
+                file.prepare(0..file.size().min(WINDOW));
+            }
+        }
     }
 
     /// The chunk that has a row, and which row of that chunk it is. Both are counted as if the axes of the rows were one.
@@ -274,12 +330,7 @@ impl Read<'_> {
             range,
             mut pieces,
         } = task;
-        // The section of this task, with its own part of the first axis.
-        let mut section = self.section.to_vec();
-        if let Some(span) = section.first_mut() {
-            span.start += range.start * span.step;
-            span.count = range.len();
-        }
+        let section = self.section_of(&range);
         let chunk_bytes = array.chunks.iter().product::<usize>() * self.size;
         let row_bytes = array.chunks[self.axes..].iter().product::<usize>() * self.size;
         // The rows of the chunk, for every row of the pieces.
@@ -398,8 +449,9 @@ impl Read<'_> {
         let parts = pieces
             .iter_mut()
             .zip(inside)
-            .flat_map(|(piece, rows)| rows.chunks(step).zip(piece.out.chunks_mut(step * row_bytes)));
-        pool::run_each(parts.collect(), threads, |(rows, out): (&[usize], &mut [u8])| {
+            .flat_map(|(piece, rows)| rows.chunks(step).zip(piece.out.chunks_mut(step * row_bytes)))
+            .collect::<Vec<_>>();
+        let read = |rows: &[usize], out: Option<&mut [u8]>| {
             let (mut gather, mut done) = (Gather::new(file, encoding, out), 0);
             for run in rows.chunk_by(|a, b| a + 1 == *b) {
                 let mut block = row.clone();
@@ -410,7 +462,15 @@ impl Read<'_> {
                 done += run.len();
             }
             gather.finish()
-        })
+        };
+        let rows: Vec<_> = parts.iter().map(|(rows, _)| *rows).collect();
+        each_part(
+            parts,
+            PART,
+            threads,
+            |i| drop(read(rows[i], None)),
+            |(rows, out)| read(rows, Some(out)),
+        )
     }
 
     /// The bytes of a row that a chunk has, by its place along the axes behind the rows. They come in the order of the

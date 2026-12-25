@@ -2,8 +2,8 @@
 //!
 //! <https://casacore.github.io/casacore-notes/229.html> describes it.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -298,6 +298,7 @@ impl Reader for Reading {
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
         let rows = selection.rows.among(&self.rows);
         let (channels, polarizations) = (selection.channels, selection.polarizations);
+        let mut reads = VecDeque::with_capacity(outputs.len());
         for (quantity, out) in outputs {
             let column = self.column(quantity, selection.data);
             // Every cell has the shape of the first one, or reading fails.
@@ -308,36 +309,31 @@ impl Reader for Reading {
                     rows.get(0)
                 )
             })?;
-            match quantity {
-                Quantity::Vis => {
-                    column.read(
-                        &rows,
-                        &Section::new(&shape, vec![channels, polarizations])?,
-                        out,
-                        threads,
-                    )?;
-                }
-                Quantity::Flags => {
-                    let section = Section::new(&shape, vec![channels, polarizations])?;
-                    column.read(&rows, &section, out, threads)?;
-                    self.flag_rows(&rows, section.len(), out)?;
-                }
-                Quantity::Weights if self.has_channel_weights => {
-                    column.read(
-                        &rows,
-                        &Section::new(&shape, vec![channels, polarizations])?,
-                        out,
-                        threads,
-                    )?;
-                }
-                Quantity::Weights => {
-                    let section = Section::new(&shape, vec![polarizations])?;
-                    let size = section.len() * column.dtype()?.size();
-                    let mut weights = vec![0; rows.len() * size];
-                    column.read(&rows, &section, &mut weights, threads)?;
-                    repeat(&weights, size, channels.count, out, threads)?;
-                }
-                _ => column.read(&rows, &Section::all(&shape), out, threads)?,
+            let section = match quantity {
+                Quantity::Vis | Quantity::Flags => Section::new(&shape, vec![channels, polarizations])?,
+                Quantity::Weights if self.has_channel_weights => Section::new(&shape, vec![channels, polarizations])?,
+                Quantity::Weights => Section::new(&shape, vec![polarizations])?,
+                _ => Section::all(&shape),
+            };
+            reads.push_back((quantity, column, section, out));
+        }
+        let mut is_asked = false;
+        while let Some((quantity, column, section, out)) = reads.pop_front() {
+            if gather::is_slow() && !std::mem::replace(&mut is_asked, true) {
+                reads
+                    .iter()
+                    .for_each(|(_, column, section, _)| column.ask(&rows, section));
+            }
+            if quantity == Quantity::Weights && !self.has_channel_weights {
+                let size = section.len() * column.dtype()?.size();
+                let mut weights = vec![0; rows.len() * size];
+                column.read(&rows, &section, &mut weights, threads)?;
+                repeat(&weights, size, channels.count, out, threads)?;
+                continue;
+            }
+            column.read(&rows, &section, out, threads)?;
+            if quantity == Quantity::Flags {
+                self.flag_rows(&rows, section.len(), out)?;
             }
         }
         Ok(())

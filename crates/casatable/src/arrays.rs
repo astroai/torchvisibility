@@ -70,7 +70,11 @@ impl ArrayFile {
     ) -> Result<()> {
         let words = if self.is_counted { 1 } else { 0 } + 1 + section.shape.len();
         let mut heads = vec![0; starts.len() * words * 4];
-        let mut gather = Gather::new(&*self.source, Encoding::Plain { size: 4, swapped: None }, &mut heads);
+        let mut gather = Gather::new(
+            &*self.source,
+            Encoding::Plain { size: 4, swapped: None },
+            Some(&mut heads),
+        );
         for (i, &start) in starts.iter().enumerate() {
             // The shape is checked before anything else is read. A file can end behind a shorter one.
             let left = self.source.size().saturating_sub(start) / 4;
@@ -81,7 +85,7 @@ impl ArrayFile {
         }
         gather.finish()?;
         let size = section.len();
-        let mut gather = Gather::new(&*self.source, encoding, out);
+        let mut gather = Gather::new(&*self.source, encoding, Some(out));
         for (i, &start) in starts.iter().enumerate() {
             let head = &heads[i * words * 4..][..words * 4];
             let first = words - section.shape.len();

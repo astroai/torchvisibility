@@ -1,9 +1,11 @@
 //! What has happened to the bytes of a chunk before they were written.
 
 use std::cell::RefCell;
+use std::iter;
 use std::ops::Range;
 
-use bolide_base::{Result, Source, pool};
+use bolide_base::{Result, Source};
+use gather::each_part;
 use serde_json::Value;
 use torchhdf5_codecs::{Buffer, Decoder};
 
@@ -43,7 +45,7 @@ impl Codec {
         is_wanted: &dyn Fn(Range<usize>) -> bool,
     ) -> Result<Stored> {
         let size = file.size();
-        let everything = Ok(Stored::Packed(vec![0..size as usize]));
+        let everything = Ok(Stored::Packed(iter::once(0..size as usize).collect()));
         match self {
             Codec::Nothing if size == chunk_bytes as u64 => return Ok(Stored::Plain(0)),
             Codec::Nothing => {
@@ -83,7 +85,7 @@ impl Codec {
             .collect();
         let mut sorted = starts.clone();
         sorted.sort_unstable();
-        let mut parts = vec![0..first];
+        let mut parts: Vec<_> = iter::once(0..first).collect();
         for (i, start) in starts.into_iter().enumerate() {
             if is_wanted(i * block..((i + 1) * block).min(all)) {
                 let next = sorted.partition_point(|&other| other <= start);
@@ -167,17 +169,18 @@ pub fn fetch(file: &dyn Source, parts: &[Range<usize>], out: &mut [u8], threads:
     let (mut pieces, mut rest, mut at) = (Vec::new(), out, 0);
     for part in parts {
         let (piece, after) = std::mem::take(&mut rest)[part.start - at..].split_at_mut(part.len());
-        pieces.extend(
-            piece
-                .chunks_mut(PART)
-                .enumerate()
-                .map(|(i, piece)| (part.start + i * PART, piece)),
-        );
+        let starts = (part.start as u64..).step_by(PART);
+        pieces.extend(starts.zip(piece.chunks_mut(PART)));
         (rest, at) = (after, part.end);
     }
-    pool::run_each(pieces, threads, |(at, piece): (usize, &mut [u8])| {
-        file.read_at(piece, at as u64)
-    })
+    let places: Vec<_> = pieces.iter().map(|(at, piece)| *at..at + piece.len() as u64).collect();
+    each_part(
+        pieces,
+        PART,
+        threads,
+        |i| file.prepare(places[i].clone()),
+        |(at, piece)| gather::read(file, piece, at),
+    )
 }
 
 /// What a thread needs again for every chunk.
