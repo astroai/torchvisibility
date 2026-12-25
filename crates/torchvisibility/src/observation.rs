@@ -1,0 +1,207 @@
+//! What all formats have in common.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bolide_base::{Array, DType, Result};
+use casatable::{Rows, Span};
+
+use crate::convert::convert;
+use crate::error::{argument, unsupported};
+use crate::ms2;
+
+/// A file with visibilities, or a folder of files.
+pub struct Observation {
+    pub path: PathBuf,
+    /// Such as `Measurement Set v2`.
+    pub format: &'static str,
+    pub telescope: String,
+    pub antennas: Antennas,
+    /// The directions in the sky that the telescope looked at.
+    pub fields: Vec<Field>,
+    /// How the clock runs that all times are from, such as `UTC` or `TAI`.
+    pub time_scale: String,
+    pub parts: Vec<Arc<Part>>,
+}
+
+/// The antennas in the order in which `antenna1` and `antenna2` count them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Antennas {
+    pub names: Vec<String>,
+    /// Metres from the centre of the Earth, for every antenna: x, y and z.
+    pub positions: Vec<f64>,
+    /// Metres. Not every format has them.
+    pub diameters: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: String,
+    /// Two angles in radians: where the phases are zero.
+    pub direction: [f64; 2],
+    /// What the angles are, such as `ICRS` or `J2000`.
+    pub frame: String,
+}
+
+/// Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time.
+pub struct Part {
+    /// Hertz, for every channel.
+    pub frequencies: Vec<f64>,
+    pub channel_widths: Vec<f64>,
+    /// Such as `XX` or `RL`.
+    pub polarizations: Vec<String>,
+    /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`. The first are the ones that one gets without
+    /// asking for others.
+    pub data: Vec<String>,
+    pub rows: u64,
+    pub(crate) reader: Box<dyn Reader>,
+}
+
+/// What can be read of every row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quantity {
+    /// Visibilities, by their place in [`Part::data`]: rows, channels, polarizations.
+    Vis(usize),
+    /// Where a visibility should not be used, in the same shape.
+    Flags,
+    /// How much a visibility counts, in the same shape.
+    Weights,
+    /// Metres between the two antennas, as the source sees them: rows, 3.
+    Uvw,
+    /// Seconds since the Modified Julian Date 0, in the middle of the measurement.
+    Time,
+    /// Seconds.
+    IntegrationTime,
+    Antenna1,
+    Antenna2,
+    /// The place in [`Observation::fields`].
+    Field,
+    Scan,
+}
+
+impl Quantity {
+    /// How many axes follow the rows.
+    fn is_spectral(self) -> bool {
+        matches!(self, Quantity::Vis(_) | Quantity::Flags | Quantity::Weights)
+    }
+}
+
+/// Which part of a [`Part`] to read.
+#[derive(Clone, Debug)]
+pub struct Selection<'a> {
+    pub rows: Rows<'a>,
+    pub channels: Span,
+    pub polarizations: Span,
+}
+
+/// How a format reads the rows of a part.
+pub(crate) trait Reader: Send + Sync {
+    /// Whether the file has this. Some have no weights, for example.
+    fn has(&self, quantity: Quantity) -> bool;
+
+    /// The type in which the file has this, or the closest one that tensors have.
+    fn dtype(&self, quantity: Quantity) -> DType;
+
+    /// Fill each of these with the selected numbers, in the type that `dtype` says. Everything is asked at once,
+    /// because in some formats visibilities, flags and weights are in the same place.
+    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()>;
+}
+
+impl Observation {
+    /// Open a file or folder in any format that this library knows.
+    pub fn open(path: impl AsRef<Path>) -> Result<Observation> {
+        let path = path.as_ref();
+        if path.join("table.dat").exists() {
+            return ms2::open(path);
+        }
+        if !path.exists() {
+            return Err(bolide_base::Error::Missing(format!(
+                "{}: there is no such file",
+                path.display()
+            )));
+        }
+        Err(unsupported!(
+            "{}: this is no format of visibilities that we know",
+            path.display()
+        ))
+    }
+}
+
+impl Part {
+    pub fn channels(&self) -> usize {
+        self.frequencies.len()
+    }
+
+    pub fn has(&self, quantity: Quantity) -> bool {
+        match quantity {
+            Quantity::Vis(i) if i >= self.data.len() => false,
+            _ => self.reader.has(quantity),
+        }
+    }
+
+    /// The type in which this is read, if nobody asks for another one.
+    pub fn dtype(&self, quantity: Quantity) -> DType {
+        self.reader.dtype(quantity)
+    }
+
+    /// The shape of what a selection reads.
+    pub fn shape(&self, quantity: Quantity, selection: &Selection) -> Vec<usize> {
+        let mut shape = vec![selection.rows.len()];
+        if quantity.is_spectral() {
+            shape.extend([selection.channels.count, selection.polarizations.count]);
+        } else if quantity == Quantity::Uvw {
+            shape.push(3);
+        }
+        shape
+    }
+
+    /// Read everything into tensors, each with the shape that [`Part::shape`] says. Their type can be another one than
+    /// that of the file.
+    pub fn read(
+        &self,
+        selection: &Selection,
+        outputs: Vec<(Quantity, DType, &mut [u8])>,
+        threads: usize,
+    ) -> Result<()> {
+        selection.rows.check(self.rows)?;
+        let axes = [
+            ("channel", &selection.channels, self.channels()),
+            ("polarization", &selection.polarizations, self.polarizations.len()),
+        ];
+        for (name, span, length) in axes {
+            if span.count > 0 && (span.count - 1).saturating_mul(span.step).saturating_add(span.start) >= length {
+                return Err(argument!("{span:?} is not inside of the {length} {name}s"));
+            }
+        }
+        let mut direct = Vec::new();
+        let mut converted = Vec::new();
+        for (quantity, dtype, out) in outputs {
+            if !self.has(quantity) {
+                return Err(argument!("the file has no {quantity:?} for this part"));
+            }
+            let (native, shape) = (self.dtype(quantity), self.shape(quantity, selection));
+            let wanted = bolide_base::array::bytes_for(dtype, &shape)?;
+            if out.len() != wanted {
+                return Err(argument!(
+                    "{quantity:?} needs {wanted} bytes, and there are {}",
+                    out.len()
+                ));
+            }
+            if dtype == native {
+                direct.push((quantity, out));
+            } else {
+                converted.push((quantity, Array::new(native, &shape)?, dtype, out));
+            }
+        }
+        for (quantity, array, ..) in &mut converted {
+            direct.push((*quantity, array.bytes_mut()));
+        }
+        if !selection.rows.is_empty() {
+            self.reader.read(selection, direct, threads)?;
+        }
+        for (_, array, dtype, out) in converted {
+            convert(array.bytes(), array.dtype(), out, dtype, threads)?;
+        }
+        Ok(())
+    }
+}

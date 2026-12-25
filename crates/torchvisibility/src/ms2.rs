@@ -1,0 +1,354 @@
+//! Version 2 of the Measurement Set, which is a table of casacore with subtables.
+//!
+//! <https://casacore.github.io/casacore-notes/229.html> describes it.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use bolide_base::{DType, Error, Result, pool};
+use casatable::{Column, Rows, Section, Table, Value, Values};
+
+use crate::error::{damaged, unsupported};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+
+/// Columns with visibilities. The first of them is what an instrument has measured.
+const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
+/// What the numbers in the table POLARIZATION mean, from 1 on.
+const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "RL", "LR", "LL", "XX", "XY", "YX", "YY"];
+
+pub fn open(path: &Path) -> Result<Observation> {
+    let table = Table::open(path)?;
+    if !table.has_column("DATA_DESC_ID") || !table.has_column("UVW") {
+        return Err(unsupported!(
+            "{}: this is a table of casacore, but no Measurement Set. `Table` reads it",
+            path.display()
+        ));
+    }
+    let time = table.column("TIME")?;
+    check_unit(&time, "s")?;
+    check_unit(&table.column("UVW")?, "m")?;
+    let telescopes = table.subtable("OBSERVATION")?;
+    Ok(Observation {
+        path: path.to_owned(),
+        format: "Measurement Set v2",
+        telescope: match telescopes.rows() {
+            0 => String::new(),
+            _ => text(&telescopes.column("TELESCOPE_NAME")?, 0)?,
+        },
+        antennas: antennas(&table.subtable("ANTENNA")?)?,
+        fields: fields(&table.subtable("FIELD")?)?,
+        time_scale: reference(&time).unwrap_or("UTC").to_owned(),
+        parts: parts(&table)?,
+    })
+}
+
+fn text(column: &Column, row: u64) -> Result<String> {
+    Ok(column.strings(row)?.concat())
+}
+
+/// Numbers in another unit than the one that the standard demands would be wrong without a word.
+fn check_unit(column: &Column, unit: &str) -> Result<()> {
+    let name = &column.description().name;
+    match column.description().keywords.get("QuantumUnits") {
+        Some(Value::Array {
+            values: Values::String(units),
+            ..
+        }) if units.iter().any(|other| other != unit) => Err(unsupported!(
+            "{}, column {name}: the unit is {units:?}, and has to be {unit}",
+            column.table().path().display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The frame of all values in a column, such as `UTC` for times or `J2000` for directions.
+fn reference(column: &Column) -> Option<&str> {
+    match column.description().keywords.get("MEASINFO")? {
+        Value::Record(about) => about.get("Ref")?.as_str(),
+        _ => None,
+    }
+}
+
+fn antennas(table: &Table) -> Result<Antennas> {
+    let (rows, position) = (Rows::Range(0..table.rows()), table.column("POSITION")?);
+    check_unit(&position, "m")?;
+    let names = table.column("NAME")?;
+    Ok(Antennas {
+        names: (0..table.rows()).map(|row| text(&names, row)).collect::<Result<_>>()?,
+        positions: position.values(&rows)?,
+        diameters: table.column("DISH_DIAMETER")?.values(&rows)?,
+    })
+}
+
+fn fields(table: &Table) -> Result<Vec<Field>> {
+    let (names, directions) = (table.column("NAME")?, table.column("PHASE_DIR")?);
+    check_unit(&directions, "rad")?;
+    let field = |row| {
+        // More numbers say how the direction changes with time.
+        let direction = directions.values::<f64>(&Rows::Range(row..row + 1))?;
+        let &[first, second, ..] = &*direction else {
+            return Err(damaged!("{}: field {row} has no direction", table.path().display()));
+        };
+        Ok(Field {
+            name: text(&names, row)?,
+            direction: [first, second],
+            frame: match reference(&directions) {
+                Some(frame) => frame.to_owned(),
+                None => frame_of_row(&directions, row)?.unwrap_or_default(),
+            },
+        })
+    };
+    (0..table.rows()).map(field).collect()
+}
+
+/// The frame of the direction in one row, when another column has the frames.
+fn frame_of_row(directions: &Column, row: u64) -> Result<Option<String>> {
+    let Some(Value::Record(about)) = directions.description().keywords.get("MEASINFO") else {
+        return Ok(None);
+    };
+    let Some(column) = about.get("VarRefCol").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let column = directions.table().column(column)?;
+    if column.dtype().is_err() {
+        return text(&column, row).map(Some);
+    }
+    let code = column.values::<i32>(&Rows::Range(row..row + 1))?[0];
+    let (names, codes) = (about.get("TabRefTypes"), about.get("TabRefCodes"));
+    let (
+        Some(Value::Array {
+            values: Values::String(names),
+            ..
+        }),
+        Some(Value::Array {
+            values: Values::Int(codes),
+            ..
+        }),
+    ) = (names, codes)
+    else {
+        return Ok(None);
+    };
+    let found = names.iter().zip(codes).find(|(_, other)| **other == i64::from(code));
+    Ok(found.map(|(name, _)| name.clone()))
+}
+
+/// One part for each description of data that has rows.
+fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
+    let kinds = table
+        .column("DATA_DESC_ID")?
+        .values::<i32>(&Rows::Range(0..table.rows()))?;
+    let descriptions = table.subtable("DATA_DESCRIPTION")?;
+    let (windows, setups) = (table.subtable("SPECTRAL_WINDOW")?, table.subtable("POLARIZATION")?);
+    let names = DATA.iter().filter(|name| table.has_column(name));
+    let data: Vec<_> = names.map(|name| name.to_string()).collect();
+    let mut parts = Vec::new();
+    for kind in 0..descriptions.rows() {
+        let rows = rows_of(&kinds, kind);
+        if rows.is_empty() {
+            continue;
+        }
+        let place = |name: &str| {
+            let place = descriptions.column(name)?.values::<i32>(&Rows::Range(kind..kind + 1))?[0];
+            let place = u64::try_from(place)
+                .map_err(|_| damaged!("{}: {name} is {place} in row {kind}", descriptions.path().display()))?;
+            Ok::<_, Error>(Rows::Range(place..place + 1))
+        };
+        let window = place("SPECTRAL_WINDOW_ID")?;
+        check_unit(&windows.column("CHAN_FREQ")?, "Hz")?;
+        let codes = setups.column("CORR_TYPE")?.values::<i32>(&place("POLARIZATION_ID")?)?;
+        let name = |&code: &i32| match usize::try_from(code - 1).ok().and_then(|i| POLARIZATIONS.get(i)) {
+            Some(name) => name.to_string(),
+            None => format!("code {code}"),
+        };
+        let first = Rows::Range(0..1).among(&rows).get(0);
+        parts.push(Arc::new(Part {
+            frequencies: windows.column("CHAN_FREQ")?.values(&window)?,
+            channel_widths: windows.column("CHAN_WIDTH")?.values(&window)?,
+            polarizations: codes.iter().map(name).collect(),
+            data: data.clone(),
+            rows: rows.len() as u64,
+            reader: Box::new(Reading::new(table, &data, rows, first)?),
+        }));
+    }
+    Ok(parts)
+}
+
+/// The rows with a description of data. They usually follow each other, or alternate with others.
+fn rows_of(kinds: &[i32], kind: u64) -> Rows<'static> {
+    let is_wanted = |other: &i32| u64::try_from(*other) == Ok(kind);
+    let first = kinds.iter().position(is_wanted).unwrap_or(kinds.len());
+    let n = kinds[first..].iter().take_while(|kind| is_wanted(kind)).count();
+    let end = first + n;
+    if !kinds[end..].iter().any(is_wanted) {
+        return Rows::Range(first as u64..end as u64);
+    }
+    let rows = kinds
+        .iter()
+        .zip(0..)
+        .filter(|(kind, _)| is_wanted(kind))
+        .map(|(_, row)| row);
+    Rows::List(rows.collect())
+}
+
+/// The columns that a part reads from.
+struct Reading {
+    /// The rows of the part in the table.
+    rows: Rows<'static>,
+    data: Vec<Column>,
+    flags: Column,
+    row_flags: Column,
+    weights: Column,
+    /// Whether there is a weight for each channel, and not only for each polarization.
+    has_channel_weights: bool,
+    has_weights: bool,
+    uvw: Column,
+    time: Column,
+    integration_time: Column,
+    antenna1: Column,
+    antenna2: Column,
+    field: Column,
+    scan: Column,
+}
+
+impl Reading {
+    fn new(table: &Table, data: &[String], rows: Rows<'static>, first: u64) -> Result<Reading> {
+        // Many files have a column for the weights of channels, and nothing in it. Some have no weights at all.
+        let is_written = |name| {
+            if !table.has_column(name) {
+                return Ok::<_, Error>(false);
+            }
+            let shape = table.column(name)?.shape(first)?;
+            Ok(shape.is_some_and(|shape| !shape.contains(&0)))
+        };
+        let has_channel_weights = is_written("WEIGHT_SPECTRUM")?;
+        let has_weights = has_channel_weights || is_written("WEIGHT")?;
+        Ok(Reading {
+            rows,
+            data: data.iter().map(|name| table.column(name)).collect::<Result<_>>()?,
+            flags: table.column("FLAG")?,
+            row_flags: table.column("FLAG_ROW")?,
+            weights: table.column(if has_channel_weights {
+                "WEIGHT_SPECTRUM"
+            } else {
+                "WEIGHT"
+            })?,
+            has_channel_weights,
+            has_weights,
+            uvw: table.column("UVW")?,
+            time: table.column("TIME")?,
+            integration_time: table.column("EXPOSURE")?,
+            antenna1: table.column("ANTENNA1")?,
+            antenna2: table.column("ANTENNA2")?,
+            field: table.column("FIELD_ID")?,
+            scan: table.column("SCAN_NUMBER")?,
+        })
+    }
+
+    fn column(&self, quantity: Quantity) -> &Column {
+        match quantity {
+            Quantity::Vis(i) => &self.data[i],
+            Quantity::Flags => &self.flags,
+            Quantity::Weights => &self.weights,
+            Quantity::Uvw => &self.uvw,
+            Quantity::Time => &self.time,
+            Quantity::IntegrationTime => &self.integration_time,
+            Quantity::Antenna1 => &self.antenna1,
+            Quantity::Antenna2 => &self.antenna2,
+            Quantity::Field => &self.field,
+            Quantity::Scan => &self.scan,
+        }
+    }
+}
+
+impl Reader for Reading {
+    fn has(&self, quantity: Quantity) -> bool {
+        quantity != Quantity::Weights || self.has_weights
+    }
+
+    fn dtype(&self, quantity: Quantity) -> DType {
+        // `open` has refused tables whose columns have no such type.
+        self.column(quantity).dtype().unwrap_or(DType::Float32)
+    }
+
+    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let rows = selection.rows.among(&self.rows);
+        let (channels, polarizations) = (selection.channels, selection.polarizations);
+        for (quantity, out) in outputs {
+            let column = self.column(quantity);
+            // Every cell has the shape of the first one, or reading fails.
+            let shape = column.shape(rows.get(0))?.ok_or_else(|| {
+                let (path, name) = (column.table().path().display(), &column.description().name);
+                damaged!(
+                    "{path}, column {name}: nobody has written the cell in row {}",
+                    rows.get(0)
+                )
+            })?;
+            match quantity {
+                Quantity::Vis(_) => {
+                    column.read(
+                        &rows,
+                        &Section::new(&shape, vec![channels, polarizations])?,
+                        out,
+                        threads,
+                    )?;
+                }
+                Quantity::Flags => {
+                    let section = Section::new(&shape, vec![channels, polarizations])?;
+                    column.read(&rows, &section, out, threads)?;
+                    self.flag_rows(&rows, section.len(), out)?;
+                }
+                Quantity::Weights if self.has_channel_weights => {
+                    column.read(
+                        &rows,
+                        &Section::new(&shape, vec![channels, polarizations])?,
+                        out,
+                        threads,
+                    )?;
+                }
+                Quantity::Weights => {
+                    let section = Section::new(&shape, vec![polarizations])?;
+                    let size = section.len() * column.dtype()?.size();
+                    let mut weights = vec![0; rows.len() * size];
+                    column.read(&rows, &section, &mut weights, threads)?;
+                    repeat(&weights, size, channels.count, out, threads)?;
+                }
+                _ => column.read(&rows, &Section::all(&shape), out, threads)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Reading {
+    /// A row can be flagged as a whole, whatever its other flags are.
+    fn flag_rows(&self, rows: &Rows, size: usize, out: &mut [u8]) -> Result<()> {
+        let mut is_flagged = vec![0; rows.len()];
+        self.row_flags.read(rows, &Section::all(&[]), &mut is_flagged, 1)?;
+        for (i, _) in is_flagged
+            .iter()
+            .enumerate()
+            .filter(|(_, is_flagged)| **is_flagged != 0)
+        {
+            out[i * size..(i + 1) * size].fill(1);
+        }
+        Ok(())
+    }
+}
+
+/// Write each piece of `size` bytes `n` times.
+fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) -> Result<()> {
+    /// Rows that one thread fills at a time.
+    const ROWS: usize = 1024;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let parts = from.chunks(ROWS * size).zip(out.chunks_mut(ROWS * size * n)).collect();
+    pool::run_each(parts, threads, |(from, out): (&[u8], &mut [u8])| {
+        for (piece, out) in from.chunks(size).zip(out.chunks_mut(size * n)) {
+            for out in out.chunks_mut(size) {
+                out.copy_from_slice(piece);
+            }
+        }
+        Ok(())
+    })
+}

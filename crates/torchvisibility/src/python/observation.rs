@@ -1,0 +1,450 @@
+//! `Observation` and `Part`: visibilities of any format.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bolide_base::python::{Library, View};
+use bolide_base::{Array, DType, Element, Error, pool};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+
+use super::select;
+use crate::{Observation, Part, Quantity, Selection, Span};
+
+const QUANTITIES: [(&str, Quantity); 10] = [
+    ("vis", Quantity::Vis(0)),
+    ("flags", Quantity::Flags),
+    ("weights", Quantity::Weights),
+    ("uvw", Quantity::Uvw),
+    ("time", Quantity::Time),
+    ("integration_time", Quantity::IntegrationTime),
+    ("antenna1", Quantity::Antenna1),
+    ("antenna2", Quantity::Antenna2),
+    ("field", Quantity::Field),
+    ("scan", Quantity::Scan),
+];
+/// What one gets without asking for anything: the first ones of the list, if the file has them.
+const USUAL: usize = 4;
+
+/// A file with visibilities, or a folder of files, in any format that this library knows.
+#[pyclass(frozen, name = "Observation", module = "torchvisibility")]
+pub struct PyObservation {
+    observation: Observation,
+    library: Library,
+}
+
+#[pymethods]
+impl PyObservation {
+    #[new]
+    #[pyo3(signature = (path, library=Library::PyTorch))]
+    fn new(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<PyObservation> {
+        let observation = py.detach(|| Observation::open(path))?;
+        Ok(PyObservation { observation, library })
+    }
+
+    #[getter]
+    fn path(&self) -> PathBuf {
+        self.observation.path.clone()
+    }
+
+    #[getter]
+    fn format(&self) -> &'static str {
+        self.observation.format
+    }
+
+    #[getter]
+    fn telescope(&self) -> &str {
+        &self.observation.telescope
+    }
+
+    /// How the clock runs that all times are from, such as `UTC` or `TAI`.
+    #[getter]
+    fn time_scale(&self) -> &str {
+        &self.observation.time_scale
+    }
+
+    #[getter]
+    fn antenna_names(&self) -> Vec<String> {
+        self.observation.antennas.names.clone()
+    }
+
+    /// Metres from the centre of the Earth, in the shape (antennas, 3).
+    #[getter]
+    fn antenna_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let positions = &self.observation.antennas.positions;
+        tensor(py, positions, &[positions.len() / 3, 3], self.library)
+    }
+
+    /// Metres, or None if the file does not say.
+    #[getter]
+    fn antenna_diameters<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let diameters = &self.observation.antennas.diameters;
+        let has_any = !diameters.is_empty();
+        has_any
+            .then(|| tensor(py, diameters, &[diameters.len()], self.library))
+            .transpose()
+    }
+
+    #[getter]
+    fn field_names(&self) -> Vec<String> {
+        self.observation.fields.iter().map(|field| field.name.clone()).collect()
+    }
+
+    /// Where the phases are zero: two angles in radians for each field.
+    #[getter]
+    fn field_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let angles: Vec<_> = self
+            .observation
+            .fields
+            .iter()
+            .flat_map(|field| field.direction)
+            .collect();
+        tensor(py, &angles, &[angles.len() / 2, 2], self.library)
+    }
+
+    /// What the angles are, such as `ICRS` or `J2000`.
+    #[getter]
+    fn field_frames(&self) -> Vec<String> {
+        self.observation
+            .fields
+            .iter()
+            .map(|field| field.frame.clone())
+            .collect()
+    }
+
+    /// The parts of the observation, each with one set of frequencies and polarizations.
+    #[getter]
+    fn parts(slf: &Bound<'_, Self>) -> Vec<PyPart> {
+        let this = slf.get();
+        let part = |(i, part): (usize, &Arc<Part>)| PyPart {
+            observation: slf.clone().unbind(),
+            i,
+            part: part.clone(),
+            library: this.library,
+        };
+        this.observation.parts.iter().enumerate().map(part).collect()
+    }
+
+    // Processes that load data get the path, and open the file themselves.
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyAny>, (PathBuf, Option<&'static str>)) {
+        let this = slf.get();
+        let library = match this.library {
+            Library::Nobody => None,
+            Library::PyTorch => Some("torch"),
+            Library::Jax => Some("jax"),
+            Library::NumPy => Some("numpy"),
+        };
+        (slf.get_type().into_any(), (this.path(), library))
+    }
+
+    fn __repr__(&self) -> String {
+        let (path, format, parts) = (self.observation.path.display(), self.format(), &self.observation.parts);
+        format!(
+            "Observation({path}, {format}, {}, {} parts)",
+            self.telescope(),
+            parts.len()
+        )
+    }
+}
+
+/// Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time.
+///
+/// `part[rows]` and `part[rows, channels, polarizations]` are short for `part.read(...)`.
+#[pyclass(frozen, name = "Part", module = "torchvisibility")]
+pub struct PyPart {
+    observation: Py<PyObservation>,
+    i: usize,
+    part: Arc<Part>,
+    library: Library,
+}
+
+#[pymethods]
+impl PyPart {
+    /// Hertz, for every channel.
+    #[getter]
+    fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        tensor(py, &self.part.frequencies, &[self.part.channels()], self.library)
+    }
+
+    #[getter]
+    fn channel_widths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        tensor(
+            py,
+            &self.part.channel_widths,
+            &[self.part.channel_widths.len()],
+            self.library,
+        )
+    }
+
+    /// Their names, such as `XX` or `RL`.
+    #[getter]
+    fn polarizations(&self) -> Vec<String> {
+        self.part.polarizations.clone()
+    }
+
+    /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`.
+    #[getter]
+    fn data(&self) -> Vec<String> {
+        self.part.data.clone()
+    }
+
+    /// What can be read, such as `vis` and `uvw`.
+    #[getter]
+    fn quantities(&self) -> Vec<&'static str> {
+        let has = |(_, quantity): &&(_, Quantity)| self.part.has(*quantity);
+        QUANTITIES.iter().filter(has).map(|(name, _)| *name).collect()
+    }
+
+    /// Rows, channels and polarizations.
+    #[getter]
+    fn shape(&self) -> (usize, usize, usize) {
+        let part = &self.part;
+        (part.rows as usize, part.channels(), part.polarizations.len())
+    }
+
+    fn __len__(&self) -> usize {
+        self.part.rows as usize
+    }
+
+    fn __bool__(&self) -> bool {
+        true
+    }
+
+    fn __getitem__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        let keys: Vec<_> = match key.cast::<PyTuple>() {
+            Ok(tuple) => tuple.iter().collect(),
+            Err(_) => vec![key.clone()],
+        };
+        if keys.len() > 3 {
+            return Err(PyIndexError::new_err("a part has rows, channels and polarizations"));
+        }
+        let mut keys = keys.iter();
+        let (rows, channels, polarizations) = (keys.next(), keys.next(), keys.next());
+        self.read(py, rows, channels, polarizations, None, None, None, None, None, None)
+    }
+
+    /// Read some rows, or all of them, as a dictionary of tensors.
+    ///
+    /// Args:
+    ///     rows: a number, a slice, or a list or tensor of numbers or booleans.
+    ///     channels: a number or a slice.
+    ///     polarizations: a number, a slice, a name or a list of names.
+    ///     quantities: any of vis, flags, weights, uvw, time, integration_time, antenna1, antenna2, field and scan.
+    ///         Without this it is the first four, or those of them that the file has.
+    ///     data: which visibilities, by their name in `data`. The first ones are the ones that were measured.
+    ///     dtypes: a type for each quantity that should not have the type of the file, as in {"uvw": "float32"}.
+    ///     out: a dictionary of tensors of any library for the results, in the memory of the CPU.
+    ///     library: torch, jax or numpy, if it is not the one that the observation was opened with.
+    ///     threads: at most so many.
+    #[pyo3(signature = (rows=None, channels=None, polarizations=None, *, quantities=None, data=None, dtypes=None,
+                        out=None, library=None, threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        rows: Option<&Bound<'py, PyAny>>,
+        channels: Option<&Bound<'py, PyAny>>,
+        polarizations: Option<&Bound<'py, PyAny>>,
+        quantities: Option<Vec<String>>,
+        data: Option<&str>,
+        dtypes: Option<&Bound<'py, PyDict>>,
+        out: Option<&Bound<'py, PyDict>>,
+        library: Option<Library>,
+        threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let part = &*self.part;
+        let (rows, is_single) = select::rows(rows, part.rows)?;
+        let (channels, keeps_channels) = select::axis(channels, part.channels())?;
+        let (polarizations, keeps_polarizations) = self.polarization_span(polarizations)?;
+        let selection = Selection {
+            rows,
+            channels,
+            polarizations,
+        };
+        let names = match (quantities, out) {
+            (Some(names), _) => names,
+            (None, Some(out)) => out.keys().extract()?,
+            (None, None) => {
+                let usual = QUANTITIES[..USUAL].iter().filter(|(_, quantity)| part.has(*quantity));
+                usual.map(|(name, _)| name.to_string()).collect()
+            }
+        };
+        let threads = threads.unwrap_or_else(pool::available);
+        let (mut made, mut givens) = (Vec::new(), Vec::new());
+        for name in &names {
+            let quantity = self.quantity(name, data)?;
+            let whole = part.shape(quantity, &selection);
+            let mut stays = vec![!is_single];
+            stays.extend(match whole.len() {
+                3 => vec![keeps_channels, keeps_polarizations],
+                n => vec![true; n - 1],
+            });
+            let shape: Vec<_> = whole
+                .into_iter()
+                .zip(stays)
+                .filter(|axis| axis.1)
+                .map(|axis| axis.0)
+                .collect();
+            let given = out.map(|out| out.get_item(name)).transpose()?.flatten();
+            let view = given.as_ref().map(View::of).transpose()?;
+            let wanted = dtypes.map(|dtypes| dtypes.get_item(name)).transpose()?.flatten();
+            let dtype = match (wanted, &view) {
+                (Some(wanted), _) => dtype_of(&wanted)?,
+                (None, Some(view)) => view.dtype(),
+                (None, None) => part.dtype(quantity),
+            };
+            let target = match view {
+                Some(view) => {
+                    select::check_out(&view, dtype, &shape)?;
+                    Target::Given(view)
+                }
+                None => Target::Own(py.detach(|| Array::new(dtype, &shape))?),
+            };
+            made.push((quantity, dtype, target));
+            givens.push(given);
+        }
+        py.detach(|| {
+            let mut outputs = Vec::new();
+            for (quantity, dtype, target) in &mut made {
+                let bytes = match target {
+                    Target::Given(view) => view.bytes_mut()?,
+                    Target::Own(array) => array.bytes_mut(),
+                };
+                outputs.push((*quantity, *dtype, bytes));
+            }
+            part.read(&selection, outputs, threads)
+        })?;
+        let result = PyDict::new(py);
+        for ((name, given), (.., target)) in names.iter().zip(givens).zip(made) {
+            match target {
+                Target::Own(array) => {
+                    result.set_item(name, array.into_python(py, library.unwrap_or(self.library))?)?;
+                }
+                Target::Given(_) => result.set_item(name, given)?,
+            }
+        }
+        Ok(result)
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Py<PyObservation>, usize))> {
+        let module = py.import("torchvisibility._core")?;
+        Ok((module.getattr("_part")?, (self.observation.clone_ref(py), self.i)))
+    }
+
+    fn __repr__(&self) -> String {
+        let part = &self.part;
+        let (first, last) = (part.frequencies.first(), part.frequencies.last());
+        let megahertz = |frequency: Option<&f64>| frequency.map_or(f64::NAN, |f| f / 1e6);
+        format!(
+            "Part({} rows, {} channels from {:.6} to {:.6} MHz, {})",
+            part.rows,
+            part.channels(),
+            megahertz(first),
+            megahertz(last),
+            part.polarizations.join(" ")
+        )
+    }
+}
+
+/// What `pickle` calls to get a part again.
+#[pyfunction]
+#[pyo3(name = "_part")]
+pub fn part(observation: &Bound<'_, PyObservation>, i: usize) -> PyResult<PyPart> {
+    let parts = PyObservation::parts(observation);
+    let part = parts.into_iter().nth(i);
+    part.ok_or_else(|| PyIndexError::new_err(format!("there is no part {i} any more")))
+}
+
+/// Where a result goes.
+enum Target {
+    Given(View),
+    Own(Array),
+}
+
+impl PyPart {
+    fn quantity(&self, name: &str, data: Option<&str>) -> PyResult<Quantity> {
+        let found = QUANTITIES
+            .iter()
+            .find(|(other, _)| *other == name)
+            .map(|(_, quantity)| *quantity);
+        let quantity = found.ok_or_else(|| {
+            let names: Vec<_> = QUANTITIES.iter().map(|(name, _)| *name).collect();
+            PyValueError::new_err(format!("there is no quantity {name}, but {}", names.join(", ")))
+        })?;
+        let (Quantity::Vis(_), names) = (quantity, &self.part.data) else {
+            return match self.part.has(quantity) {
+                true => Ok(quantity),
+                false => Err(PyValueError::new_err(format!("the file has no {name} for this part"))),
+            };
+        };
+        let i = data.map_or((!names.is_empty()).then_some(0), |data| {
+            names.iter().position(|name| name == data)
+        });
+        let i = i.ok_or_else(|| {
+            let text = format!("there are no visibilities {}, but {names:?}", data.unwrap_or_default());
+            PyValueError::new_err(text)
+        })?;
+        Ok(Quantity::Vis(i))
+    }
+
+    /// Polarizations can also be chosen by their names, if they are equally far from each other in the file.
+    fn polarization_span(&self, object: Option<&Bound<'_, PyAny>>) -> PyResult<(Span, bool)> {
+        let names = &self.part.polarizations;
+        let place = |name: &String| {
+            let place = names.iter().position(|other| other == name);
+            place.ok_or_else(|| PyValueError::new_err(format!("there is no polarization {name}, but {names:?}")))
+        };
+        let Some(object) = object else {
+            return select::axis(None, names.len());
+        };
+        if let Ok(name) = object.extract::<String>() {
+            let start = place(&name)?;
+            return Ok((
+                Span {
+                    start,
+                    count: 1,
+                    step: 1,
+                },
+                false,
+            ));
+        }
+        let Ok(wanted) = object.extract::<Vec<String>>() else {
+            return select::axis(Some(object), names.len());
+        };
+        let places = wanted.iter().map(place).collect::<PyResult<Vec<_>>>()?;
+        let step = match places[..] {
+            [first, second, ..] => second.wrapping_sub(first),
+            _ => 1,
+        };
+        if step == 0 || step > names.len() || places.windows(2).any(|pair| pair[1].wrapping_sub(pair[0]) != step) {
+            let text = format!("{wanted:?} have to follow each other in equal steps in {names:?}");
+            return Err(PyValueError::new_err(text));
+        }
+        let (start, count) = (places.first().copied().unwrap_or(0), places.len());
+        Ok((Span { start, count, step }, true))
+    }
+}
+
+/// A type by its name, or as `torch.float32`, `jax.numpy.float32` or `numpy.float32`.
+fn dtype_of(object: &Bound<'_, PyAny>) -> PyResult<DType> {
+    let name = match object.extract::<String>() {
+        Ok(name) => name,
+        Err(_) => match object.getattr_opt("__name__")? {
+            Some(name) => name.extract()?,
+            None => object.str()?.to_string(),
+        },
+    };
+    let dtype = DType::named(name.rsplit('.').next().unwrap_or_default());
+    dtype.ok_or_else(|| PyTypeError::new_err(format!("there is no type {name}")))
+}
+
+fn tensor<'py, T: Element>(
+    py: Python<'py>,
+    numbers: &[T],
+    shape: &[usize],
+    library: Library,
+) -> PyResult<Bound<'py, PyAny>> {
+    let array = Array::of(numbers, shape).map_err(Error::from)?;
+    array.into_python(py, library)
+}

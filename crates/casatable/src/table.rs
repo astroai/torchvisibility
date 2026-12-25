@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{DType, Result, pool};
+use bolide_base::{Array, DType, Element, Result, pool};
 
 use crate::cells::{Rows, Section};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
@@ -381,6 +381,26 @@ impl Column {
         pool::run_each(parts, threads, |(i, out): (usize, &mut [u8])| {
             self.read_part(&rows.part(i * step..i * step + out.len() / row_bytes), section, out)
         })
+    }
+
+    /// Everything in these rows, one cell after the other, for columns that are small. All cells need the same shape.
+    pub fn values<T: Element>(&self, rows: &Rows) -> Result<Vec<T>> {
+        let dtype = self.dtype()?;
+        if dtype != T::DTYPE {
+            let (name, wanted) = (dtype.name(), T::DTYPE.name());
+            return Err(self.explain(damaged!("its type is {name}, and should be {wanted}")));
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let row = rows.get(0);
+        let shape = self
+            .shape(row)?
+            .ok_or_else(|| self.explain(damaged!("nobody has written the cell in row {row}")))?;
+        let section = Section::all(&shape);
+        let mut array = Array::new(dtype, &[rows.len(), section.len()])?;
+        self.read(rows, &section, array.bytes_mut(), 1)?;
+        Ok(array.numbers::<T>().to_vec())
     }
 
     fn rows_together(&self) -> Result<u64> {

@@ -41,6 +41,16 @@ impl Rows<'_> {
         }
     }
 
+    /// These rows among other rows, as numbers of the table that has them all.
+    pub fn among(&self, others: &Rows) -> Rows<'static> {
+        match (self, others) {
+            (Rows::Range(range), Rows::Range(others)) => {
+                Rows::Range(others.start + range.start..others.start + range.end)
+            }
+            _ => Rows::List((0..self.len()).map(|i| others.get(self.get(i) as usize)).collect()),
+        }
+    }
+
     /// Rows that follow each other, as the first one and their number.
     pub fn runs(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
         let mut at = 0;
@@ -61,7 +71,8 @@ impl Rows<'_> {
         })
     }
 
-    pub(crate) fn check(&self, rows: u64) -> Result<()> {
+    /// Whether a table with so many rows has all of them.
+    pub fn check(&self, rows: u64) -> Result<()> {
         let last = match self {
             Rows::Range(range) if range.is_empty() => None,
             Rows::Range(range) => Some(range.end - 1),

@@ -128,6 +128,14 @@ pub fn spans(section: Option<&Bound<'_, PyTuple>>, shape: &[usize]) -> PyResult<
     Ok((spans, stays))
 }
 
+/// A part of a single axis, and whether the axis stays.
+pub fn axis(object: Option<&Bound<'_, PyAny>>, length: usize) -> PyResult<(Span, bool)> {
+    let section = object.filter(|object| !object.is_none());
+    let section = section.map(|object| PyTuple::new(object.py(), [object])).transpose()?;
+    let (spans, stays) = spans(section.as_ref(), &[length])?;
+    Ok((spans[0], stays[0]))
+}
+
 /// A tensor of the caller for a result of this type and shape.
 pub fn check_out(view: &View, dtype: DType, shape: &[usize]) -> PyResult<()> {
     if view.dtype() == dtype && view.shape() == shape && !view.is_swapped() {
