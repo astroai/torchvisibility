@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use bolide_base::file::check;
 use bolide_base::{Result, Source};
+use gather::{Block, Encoding, Gather, swap};
 
 use crate::cells::{Section, volume};
 use crate::description::shape;
 use crate::error::damaged;
-use crate::gather::{Encoding, Gather, swap};
 use crate::manager::{Context, encoding, other_shape};
 use crate::record::DataType;
 
@@ -77,7 +77,7 @@ impl ArrayFile {
             if left < 2 {
                 check(&(start..start.saturating_add(8)), self.source.size())?;
             }
-            gather.add(crate::gather::Block::run(start, 0, i * words, words.min(left as usize)))?;
+            gather.add(Block::run(start, 0, i * words, words.min(left as usize)))?;
         }
         gather.finish()?;
         let size = section.len();

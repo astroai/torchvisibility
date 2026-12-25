@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 bolide-base.workspace = true
+gather.workspace = true
 # Without `float_roundtrip`, some numbers are off by their last bit.
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 torchhdf5-codecs.workspace = true

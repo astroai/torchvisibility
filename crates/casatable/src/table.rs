@@ -20,6 +20,9 @@ const PART: usize = 1 << 21;
 /// Tables that refer to each other. No real ones come close.
 const DEEPEST: usize = 20;
 
+/// Nobody needs more strings than this at once, and a damaged table can claim to have them.
+const MOST_STRINGS: usize = 1 << 26;
+
 /// A table of casacore, open for reading. Any number of threads can use it at the same time.
 #[derive(Clone)]
 pub struct Table(Arc<Inner>);
@@ -414,27 +417,36 @@ impl Column {
     }
 
     fn read_part(&self, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+        if let Content::Plain(_) = &self.table.0.content {
+            let mut read = || {
+                let (manager, place) = self.bound()?;
+                manager.read(place, rows, section, out)
+            };
+            return read().map_err(|error| self.explain(error));
+        }
+        let (row_bytes, mut rest) = (out.len() / rows.len(), out);
+        for (column, rows) in self.behind(rows)? {
+            let (out, after) = rest.split_at_mut(rows.len() * row_bytes);
+            column.read_part(&rows, section, out)?;
+            rest = after;
+        }
+        Ok(())
+    }
+
+    /// The columns of other tables that this one has its values from, with the rows there.
+    fn behind(&self, rows: &Rows) -> Result<Vec<(Column, Rows<'static>)>> {
         match &self.table.0.content {
-            Content::Plain(_) => {
-                let mut read = || {
-                    let (manager, place) = self.bound()?;
-                    manager.read(place, rows, section, out)
-                };
-                read().map_err(|error| self.explain(error))
-            }
+            Content::Plain(_) => Ok(vec![]),
             Content::Reference {
                 parent,
                 names,
                 rows: there,
             } => {
                 let rows: Vec<u64> = (0..rows.len()).map(|i| there[rows.get(i) as usize]).collect();
-                parent
-                    .column(&names[self.number])?
-                    .read_part(&Rows::List(rows.into()), section, out)
+                Ok(vec![(parent.column(&names[self.number])?, Rows::List(rows.into()))])
             }
             Content::Concatenated { tables, .. } => {
-                let row_bytes = out.len() / rows.len();
-                let (mut done, name) = (0, &self.description().name);
+                let (mut done, mut found) = (0, Vec::new());
                 while done < rows.len() {
                     let i = tables.partition_point(|(first, _)| *first <= rows.get(done)) - 1;
                     let (first, table) = &tables[i];
@@ -443,21 +455,31 @@ impl Column {
                         .take_while(inside)
                         .map(|i| rows.get(i) - first)
                         .collect();
-                    let n = there.len();
-                    let out = &mut out[done * row_bytes..(done + n) * row_bytes];
-                    table.column(name)?.read_part(&Rows::List(there.into()), section, out)?;
-                    done += n;
+                    done += there.len();
+                    found.push((table.column(&self.description().name)?, Rows::List(there.into())));
                 }
-                Ok(())
+                Ok(found)
             }
         }
     }
 
-    /// The strings in the cell of a row. A scalar gives one.
-    pub fn strings(&self, row: u64) -> Result<Vec<String>> {
-        self.follow(row, &|column, row| {
-            let (manager, place) = column.bound()?;
-            manager.strings(place, row)
-        })
+    /// The strings in the cells of these rows. A scalar gives one.
+    pub fn strings(&self, rows: &Rows) -> Result<Vec<Vec<String>>> {
+        rows.check(self.table.rows()).map_err(|error| self.explain(error))?;
+        if rows.len() > MOST_STRINGS {
+            return Err(self.explain(argument!("{} rows of strings are too many at once", rows.len())));
+        }
+        if let Content::Plain(_) = &self.table.0.content {
+            let read = || {
+                let (manager, place) = self.bound()?;
+                manager.strings(place, rows)
+            };
+            return read().map_err(|error| self.explain(error));
+        }
+        let parts = self
+            .behind(rows)?
+            .into_iter()
+            .map(|(column, rows)| column.strings(&rows));
+        Ok(parts.collect::<Result<Vec<_>>>()?.concat())
     }
 }

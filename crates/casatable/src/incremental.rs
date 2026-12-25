@@ -5,13 +5,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::{Result, Source};
+use gather::scatter;
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager};
 use crate::error::{damaged, unsupported};
-use crate::gather::scatter;
 use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
 
 const HEADER: u64 = 512;
@@ -246,33 +246,40 @@ impl StorageManager for Incremental {
         })
     }
 
-    fn strings(&self, column: usize, row: u64) -> Result<Vec<String>> {
-        let rows = Rows::Range(row..row + 1);
+    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
         if self.is_indirect(column) {
-            return match self.starts(column, &rows)?[0] {
-                0 => Err(damaged!("row {row} has no value")),
-                start => self.arrays()?.strings(start),
+            let arrays = self.arrays()?;
+            let strings = |(i, start)| match start {
+                0 => Err(damaged!("row {} has no value", rows.get(i))),
+                start => arrays.strings(start),
             };
+            return self
+                .starts(column, rows)?
+                .into_iter()
+                .enumerate()
+                .map(strings)
+                .collect();
         }
         let shape = self.columns[column]
             .shape
             .as_deref()
             .filter(|_| self.columns[column].is_array);
         let n = volume(shape.unwrap_or_default())?;
-        let mut strings = Vec::new();
-        self.values(column, &rows, |bytes, place, _| {
+        let mut all = Vec::new();
+        self.values(column, rows, |bytes, place, rows| {
             let mut io = AipsIo::new(bytes.get(place..).unwrap_or_default(), self.context.is_big);
             // The length of everything, with its own four bytes. Several strings have their own lengths as well.
             let length = (io.u32()? as usize)
                 .checked_sub(4)
                 .ok_or_else(|| damaged!("a string has no length"))?;
-            strings = match n {
+            let strings = match n {
                 1 => vec![String::from_utf8_lossy(io.take(length)?).into_owned()],
                 _ => io.list(n, 4, AipsIo::string)?,
             };
+            all.extend(rows.map(|_| strings.clone()));
             Ok(())
         })?;
-        Ok(strings)
+        Ok(all)
     }
 
     fn rows_together(&self, _column: usize) -> u64 {

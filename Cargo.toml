@@ -14,8 +14,11 @@ license = "MIT"
 bolide-base = { path = "../base/crates/bolide-base" }
 torchhdf5 = { path = "../torchhdf5" }
 torchhdf5-codecs = { path = "../torchhdf5/codecs" }
+gather = { path = "crates/gather" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }
+# Lists that are mostly short, without a trip to the allocator.
+smallvec = { version = "1.15", features = ["const_generics"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 
 [workspace.lints.rust]

@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bolide_base::{Result, Source};
+use gather::{Encoding, Gather};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager};
 use crate::error::damaged;
-use crate::gather::{Encoding, Gather};
 use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
 use crate::record::DataType;
 
@@ -195,21 +195,26 @@ impl Standard {
             .collect())
     }
 
-    /// The bucket, offset and length of a string, which can be the string itself.
-    fn string_place(&self, column: &Column, row: u64) -> Result<[u8; 12]> {
-        let mut place = [0; 12];
+    /// Whether the file can have so many bytes for each row. A damaged table can have any number of rows.
+    fn check_room(&self, rows: &Rows, size: usize) -> Result<()> {
+        match rows {
+            Rows::Range(_) if rows.len() as u64 > self.source.size() / size as u64 => {
+                Err(damaged!("the file is too short for {} rows", rows.len()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The bucket, offset and length of the string in every row, which can be the string itself.
+    fn string_places(&self, column: &Column, rows: &Rows) -> Result<Vec<[u8; 12]>> {
+        self.check_room(rows, 12)?;
+        let mut places = vec![[0; 12]; rows.len()];
         let encoding = Encoding::Plain {
             size: 12,
             swapped: None,
         };
-        self.gather(
-            column,
-            &Rows::Range(row..row + 1),
-            encoding,
-            &Section::all(&[]),
-            &mut place,
-        )?;
-        Ok(place)
+        self.gather(column, rows, encoding, &Section::all(&[]), places.as_flattened_mut())?;
+        Ok(places)
     }
 
     /// The bucket, the offset or the length in the place of a string.
@@ -261,6 +266,42 @@ impl Standard {
             (bucket, offset) = (heap_number(bytes, 12)?, 0);
         }
     }
+
+    fn array_of_strings(&self, column: &Column, row: u64, place: &[u8; 12]) -> Result<Vec<String>> {
+        let description = &column.description;
+        let fixed = description.shape.as_deref().filter(|_| description.is_direct);
+        if self.number(place, 2)? == 0 {
+            return nothing(fixed.ok_or_else(|| damaged!("row {row} has no value"))?);
+        }
+        let bytes = self.heap(place)?;
+        // With a fixed shape there are only the strings, each with its length in front.
+        let (n, mut at) = match fixed {
+            Some(shape) => (volume(shape)?, 0),
+            None => {
+                let (shape, at) = heap_shape(&bytes)?;
+                // Somebody can say which shape an array has, and never write it.
+                if heap_number(&bytes, at)? == 0 {
+                    return nothing(&shape);
+                }
+                (volume(&shape)?, at + 4)
+            }
+        };
+        if n > bytes.len() / 4 {
+            return Err(damaged!("{n} strings cannot be in {} bytes", bytes.len()));
+        }
+        (0..n)
+            .map(|_| {
+                let length = heap_number(&bytes, at)?;
+                let string = bytes.get(at + 4..).and_then(|rest| rest.get(..length));
+                at += 4 + length;
+                Ok(text(string.ok_or_else(|| damaged!("a string is cut off"))?))
+            })
+            .collect()
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// An array of strings that nobody has written.
@@ -331,7 +372,7 @@ impl StorageManager for Standard {
             return Ok(column.description.shape.clone());
         }
         if column.description.dtype == DataType::String {
-            let place = self.string_place(column, row)?;
+            let place = self.string_places(column, &Rows::Range(row..row + 1))?[0];
             if self.number(&place, 2)? == 0 {
                 return Ok(None);
             }
@@ -360,67 +401,32 @@ impl StorageManager for Standard {
         self.arrays()?.read(|i| rows.get(i), &starts, encoding, section, out)
     }
 
-    fn strings(&self, column: usize, row: u64) -> Result<Vec<String>> {
+    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
         let column = &self.columns[column];
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let description = &column.description;
         if !description.is_array && description.max_length > 0 {
-            if description.max_length as u64 > self.bucket_bytes.min(self.source.size()) {
-                return Err(damaged!(
-                    "no bucket has room for a string of {} bytes",
-                    description.max_length
-                ));
+            let size = description.max_length;
+            if size as u64 > self.bucket_bytes.min(self.source.size()) {
+                return Err(damaged!("no bucket has room for a string of {size} bytes"));
             }
-            let mut bytes = vec![0; description.max_length];
-            let encoding = Encoding::Plain {
-                size: bytes.len(),
-                swapped: None,
-            };
-            self.gather(
-                column,
-                &Rows::Range(row..row + 1),
-                encoding,
-                &Section::all(&[]),
-                &mut bytes,
-            )?;
-            return Ok(vec![text(bytes.split(|&byte| byte == 0).next().unwrap_or_default())]);
+            self.check_room(rows, size)?;
+            let mut bytes = vec![0; size * rows.len()];
+            let encoding = Encoding::Plain { size, swapped: None };
+            self.gather(column, rows, encoding, &Section::all(&[]), &mut bytes)?;
+            let before_zero = |bytes: &[u8]| text(bytes.split(|&byte| byte == 0).next().unwrap_or_default());
+            return Ok(bytes.chunks(size).map(|bytes| vec![before_zero(bytes)]).collect());
         }
-        let place = self.string_place(column, row)?;
-        let length = self.number(&place, 2)?;
-        if !description.is_array {
-            return Ok(vec![match length {
-                0..=SHORT => text(&place[..length]),
-                _ => text(&self.heap(&place)?),
-            }]);
-        }
-        let fixed = description.shape.as_deref().filter(|_| description.is_direct);
-        if length == 0 {
-            return nothing(fixed.ok_or_else(|| damaged!("row {row} has no value"))?);
-        }
-        let bytes = self.heap(&place)?;
-        // With a fixed shape there are only the strings, each with its length in front.
-        let (n, mut at) = match fixed {
-            Some(shape) => (volume(shape)?, 0),
-            None => {
-                let (shape, at) = heap_shape(&bytes)?;
-                // Somebody can say which shape an array has, and never write it.
-                if heap_number(&bytes, at)? == 0 {
-                    return nothing(&shape);
-                }
-                (volume(&shape)?, at + 4)
+        let places = self.string_places(column, rows)?;
+        let strings = |(i, place): (usize, &[u8; 12])| {
+            if description.is_array {
+                return self.array_of_strings(column, rows.get(i), place);
             }
+            Ok(vec![match self.number(place, 2)? {
+                length @ 0..=SHORT => text(&place[..length]),
+                _ => text(&self.heap(place)?),
+            }])
         };
-        if n > bytes.len() / 4 {
-            return Err(damaged!("{n} strings cannot be in {} bytes", bytes.len()));
-        }
-        (0..n)
-            .map(|_| {
-                let length = heap_number(&bytes, at)?;
-                let string = bytes.get(at + 4..).and_then(|rest| rest.get(..length));
-                at += 4 + length;
-                Ok(text(string.ok_or_else(|| damaged!("a string is cut off"))?))
-            })
-            .collect()
+        places.iter().enumerate().map(strings).collect()
     }
 
     fn rows_together(&self, column: usize) -> u64 {

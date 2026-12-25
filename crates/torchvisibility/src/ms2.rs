@@ -35,7 +35,7 @@ pub fn open(path: &Path) -> Result<Observation> {
         format: "Measurement Set v2",
         telescope: match telescopes.rows() {
             0 => String::new(),
-            _ => text(&telescopes.column("TELESCOPE_NAME")?, 0)?,
+            _ => texts(&telescopes.column("TELESCOPE_NAME")?, &Rows::Range(0..1))?.concat(),
         },
         antennas: antennas(&table.subtable("ANTENNA")?)?,
         fields: fields(&table.subtable("FIELD")?)?,
@@ -44,8 +44,9 @@ pub fn open(path: &Path) -> Result<Observation> {
     })
 }
 
-fn text(column: &Column, row: u64) -> Result<String> {
-    Ok(column.strings(row)?.concat())
+/// The text in each of these rows.
+fn texts(column: &Column, rows: &Rows) -> Result<Vec<String>> {
+    Ok(column.strings(rows)?.iter().map(|strings| strings.concat()).collect())
 }
 
 /// Numbers in another unit than the one that the standard demands would be wrong without a word.
@@ -74,64 +75,72 @@ fn reference(column: &Column) -> Option<&str> {
 fn antennas(table: &Table) -> Result<Antennas> {
     let (rows, position) = (Rows::Range(0..table.rows()), table.column("POSITION")?);
     check_unit(&position, "m")?;
-    let names = table.column("NAME")?;
     Ok(Antennas {
-        names: (0..table.rows()).map(|row| text(&names, row)).collect::<Result<_>>()?,
+        names: texts(&table.column("NAME")?, &rows)?,
         positions: position.values(&rows)?,
         diameters: table.column("DISH_DIAMETER")?.values(&rows)?,
     })
 }
 
 fn fields(table: &Table) -> Result<Vec<Field>> {
-    let (names, directions) = (table.column("NAME")?, table.column("PHASE_DIR")?);
+    let (rows, directions) = (Rows::Range(0..table.rows()), table.column("PHASE_DIR")?);
     check_unit(&directions, "rad")?;
-    let field = |row| {
-        // More numbers say how the direction changes with time.
-        let direction = directions.values::<f64>(&Rows::Range(row..row + 1))?;
+    let (names, frames) = (texts(&table.column("NAME")?, &rows)?, frames(&directions, &rows)?);
+    // More numbers than two say how a direction changes with time. Mostly all fields have as many.
+    let all = directions.values::<f64>(&rows).unwrap_or_default();
+    let each = all.len() / names.len().max(1);
+    let field = |(row, (name, frame))| {
+        let direction = match each {
+            0 => directions.values(&Rows::Range(row as u64..row as u64 + 1))?,
+            _ => all[row * each..(row + 1) * each].to_vec(),
+        };
         let &[first, second, ..] = &*direction else {
             return Err(damaged!("{}: field {row} has no direction", table.path().display()));
         };
         Ok(Field {
-            name: text(&names, row)?,
+            name,
             direction: [first, second],
-            frame: match reference(&directions) {
-                Some(frame) => frame.to_owned(),
-                None => frame_of_row(&directions, row)?.unwrap_or_default(),
-            },
+            frame,
         })
     };
-    (0..table.rows()).map(field).collect()
+    names.into_iter().zip(frames).enumerate().map(field).collect()
 }
 
-/// The frame of the direction in one row, when another column has the frames.
-fn frame_of_row(directions: &Column, row: u64) -> Result<Option<String>> {
+/// The frame of the direction in each row. It is the same for all, or another column has it.
+fn frames(directions: &Column, rows: &Rows) -> Result<Vec<String>> {
+    let same = |frame: &str| Ok(vec![frame.to_owned(); rows.len()]);
+    if let Some(frame) = reference(directions) {
+        return same(frame);
+    }
     let Some(Value::Record(about)) = directions.description().keywords.get("MEASINFO") else {
-        return Ok(None);
+        return same("");
     };
     let Some(column) = about.get("VarRefCol").and_then(Value::as_str) else {
-        return Ok(None);
+        return same("");
     };
     let column = directions.table().column(column)?;
     if column.dtype().is_err() {
-        return text(&column, row).map(Some);
+        return texts(&column, rows);
     }
-    let code = column.values::<i32>(&Rows::Range(row..row + 1))?[0];
-    let (names, codes) = (about.get("TabRefTypes"), about.get("TabRefCodes"));
+    let (names, numbers) = (about.get("TabRefTypes"), about.get("TabRefCodes"));
     let (
         Some(Value::Array {
             values: Values::String(names),
             ..
         }),
         Some(Value::Array {
-            values: Values::Int(codes),
+            values: Values::Int(numbers),
             ..
         }),
-    ) = (names, codes)
+    ) = (names, numbers)
     else {
-        return Ok(None);
+        return same("");
     };
-    let found = names.iter().zip(codes).find(|(_, other)| **other == i64::from(code));
-    Ok(found.map(|(name, _)| name.clone()))
+    let name = |code: &i32| {
+        let found = names.iter().zip(numbers).find(|(_, other)| **other == i64::from(*code));
+        found.map(|(name, _)| name.clone()).unwrap_or_default()
+    };
+    Ok(column.values::<i32>(rows)?.iter().map(name).collect())
 }
 
 /// One part for each description of data that has rows.
@@ -361,8 +370,13 @@ fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) ->
     let parts = from.chunks(ROWS * size).zip(out.chunks_mut(ROWS * size * n)).collect();
     pool::run_each(parts, threads, |(from, out): (&[u8], &mut [u8])| {
         for (piece, out) in from.chunks(size).zip(out.chunks_mut(size * n)) {
-            for out in out.chunks_mut(size) {
-                out.copy_from_slice(piece);
+            out[..size].copy_from_slice(piece);
+            // What is there is copied as a whole, which soon is a lot at once.
+            let mut done = size;
+            while done < out.len() {
+                let more = done.min(out.len() - done);
+                out.copy_within(..more, done);
+                done += more;
             }
         }
         Ok(())

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use bolide_base::{DType, Error, File, Result, Source};
 use serde_json::Value;
-use torchhdf5_codecs::Buffer;
 
 use crate::Map;
 use crate::codec::{Codec, Desk};
@@ -175,8 +174,8 @@ impl Array {
         size.ok_or_else(|| unsupported!("{}: the values have no fixed size", self.path.display()))
     }
 
-    /// Read the file of a chunk. It says whether there is one. No chunk that is right has more than `most` bytes.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize, bytes: &mut Buffer) -> Result<bool> {
+    /// The file of a chunk, if somebody wrote it. No chunk that is right has more than `most` bytes.
+    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<File>> {
         let mut name = self.prefix.to_owned();
         for (i, number) in place.iter().enumerate() {
             if i > 0 {
@@ -188,16 +187,12 @@ impl Array {
             // An array without axes has one chunk.
             name = if self.prefix.is_empty() { "0".into() } else { "c".into() };
         }
-        let file = match File::open(self.path.join(name)) {
-            Ok(file) => file,
-            Err(Error::Missing(_)) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if file.size() > most as u64 {
-            return Err(damaged!("{}: this chunk is too long", file.path().display()));
+        match File::open(self.path.join(name)) {
+            Ok(file) if file.size() > most as u64 => Err(damaged!("{}: this chunk is too long", file.path().display())),
+            Ok(file) => Ok(Some(file)),
+            Err(Error::Missing(_)) => Ok(None),
+            Err(error) => Err(error),
         }
-        file.read_at(bytes.sized(file.size() as usize)?, 0)?;
-        Ok(true)
     }
 
     /// All text of a small array. Text of any length can only have one axis.
@@ -245,9 +240,10 @@ impl Array {
             let n = chunk.min(length - texts.len());
             let end = texts.len() + n;
             let chunk = Desk::with(|desk| {
-                if !self.chunk(&[i], LONGEST_TEXT, &mut desk.packed)? {
+                let Some(file) = self.chunk(&[i], LONGEST_TEXT)? else {
                     return Ok(vec![String::new(); n]);
-                }
+                };
+                file.read_at(desk.packed.sized(file.size() as usize)?, 0)?;
                 // Nobody knows before how long it will be. Memory that stays empty costs nothing.
                 let room = desk.chunk.sized(LONGEST_TEXT)?;
                 let size = self

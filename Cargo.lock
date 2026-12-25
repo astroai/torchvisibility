@@ -25,6 +25,8 @@ name = "casatable"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "gather",
+ "smallvec",
 ]
 
 [[package]]
@@ -62,6 +64,14 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "gather"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "smallvec",
+]
 
 [[package]]
 name = "getrandom"
@@ -313,6 +323,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -370,6 +386,7 @@ name = "zarray"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "gather",
  "serde_json",
  "torchhdf5-codecs",
 ]

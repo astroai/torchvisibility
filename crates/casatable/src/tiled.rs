@@ -7,14 +7,18 @@
 use std::sync::{Arc, Mutex};
 
 use bolide_base::{Result, Source};
+use gather::{Block, Encoding, Gather};
+use smallvec::{SmallVec, smallvec};
 
 use crate::aips::AipsIo;
 use crate::cells::{Rows, Section};
 use crate::description::{ColumnDescription, Manager, shape};
 use crate::error::{damaged, unsupported};
-use crate::gather::{Block, Encoding, Gather};
 use crate::manager::{Context, StorageManager, encoding};
 use crate::record::{Record, Value, Values};
+
+/// Something for each axis. Cells hardly ever have more than three, and the rows are one more.
+type Axes<T> = SmallVec<[T; 4]>;
 
 struct Cube {
     /// The lengths of the axes, with the fastest one first.
@@ -294,7 +298,7 @@ impl Cube {
         // One entry per axis, the fastest one first: where the section starts, how many places it has, how far they are
         // apart, and how far apart the results are.
         let mut size = 1;
-        let mut axes: Vec<(u64, u64, u64, usize)> = Vec::with_capacity(ndim + 1);
+        let mut axes: Axes<(u64, u64, u64, usize)> = Axes::new();
         for span in section.spans.iter().rev() {
             axes.push((span.start as u64, span.count as u64, span.step as u64, size));
             size *= span.count;
@@ -302,15 +306,15 @@ impl Cube {
         if self.shape.len() > ndim {
             axes.push((place, count as u64, 1, size));
         }
-        let mut pixels_apart = Vec::with_capacity(axes.len());
+        let mut pixels_apart = Axes::<u64>::new();
         self.tile.iter().fold(1, |apart, &length| {
             pixels_apart.push(apart);
             apart * length
         });
         // Counts through the tiles like an odometer, by the first place of the section in each of them.
-        let mut done = vec![0; axes.len()];
+        let mut done: Axes<u64> = smallvec![0; axes.len()];
         loop {
-            let (mut tile, mut from, mut start, mut parts) = (0, 0, to, Vec::with_capacity(axes.len()));
+            let (mut tile, mut from, mut start, mut parts) = (0, 0, to, Axes::<u64>::new());
             for (axis, &(first, count, step, apart)) in axes.iter().enumerate() {
                 let at = first + done[axis] * step;
                 let (number, inside) = (at / self.tile[axis], at % self.tile[axis]);
@@ -363,13 +367,8 @@ impl StorageManager for Tiled {
             while n > 0 {
                 let (cube, place, left) = self.find(row)?;
                 let cube = cube.ok_or_else(|| damaged!("row {row} has no value"))?;
-                if cube.shape[..self.ndim].iter().rev().ne(section
-                    .shape
-                    .iter()
-                    .map(|&n| n as u64)
-                    .collect::<Vec<_>>()
-                    .iter())
-                {
+                let lengths = section.shape.iter().map(|&n| n as u64);
+                if !cube.shape[..self.ndim].iter().rev().copied().eq(lengths) {
                     return Err(crate::manager::other_shape(row, &cube.cell(self.ndim)?, &section.shape));
                 }
                 let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -400,7 +399,7 @@ impl StorageManager for Tiled {
         Ok(())
     }
 
-    fn strings(&self, _column: usize, _row: u64) -> Result<Vec<String>> {
+    fn strings(&self, _column: usize, _rows: &Rows) -> Result<Vec<Vec<String>>> {
         Err(unsupported!("tiles have no strings"))
     }
 

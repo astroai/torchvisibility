@@ -3,11 +3,11 @@
 use std::sync::{Arc, Mutex};
 
 use bolide_base::{Error, Result};
+use gather::Encoding;
 
 use crate::cells::{Rows, Section};
 use crate::error::{argument, unsupported};
 use crate::folder::Folder;
-use crate::gather::Encoding;
 use crate::record::DataType;
 
 /// Reads the columns of one storage manager. Columns are counted within it.
@@ -19,8 +19,8 @@ pub(crate) trait StorageManager: Send + Sync {
     /// section is about. A scalar is a cell without axes.
     fn read(&self, column: usize, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()>;
 
-    /// The strings of one cell.
-    fn strings(&self, column: usize, row: u64) -> Result<Vec<String>>;
+    /// The strings of every cell.
+    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;
 
     /// So many rows are written next to each other. Threads should not share them.
     fn rows_together(&self, column: usize) -> u64;

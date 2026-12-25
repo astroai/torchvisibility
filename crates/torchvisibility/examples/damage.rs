@@ -259,7 +259,7 @@ fn read_table(table: &Table, random: &mut Random) {
             continue;
         };
         let Ok(dtype) = column.dtype() else {
-            (0..part.len().min(50)).for_each(|i| drop(column.strings(part.get(i))));
+            let _ = column.strings(&part);
             continue;
         };
         let Ok(Some(shape)) = column.shape(start) else { continue };

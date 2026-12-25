@@ -223,10 +223,7 @@ impl PyColumn {
 
     /// A string for each row, or a list of them if the cells are arrays. PyTorch and JAX have no tensors of strings.
     fn read_text(&self, py: Python<'_>, rows: &Rows, is_single: bool) -> PyResult<Py<PyAny>> {
-        let cells = py.detach(|| {
-            let cells = (0..rows.len()).map(|i| self.column.strings(rows.get(i)));
-            cells.collect::<bolide_base::Result<Vec<_>>>()
-        })?;
+        let cells = py.detach(|| self.column.strings(rows))?;
         let cells = if self.is_array() {
             cells.into_pyobject(py)?
         } else {

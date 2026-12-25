@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bolide_base::{DType, Element, Result, pool};
+use bolide_base::{DType, Element, Result, Source, pool};
+use gather::{Block, Encoding, Gather};
 
-use crate::codec::{Codec, Desk};
+use crate::codec::{Codec, Desk, PART, Stored, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::{Array, Kind};
 
@@ -297,21 +298,34 @@ impl Read<'_> {
             let place = [&*place, &*trailing].concat();
             // A chunk that does not get shorter is still not much longer than its values.
             let most = chunk_bytes.saturating_add(chunk_bytes / 8 + (1 << 16));
-            if !array.chunk(&place, most, &mut desk.packed)? {
+            let Some(file) = array.chunk(&place, most)? else {
                 let row = array.fill.repeat(row_bytes / self.size);
                 for piece in &mut pieces {
                     piece.out.chunks_mut(out_bytes).for_each(|out| copy(&row, out, &runs));
                 }
                 continue;
-            }
-            let (decoder, bytes) = (&mut desk.decoder, desk.packed.bytes());
+            };
+            let first = runs.first().map_or(0, |run| run.from);
+            let last = runs.last().map_or(0, |run| run.from + run.size);
+            let is_wanted = |block: Range<usize>| {
+                let row = wanted.partition_point(|row| row * row_bytes + last <= block.start);
+                wanted.get(row).is_some_and(|row| row * row_bytes + first < block.end)
+            };
+            let parts = match array.codec.stored(&file, chunk_bytes, &is_wanted)? {
+                Stored::Packed(parts) => parts,
+                Stored::Plain(base) => {
+                    self.gather(&file, base, &section, &trailing, (&mut pieces, &inside), threads)?;
+                    continue;
+                }
+            };
             // Zstandard makes the most out of chunks that are all the same, with 4 bytes for 128 kilobytes.
-            if chunk_bytes >> 16 > bytes.len() {
-                return Err(damaged!(
-                    "a chunk of {chunk_bytes} bytes has only {} in its file",
-                    bytes.len()
-                ));
+            let size = file.size() as usize;
+            if chunk_bytes >> 16 > size {
+                return Err(damaged!("a chunk of {chunk_bytes} bytes has only {size} in its file"));
             }
+            let bytes = desk.packed.sized(size)?;
+            fetch(&file, &parts, bytes, threads)?;
+            let (decoder, bytes) = (&mut desk.decoder, &*bytes);
             let right = |size| match size {
                 size if size == chunk_bytes => Ok(()),
                 size => Err(damaged!("a chunk has {size} bytes, and should have {chunk_bytes}")),
@@ -323,23 +337,13 @@ impl Read<'_> {
                 && rows.len() * row_bytes == chunk_bytes
                 && rows.iter().enumerate().all(|(i, &row)| i == row)
             {
-                array
-                    .codec
-                    .decode(decoder, bytes, piece.out, threads, &|_| true)
-                    .and_then(right)?;
+                let done = array.codec.decode(decoder, bytes, piece.out, threads, &|_| true);
+                done.and_then(right)?;
                 continue;
             }
-            let first = runs.first().map_or(0, |run| run.from);
-            let last = runs.last().map_or(0, |run| run.from + run.size);
-            let is_wanted = |block: Range<usize>| {
-                let row = wanted.partition_point(|row| row * row_bytes + last <= block.start);
-                wanted.get(row).is_some_and(|row| row * row_bytes + first < block.end)
-            };
             let chunk = desk.chunk.sized(chunk_bytes)?;
-            array
-                .codec
-                .decode(decoder, bytes, chunk, threads, &is_wanted)
-                .and_then(right)?;
+            let done = array.codec.decode(decoder, bytes, chunk, threads, &is_wanted);
+            done.and_then(right)?;
             for (piece, rows) in pieces.iter_mut().zip(&inside) {
                 for (out, row) in piece.out.chunks_mut(out_bytes).zip(rows) {
                     copy(&chunk[row * row_bytes..][..row_bytes], out, &runs);
@@ -356,6 +360,57 @@ impl Read<'_> {
             values.for_each(|value| *value = u8::from(*value != 0));
         }
         Ok(())
+    }
+
+    /// Read rows of a chunk whose file has the values as they are, from the byte `base` on.
+    fn gather(
+        &self,
+        file: &dyn Source,
+        base: u64,
+        section: &[Span],
+        place: &[usize],
+        (pieces, inside): (&mut [Piece], &[Vec<usize>]),
+        threads: usize,
+    ) -> Result<()> {
+        // One row, first of all. Then `near` and `far` are the values of a row of the chunk, and of the result.
+        let mut row = Block::run(base, 0, 0, 1);
+        let (mut near, mut far) = (1, 1);
+        for (axis, &length) in self.array.chunks[self.axes..].iter().enumerate().rev() {
+            let (range, inner) = section[axis].inside(place[axis], length);
+            row.from += (inner.start * near) as u64;
+            row.to += range.start * far;
+            row.repeat(inner.count, (inner.step * near) as u64, far);
+            near *= length;
+            far *= section[axis].count;
+        }
+        let (row_bytes, encoding) = (
+            far * self.size,
+            Encoding::Plain {
+                size: self.size,
+                swapped: None,
+            },
+        );
+        let step = if threads < 2 {
+            usize::MAX / row_bytes
+        } else {
+            (PART / row_bytes).max(1)
+        };
+        let parts = pieces
+            .iter_mut()
+            .zip(inside)
+            .flat_map(|(piece, rows)| rows.chunks(step).zip(piece.out.chunks_mut(step * row_bytes)));
+        pool::run_each(parts.collect(), threads, |(rows, out): (&[usize], &mut [u8])| {
+            let (mut gather, mut done) = (Gather::new(file, encoding, out), 0);
+            for run in rows.chunk_by(|a, b| a + 1 == *b) {
+                let mut block = row.clone();
+                block.from += (run[0] * near) as u64;
+                block.to += done * far;
+                block.repeat(run.len(), near as u64, far);
+                gather.add(block)?;
+                done += run.len();
+            }
+            gather.finish()
+        })
     }
 
     /// The bytes of a row that a chunk has, by its place along the axes behind the rows. They come in the order of the

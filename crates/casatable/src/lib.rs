@@ -19,7 +19,6 @@ mod cells;
 mod description;
 mod error;
 mod folder;
-mod gather;
 mod incremental;
 mod manager;
 mod record;

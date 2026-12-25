@@ -1,12 +1,11 @@
 //! Reads many small pieces of a file into one piece of memory, with as few and as short reads as make sense.
 //!
-//! A storage manager says where its values are: [`Block`]s of a file that repeat at fixed distances. How they are read
-//! does not depend on the storage manager, and is decided here.
+//! Somebody who knows a format says where its values are: [`Block`]s of a file that repeat at fixed distances, as they
+//! do in tiles and chunks. How they are read does not depend on the format, and is decided here.
 
 use bolide_base::file::check;
 use bolide_base::{Error, Result, Source};
-
-use crate::error::damaged;
+use smallvec::{SmallVec, smallvec};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;
@@ -62,7 +61,7 @@ pub struct Block {
     /// The first value in memory.
     pub to: usize,
     pub run: usize,
-    pub repeats: Vec<Repeat>,
+    pub repeats: SmallVec<[Repeat; 3]>,
 }
 
 impl Block {
@@ -73,7 +72,7 @@ impl Block {
             from,
             to,
             run,
-            repeats: Vec::new(),
+            repeats: SmallVec::new(),
         }
     }
 
@@ -229,7 +228,7 @@ impl<'a> Gather<'a> {
 }
 
 fn outside() -> Error {
-    damaged!("a tile does not fit to the shape of its cells")
+    Error::File("a tile does not fit to the shape of its cells".into())
 }
 
 /// Copy a block from `bytes`, which start at the byte `start` of the file, to where it belongs.
@@ -246,7 +245,7 @@ pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
         ),
     };
     // Counts through the outer repeats like an odometer.
-    let mut place = vec![0; outer.len()];
+    let mut place: SmallVec<[usize; 4]> = smallvec![0; outer.len()];
     loop {
         let steps = || place.iter().zip(outer);
         let from = block.from + steps().map(|(&i, repeat)| i as u64 * repeat.from).sum::<u64>();
