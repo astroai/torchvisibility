@@ -19,18 +19,45 @@ const MOST_WAITING: usize = 24;
 /// Milliseconds after a slow read in which others may be slow as well.
 const WHILE: u64 = 2000;
 
-/// A read that waits this long is a slow one, unless it is the only one: the system can also stop a program for a moment.
+/// A read that waits this long is a slow one.
 const WAIT: Duration = Duration::from_micros(100);
 /// No disk in the same machine takes so long. The bytes come through a network.
 const FAR_WAIT: Duration = Duration::from_millis(2);
 
-/// Until when reads count as slow, in milliseconds of `now`. All files share this, because it is only a hint: asking for
-/// bytes that are there already costs next to nothing.
-static SLOW_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// The same for files that are behind a network.
-static FAR_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// When a read had to wait for the last time.
-static LAST: AtomicU64 = AtomicU64::new(0);
+/// What the last reads say about the next ones. All files share this, because it is only a hint: asking for bytes that
+/// are there already costs next to nothing.
+struct Hint {
+    /// When a read had to wait for the last time, in milliseconds of `now`.
+    last: AtomicU64,
+    until: AtomicU64,
+}
+
+static SLOW: Hint = Hint::new();
+static FAR: Hint = Hint::new();
+
+impl Hint {
+    const fn new() -> Hint {
+        Hint {
+            last: AtomicU64::new(0),
+            until: AtomicU64::new(0),
+        }
+    }
+
+    /// A read had to wait. One alone says little, because the system can stop a program for a moment.
+    fn notice(&self) {
+        let now = now();
+        if now.saturating_sub(self.last.swap(now, Ordering::Relaxed)) < WHILE {
+            self.until.store(now + WHILE, Ordering::Relaxed);
+        }
+    }
+
+    fn holds(&self) -> bool {
+        match self.until.load(Ordering::Relaxed) {
+            0 => false,
+            until => now() < until,
+        }
+    }
+}
 
 /// Milliseconds, counted so that 0 is a while ago.
 fn now() -> u64 {
@@ -38,27 +65,21 @@ fn now() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + WHILE
 }
 
-fn is_before(until: &AtomicU64) -> bool {
-    match until.load(Ordering::Relaxed) {
-        0 => false,
-        until => now() < until,
-    }
-}
-
 /// Whether reads had to wait lately.
 pub fn is_slow() -> bool {
-    is_before(&SLOW_UNTIL)
+    SLOW.holds()
 }
 
 /// Whether reads had to wait so long lately that it is worth to have threads that only open files.
 pub fn is_far() -> bool {
-    is_before(&FAR_UNTIL)
+    FAR.holds()
 }
 
 /// Read as if the files were behind a network.
 pub fn expect_far() {
-    SLOW_UNTIL.store(now() + WHILE, Ordering::Relaxed);
-    FAR_UNTIL.store(now() + WHILE, Ordering::Relaxed);
+    for hint in [&SLOW, &FAR] {
+        hint.until.store(now() + WHILE, Ordering::Relaxed);
+    }
 }
 
 /// Read bytes, and remember when that takes longer than it does to copy them from the memory of the system.
@@ -69,14 +90,13 @@ pub fn read(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
 fn timed(bytes: u64, read: impl FnOnce() -> Result<()>) -> Result<()> {
     let start = Instant::now();
     read()?;
-    let waited = start.elapsed().saturating_sub(Duration::from_nanos(bytes / 2));
-    if waited > FAR_WAIT {
-        expect_far();
-    } else if waited > WAIT {
-        let now = now();
-        if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < WHILE {
-            SLOW_UNTIL.store(now + WHILE, Ordering::Relaxed);
-        }
+    // Memory copies 2 GB in a second, and the slowest disk with a long piece gives a tenth of that.
+    let (took, copy) = (start.elapsed(), Duration::from_nanos(bytes / 2));
+    if took > WAIT + copy {
+        SLOW.notice();
+    }
+    if took > FAR_WAIT + 10 * copy {
+        FAR.notice();
     }
     Ok(())
 }
