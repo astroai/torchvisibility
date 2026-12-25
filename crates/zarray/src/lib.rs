@@ -14,7 +14,6 @@
 //! ```
 
 mod array;
-mod blosc;
 mod codec;
 mod error;
 mod group;

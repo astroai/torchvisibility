@@ -78,7 +78,10 @@ impl Standard {
         io.end(object)?;
 
         if index_bytes > source.size() {
-            return Err(damaged!("the index has {index_bytes} bytes, and its file has {}", source.size()));
+            return Err(damaged!(
+                "the index has {index_bytes} bytes, and its file has {}",
+                source.size()
+            ));
         }
         // The index can be longer than a bucket. Every part begins with the number of the next bucket, twice.
         let mut index = Vec::new();
@@ -363,7 +366,10 @@ impl StorageManager for Standard {
         let description = &column.description;
         if !description.is_array && description.max_length > 0 {
             if description.max_length as u64 > self.bucket_bytes.min(self.source.size()) {
-                return Err(damaged!("no bucket has room for a string of {} bytes", description.max_length));
+                return Err(damaged!(
+                    "no bucket has room for a string of {} bytes",
+                    description.max_length
+                ));
             }
             let mut bytes = vec![0; description.max_length];
             let encoding = Encoding::Plain {

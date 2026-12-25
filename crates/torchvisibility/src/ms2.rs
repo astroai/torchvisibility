@@ -145,10 +145,13 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
     let data: Vec<_> = names.map(|name| name.to_string()).collect();
     let mut parts = Vec::new();
     for (kind, rows) in rows_of_kinds(&kinds) {
-        let kind = u64::try_from(kind).ok().filter(|&kind| kind < descriptions.rows()).ok_or_else(|| {
-            let (path, row) = (table.path().display(), rows.get(0));
-            damaged!("{path}: row {row} has the data description {kind}, which is not there")
-        })?;
+        let kind = u64::try_from(kind)
+            .ok()
+            .filter(|&kind| kind < descriptions.rows())
+            .ok_or_else(|| {
+                let (path, row) = (table.path().display(), rows.get(0));
+                damaged!("{path}: row {row} has the data description {kind}, which is not there")
+            })?;
         let place = |name: &str| {
             let place = descriptions.column(name)?.values::<i32>(&Rows::Range(kind..kind + 1))?[0];
             let place = u64::try_from(place)
@@ -158,7 +161,10 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
         let window = place("SPECTRAL_WINDOW_ID")?;
         check_unit(&windows.column("CHAN_FREQ")?, "Hz")?;
         let codes = setups.column("CORR_TYPE")?.values::<i32>(&place("POLARIZATION_ID")?)?;
-        let name = |&code: &i32| match usize::try_from(i64::from(code) - 1).ok().and_then(|i| POLARIZATIONS.get(i)) {
+        let name = |&code: &i32| match usize::try_from(i64::from(code) - 1)
+            .ok()
+            .and_then(|i| POLARIZATIONS.get(i))
+        {
             Some(name) => name.to_string(),
             None => format!("code {code}"),
         };

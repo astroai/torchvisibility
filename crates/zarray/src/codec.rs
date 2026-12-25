@@ -1,11 +1,12 @@
 //! What has happened to the bytes of a chunk before they were written.
 
-use std::io::Read;
+use std::cell::RefCell;
+use std::ops::Range;
 
 use bolide_base::Result;
 use serde_json::Value;
+use torchhdf5_codecs::{Buffer, Decoder};
 
-use crate::blosc;
 use crate::error::{damaged, unsupported};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,70 +54,56 @@ impl Codec {
         Ok((codec, is_big != cfg!(target_endian = "big")))
     }
 
-    /// Fill `out` with the bytes of a chunk. Only Blosc has parts that do not need each other. `is_wanted` can tell it
-    /// which of them to leave out, and it can use many threads.
+    /// Decode a chunk into the front of `out`, and say how many bytes that are. Only Blosc has parts that do not need
+    /// each other. `is_wanted` can tell it which of them to leave out, and it can use many threads.
     pub fn decode(
         self,
+        decoder: &mut Decoder,
         bytes: &[u8],
         out: &mut [u8],
         threads: usize,
-        is_wanted: &(dyn Fn(std::ops::Range<usize>) -> bool + Sync),
-    ) -> Result<()> {
+        is_wanted: &(dyn Fn(Range<usize>) -> bool + Sync),
+    ) -> Result<usize> {
         match self {
-            Codec::Nothing if bytes.len() == out.len() => out.copy_from_slice(bytes),
             Codec::Nothing => {
-                return Err(damaged!(
-                    "a chunk has {} bytes, and should have {}",
-                    bytes.len(),
-                    out.len()
-                ));
+                let room = out
+                    .get_mut(..bytes.len())
+                    .ok_or_else(|| damaged!("a chunk is longer than it should be"))?;
+                room.copy_from_slice(bytes);
+                Ok(bytes.len())
             }
-            Codec::Blosc => blosc::decode(bytes, out, threads, is_wanted)?,
-            Codec::Zstd => zstd(bytes, out)?,
-            Codec::Gzip => inflate(flate2::read::GzDecoder::new(bytes), out)?,
-            Codec::Zlib => inflate(flate2::read::ZlibDecoder::new(bytes), out)?,
-        }
-        Ok(())
-    }
-
-    /// All bytes of a chunk when nobody knows how many there are, which has to be less than `most`.
-    pub fn decode_all(self, bytes: Vec<u8>, most: usize) -> Result<Vec<u8>> {
-        let read = |reader: &mut dyn Read| {
-            let mut out = Vec::new();
-            let read = reader.take(most as u64).read_to_end(&mut out);
-            read.map_err(|error| damaged!("a chunk cannot be decoded: {error}"))?;
-            Ok(out)
-        };
-        match self {
-            Codec::Nothing => Ok(bytes),
-            Codec::Blosc => {
-                let mut out = vec![0; blosc::size(&bytes)?.min(most)];
-                blosc::decode(&bytes, &mut out, 1, &|_| true)?;
-                Ok(out)
-            }
-            Codec::Zstd => {
-                let decoder = zstd::stream::read::Decoder::new(&*bytes);
-                read(&mut decoder.map_err(|error| damaged!("a chunk cannot be decoded: {error}"))?)
-            }
-            Codec::Gzip => read(&mut flate2::read::GzDecoder::new(&*bytes)),
-            Codec::Zlib => read(&mut flate2::read::ZlibDecoder::new(&*bytes)),
+            Codec::Blosc => decoder.blosc_parts(bytes, out, threads, is_wanted),
+            Codec::Zstd => decoder.zstd(bytes, out),
+            Codec::Gzip => decoder.gzip(bytes, out),
+            Codec::Zlib => decoder.zlib(bytes, out),
         }
     }
 }
 
-pub fn zstd(bytes: &[u8], out: &mut [u8]) -> Result<()> {
-    match zstd::bulk::decompress_to_buffer(bytes, out) {
-        Ok(n) if n == out.len() => Ok(()),
-        Ok(n) => Err(damaged!("a chunk has {n} bytes, and should have {}", out.len())),
-        Err(error) => Err(damaged!("a chunk cannot be decoded: {error}")),
-    }
+/// What a thread needs again for every chunk.
+#[derive(Default)]
+pub struct Desk {
+    pub decoder: Decoder,
+    /// The bytes of a chunk as its file has them, and decoded.
+    pub packed: Buffer,
+    pub chunk: Buffer,
 }
 
-pub fn inflate(mut reader: impl Read, out: &mut [u8]) -> Result<()> {
-    let read = reader.read_exact(out);
-    read.map_err(|error| damaged!("a chunk cannot be decoded: {error}"))?;
-    match reader.read(&mut [0]) {
-        Ok(0) => Ok(()),
-        _ => Err(damaged!("a chunk is longer than it should be")),
+/// More memory than this goes back when a thread is done.
+const MOST_KEPT: usize = 1 << 26;
+
+impl Desk {
+    /// Do something with the desk of this thread.
+    pub fn with<T>(work: impl FnOnce(&mut Desk) -> T) -> T {
+        thread_local! {
+            static DESK: RefCell<Desk> = RefCell::default();
+        }
+        DESK.with_borrow_mut(|desk| {
+            let result = work(desk);
+            desk.decoder.shrink(MOST_KEPT);
+            desk.packed.shrink(MOST_KEPT);
+            desk.chunk.shrink(MOST_KEPT);
+            result
+        })
     }
 }

@@ -8,11 +8,9 @@ license.workspace = true
 
 [dependencies]
 bolide-base.workspace = true
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-lz4_flex = { version = "1", default-features = false, features = ["std"] }
 # Without `float_roundtrip`, some numbers are off by their last bit.
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
-zstd = { version = "0.14", default-features = false }
+torchhdf5-codecs.workspace = true
 
 [lints]
 workspace = true

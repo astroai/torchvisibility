@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use bolide_base::{DType, Error, File, Result, Source};
 use serde_json::Value;
+use torchhdf5_codecs::Buffer;
 
 use crate::Map;
-use crate::codec::Codec;
+use crate::codec::{Codec, Desk};
 use crate::error::{damaged, unsupported};
 use crate::kind::Kind;
 use crate::read::Span;
@@ -174,8 +175,8 @@ impl Array {
         size.ok_or_else(|| unsupported!("{}: the values have no fixed size", self.path.display()))
     }
 
-    /// The bytes in the file of a chunk, or nothing if nobody wrote it. No chunk that is right has more than `most`.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<Vec<u8>>> {
+    /// Read the file of a chunk. It says whether there is one. No chunk that is right has more than `most` bytes.
+    pub(crate) fn chunk(&self, place: &[usize], most: usize, bytes: &mut Buffer) -> Result<bool> {
         let mut name = self.prefix.to_owned();
         for (i, number) in place.iter().enumerate() {
             if i > 0 {
@@ -189,13 +190,14 @@ impl Array {
         }
         let file = match File::open(self.path.join(name)) {
             Ok(file) => file,
-            Err(Error::Missing(_)) => return Ok(None),
+            Err(Error::Missing(_)) => return Ok(false),
             Err(error) => return Err(error),
         };
         if file.size() > most as u64 {
             return Err(damaged!("{}: this chunk is too long", file.path().display()));
         }
-        file.read_range(0..file.size()).map(Some)
+        file.read_at(bytes.sized(file.size() as usize)?, 0)?;
+        Ok(true)
     }
 
     /// All text of a small array. Text of any length can only have one axis.
@@ -242,14 +244,21 @@ impl Array {
         for i in 0..length.div_ceil(chunk) {
             let n = chunk.min(length - texts.len());
             let end = texts.len() + n;
-            if let Some(bytes) = self.chunk(&[i], LONGEST_TEXT)? {
-                let bytes = self.codec.decode_all(bytes, LONGEST_TEXT)?;
-                texts.extend(texts_of_any_length(&bytes)?.into_iter().take(n));
-                if texts.len() != end {
-                    return Err(damaged!("a chunk of text is too short"));
+            let chunk = Desk::with(|desk| {
+                if !self.chunk(&[i], LONGEST_TEXT, &mut desk.packed)? {
+                    return Ok(vec![String::new(); n]);
                 }
+                // Nobody knows before how long it will be. Memory that stays empty costs nothing.
+                let room = desk.chunk.sized(LONGEST_TEXT)?;
+                let size = self
+                    .codec
+                    .decode(&mut desk.decoder, desk.packed.bytes(), room, 1, &|_| true)?;
+                texts_of_any_length(&room[..size])
+            })?;
+            texts.extend(chunk.into_iter().take(n));
+            if texts.len() != end {
+                return Err(damaged!("a chunk of text is too short"));
             }
-            texts.resize(end, String::new());
         }
         Ok(texts)
     }

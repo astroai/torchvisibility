@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bolide_base::{DType, Element, Error, Result, pool};
+use bolide_base::{DType, Element, Result, pool};
 
-use crate::codec::Codec;
+use crate::codec::{Codec, Desk};
 use crate::error::{argument, damaged, unsupported};
 use crate::{Array, Kind};
 
@@ -263,6 +263,10 @@ impl Read<'_> {
     }
 
     fn run(&self, task: Task, threads: usize) -> Result<()> {
+        Desk::with(|desk| self.run_at(desk, task, threads))
+    }
+
+    fn run_at(&self, desk: &mut Desk, task: Task, threads: usize) -> Result<()> {
         let array = self.array;
         let Task {
             place,
@@ -288,18 +292,29 @@ impl Read<'_> {
             .collect();
         let mut wanted: Vec<usize> = inside.concat();
         wanted.sort_unstable();
-        let mut scratch = Vec::new();
         for trailing in chunks_of(&section, &array.chunks[self.axes..]) {
             let runs = self.runs(&section, &trailing);
             let place = [&*place, &*trailing].concat();
             // A chunk that does not get shorter is still not much longer than its values.
             let most = chunk_bytes.saturating_add(chunk_bytes / 8 + (1 << 16));
-            let Some(bytes) = array.chunk(&place, most)? else {
+            if !array.chunk(&place, most, &mut desk.packed)? {
                 let row = array.fill.repeat(row_bytes / self.size);
                 for piece in &mut pieces {
                     piece.out.chunks_mut(out_bytes).for_each(|out| copy(&row, out, &runs));
                 }
                 continue;
+            }
+            let (decoder, bytes) = (&mut desk.decoder, desk.packed.bytes());
+            // Zstandard makes the most out of chunks that are all the same, with 4 bytes for 128 kilobytes.
+            if chunk_bytes >> 16 > bytes.len() {
+                return Err(damaged!(
+                    "a chunk of {chunk_bytes} bytes has only {} in its file",
+                    bytes.len()
+                ));
+            }
+            let right = |size| match size {
+                size if size == chunk_bytes => Ok(()),
+                size => Err(damaged!("a chunk has {size} bytes, and should have {chunk_bytes}")),
             };
             // The result can take the chunk as it is, if it wants all of it in this order.
             if let ([piece], [rows], [run]) = (&mut *pieces, &*inside, &*runs)
@@ -308,11 +323,11 @@ impl Read<'_> {
                 && rows.len() * row_bytes == chunk_bytes
                 && rows.iter().enumerate().all(|(i, &row)| i == row)
             {
-                array.codec.decode(&bytes, piece.out, threads, &|_| true)?;
+                array
+                    .codec
+                    .decode(decoder, bytes, piece.out, threads, &|_| true)
+                    .and_then(right)?;
                 continue;
-            }
-            if scratch.is_empty() {
-                scratch = room(chunk_bytes, bytes.len())?;
             }
             let first = runs.first().map_or(0, |run| run.from);
             let last = runs.last().map_or(0, |run| run.from + run.size);
@@ -320,10 +335,14 @@ impl Read<'_> {
                 let row = wanted.partition_point(|row| row * row_bytes + last <= block.start);
                 wanted.get(row).is_some_and(|row| row * row_bytes + first < block.end)
             };
-            array.codec.decode(&bytes, &mut scratch, threads, &is_wanted)?;
+            let chunk = desk.chunk.sized(chunk_bytes)?;
+            array
+                .codec
+                .decode(decoder, bytes, chunk, threads, &is_wanted)
+                .and_then(right)?;
             for (piece, rows) in pieces.iter_mut().zip(&inside) {
                 for (out, row) in piece.out.chunks_mut(out_bytes).zip(rows) {
-                    copy(&scratch[row * row_bytes..][..row_bytes], out, &runs);
+                    copy(&chunk[row * row_bytes..][..row_bytes], out, &runs);
                 }
             }
         }
@@ -391,19 +410,6 @@ fn chunks_of(section: &[Span], chunks: &[usize]) -> Vec<Vec<usize>> {
         places = places.iter().flat_map(longer).collect();
     }
     places
-}
-
-/// Memory for a chunk that has so many bytes in its file.
-fn room(size: usize, written: usize) -> Result<Vec<u8>> {
-    // Zstandard makes the most out of chunks that are all the same, with 4 bytes for 128 kilobytes.
-    if size >> 16 > written {
-        return Err(damaged!("a chunk of {size} bytes has only {written} in its file"));
-    }
-    let mut room = Vec::new();
-    let is_there = room.try_reserve_exact(size);
-    is_there.map_err(|_| Error::Memory(format!("there is no room for a chunk of {size} bytes")))?;
-    room.resize(size, 0);
-    Ok(room)
 }
 
 fn copy(from: &[u8], out: &mut [u8], runs: &[Run]) {

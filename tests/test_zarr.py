@@ -17,6 +17,7 @@ COMPRESSORS_2 = {
     "blosc lz4hc": numcodecs.Blosc("lz4hc", 9, numcodecs.Blosc.NOSHUFFLE),
     "blosc zstd": numcodecs.Blosc("zstd", 3, numcodecs.Blosc.BITSHUFFLE),
     "blosc zlib": numcodecs.Blosc("zlib", 3, numcodecs.Blosc.SHUFFLE, blocksize=1024),
+    "blosc blosclz": numcodecs.Blosc("blosclz", 5, numcodecs.Blosc.SHUFFLE),
     "blosc stored": numcodecs.Blosc("lz4", 0),
     "zstd": numcodecs.Zstd(3),
     "gzip": numcodecs.GZip(3),
@@ -192,13 +193,12 @@ def test_what_it_refuses(tmp_path):
     group.create_array("fortran", shape=(2, 2), dtype="f4", order="F")
     group.create_array("filter", shape=(2, 2), dtype="f4", filters=[numcodecs.Delta("f4")])
     group.create_array("lzma", shape=(2, 2), dtype="f4", compressors=numcodecs.LZMA())
-    group.create_array("blosclz", shape=(2000,), dtype="f4", compressors=numcodecs.Blosc("blosclz"))[...] = 1
     group = zarr.open_group(tmp_path / "3", mode="w", zarr_format=3)
     group.create_array("shards", shape=(4, 4), dtype="f4", chunks=(2, 2), shards=(4, 4))
     group.create_array("transpose", shape=(4, 4), dtype="f4", filters=[zarr.codecs.TransposeCodec(order=(1, 0))])
     codecs = [zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec()]
     group.create_array("checksum", shape=(4, 4), dtype="f4", compressors=codecs)
-    names = [f"2/{name}" for name in ("fortran", "filter", "lzma", "blosclz")]
+    names = [f"2/{name}" for name in ("fortran", "filter", "lzma")]
     for name in names + [f"3/{name}" for name in ("shards", "transpose", "checksum")]:
         store, name = name.split("/")
         with pytest.raises(NotImplementedError):
