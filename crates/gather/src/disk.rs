@@ -64,6 +64,10 @@ impl Source for Disk {
         self.file.version()
     }
 
+    fn is_far(&self) -> bool {
+        self.file.is_far()
+    }
+
     fn whole(&self) -> Option<Shared> {
         self.file.whole()
     }
