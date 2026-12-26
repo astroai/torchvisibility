@@ -9,11 +9,10 @@ rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
-# Both are repositories of their own, and copies of them have to lie next to this folder: the branch `base` of
-# github.com/astroai/bolide under the name `base`, and torchhdf5.
-bolide-base = { path = "../base/crates/bolide-base" }
-torchhdf5 = { path = "../torchhdf5" }
-torchhdf5-codecs = { path = "../torchhdf5/codecs" }
+# Both are repositories of their own. torchhdf5 has to name the same commit of bolide, or its arrays are of another type.
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "569953ddda8e27d728fc1639100c95a58b4eb88c" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "7ae6f043abf431f6968a699233891bb4cc0abe77" }
+torchhdf5-codecs = { git = "https://github.com/astroai/torchhdf5", rev = "7ae6f043abf431f6968a699233891bb4cc0abe77" }
 gather = { path = "crates/gather" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }

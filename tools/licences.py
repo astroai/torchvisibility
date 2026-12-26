@@ -1,0 +1,79 @@
+"""Writes LICENSE-CRATES: the licences of all packages of other people that are compiled into the wheel.
+
+Run it when Cargo.lock has changed. `--check` only says whether the file is right.
+
+python tools/licences.py [--check]
+"""
+
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NOTICES = ROOT / "LICENSE-CRATES"
+# What a wheel can have, best first. A package that offers several is taken under the first of these.
+ALLOWED = ["MIT", "BSD-3-Clause", "BSD-2-Clause", "Zlib", "bzip2-1.0.6", "Apache-2.0"]
+ABOUT = """\
+These packages of other people are compiled into the library of the wheel. The standard library of Rust is a part of it
+too, under the MIT licence, by the authors of libc below.
+"""
+
+
+def cargo(*arguments):
+    command = ["cargo", *arguments, "--locked"]
+    return subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def packages():
+    """What the wheel needs when it runs, on any system. Those from the same authors come from git, or are here."""
+    wheel = ["--package=torchvisibility", "--features=python", "--target=all", "--edges=normal,no-proc-macro"]
+    tree = cargo("tree", *wheel, "--prefix=none")
+    needed = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+    known = json.loads(cargo("metadata", "--format-version=1", "--all-features"))["packages"]
+    linked = [package for package in known if (package["name"], f"v{package['version']}") in needed]
+    if len(linked) != len(needed):
+        sys.exit("cargo tree and cargo metadata do not agree about the packages")
+    theirs = [package for package in linked if (package["source"] or "").startswith("registry+")]
+    return sorted(theirs, key=lambda package: package["name"])
+
+
+def licence(package):
+    """The names of its licences, and their texts, also that of a library in C which lies in the package."""
+    offers = [offer.split(" AND ") for offer in (package["license"] or "").replace("/", " OR ").split(" OR ")]
+    offers = [offer for offer in offers if set(offer) <= set(ALLOWED)]
+    if not offers:
+        sys.exit(f"{package['name']} {package['version']}: a wheel cannot have {package['license']!r}")
+    names = min(offers, key=lambda offer: ALLOWED.index(offer[0]))
+    folder = pathlib.Path(package["manifest_path"]).parent
+    own = ["LICENSE", *(f"LICENSE{sign}{name}" for name in names for sign in "-.")]
+    files = [folder / file for file in own if (folder / file).is_file()]
+    for inner in sorted(folder.glob("*/")):
+        files += [inner / name for name in ("LICENSE", "COPYING") if (inner / name).is_file()][:1]
+    if not files:
+        sys.exit(f"{package['name']} {package['version']} has no text of its licence")
+    return " AND ".join(names), [file.read_text("utf-8") for file in files]
+
+
+def notices():
+    text = ABOUT
+    for package in packages():
+        name, texts = licence(package)
+        text += f"\n{'=' * 78}\n{package['name']} {package['version']} ({name})\n{package['repository']}\n"
+        text += "".join(f"{'-' * 78}\n\n{words.strip()}\n" for words in texts)
+    return text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="write nothing")
+    text = notices()
+    if not parser.parse_args().check:
+        NOTICES.write_text(text, "utf-8")
+    elif not NOTICES.is_file() or NOTICES.read_text("utf-8") != text:
+        sys.exit(f"{NOTICES.name} is out of date: run python tools/licences.py")
+
+
+if __name__ == "__main__":
+    main()

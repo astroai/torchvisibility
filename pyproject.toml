@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Radio visibilities of all common formats, straight into tensors of PyTorch and JAX"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-CRATES"]
 requires-python = ">=3.11"
 dependencies = []
 

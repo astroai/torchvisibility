@@ -5,10 +5,28 @@ version = 4
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=569953ddda8e27d728fc1639100c95a58b4eb88c#569953ddda8e27d728fc1639100c95a58b4eb88c"
+dependencies = [
+ "bolide-map",
+ "libc",
+ "pyo3",
+]
+
+[[package]]
+name = "bolide-map"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=569953ddda8e27d728fc1639100c95a58b4eb88c#569953ddda8e27d728fc1639100c95a58b4eb88c"
 dependencies = [
  "libc",
- "memmap2",
- "pyo3",
+]
+
+[[package]]
+name = "bolide-pack"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=569953ddda8e27d728fc1639100c95a58b4eb88c#569953ddda8e27d728fc1639100c95a58b4eb88c"
+dependencies = [
+ "bzip2",
+ "crc32fast",
 ]
 
 [[package]]
@@ -46,6 +64,15 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
 
 [[package]]
 name = "equivalent"
@@ -163,15 +190,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "once_cell"
@@ -348,6 +366,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
+source = "git+https://github.com/astroai/torchhdf5?rev=7ae6f043abf431f6968a699233891bb4cc0abe77#7ae6f043abf431f6968a699233891bb4cc0abe77"
 dependencies = [
  "bolide-base",
  "torchhdf5-codecs",
@@ -356,8 +375,10 @@ dependencies = [
 [[package]]
 name = "torchhdf5-codecs"
 version = "0.1.0"
+source = "git+https://github.com/astroai/torchhdf5?rev=7ae6f043abf431f6968a699233891bb4cc0abe77#7ae6f043abf431f6968a699233891bb4cc0abe77"
 dependencies = [
  "bolide-base",
+ "bolide-pack",
  "bzip2",
  "libdeflater",
  "lz4_flex",

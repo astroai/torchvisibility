@@ -90,6 +90,23 @@ It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` 
     pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
     python benchmarks/read.py FILE  # speed, next to other libraries
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
+    python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
+
+`Cargo.toml` names one commit of [bolide](https://github.com/astroai/bolide) and one of
+[torchhdf5](https://github.com/astroai/torchhdf5). As long as they are private, cargo needs
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` to fetch them with the login of git. To change them together with this library, clone
+them next to it, and write into `.cargo/config.toml` of the folder that has all three:
+
+```toml
+[patch."https://github.com/astroai/bolide"]
+bolide-base = { path = "bolide/crates/bolide-base" }
+
+[patch."https://github.com/astroai/torchhdf5"]
+torchhdf5 = { path = "torchhdf5" }
+torchhdf5-codecs = { path = "torchhdf5/codecs" }
+```
+
+With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
 
 [docs/speed.md](docs/speed.md) says how fast it is: 4.4 times casacore and 3.2 times arcae on average, 20 to 35 times
 pyuvdata and 50 to 250 times xradio. [docs/tiled.md](docs/tiled.md) describes the tiled columns of casacore, which no
