@@ -211,6 +211,7 @@ fn read(path: &Path, random: &mut Random) -> bool {
     let Ok(observation) = Observation::open(path) else {
         return false;
     };
+    let _ = observation.fields.get();
     let mut memory = Vec::new();
     for part in &observation.parts {
         let (rows, channels, polarizations) = (part.rows, part.channels(), part.polarizations.len());

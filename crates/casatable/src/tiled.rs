@@ -285,6 +285,12 @@ impl Cube {
         shape(&axes)
     }
 
+    /// Whether a section has everything of a cell, and every tile has whole cells and nothing next to them.
+    fn has_whole(&self, section: &Section) -> bool {
+        let ndim = section.spans.len();
+        section.len() == section.shape.iter().product::<usize>() && self.tile[..ndim] == self.shape[..ndim]
+    }
+
     /// Add what `count` rows from `place` on have in the tiles of this cube.
     fn add(
         &self,
@@ -295,6 +301,19 @@ impl Cube {
         to: usize,
     ) -> Result<()> {
         let ndim = section.spans.len();
+        if self.shape.len() > ndim && self.has_whole(section) {
+            // The cells follow each other in a tile. That is worth its own way, because rows often alternate with others.
+            let (size, tile) = (section.len(), self.tile[ndim]);
+            let (mut place, mut done) = (place, 0);
+            while done < count {
+                let inside = place % tile;
+                let here = (count - done).min(usize::try_from(tile - inside).unwrap_or(usize::MAX));
+                let base = self.offset + place / tile * self.tile_bytes + self.columns[column];
+                gather.add(Block::run(base, inside * size as u64, to + done * size, here * size))?;
+                (place, done) = (place + here as u64, done + here);
+            }
+            return Ok(());
+        }
         // One entry per axis, the fastest one first: where the section starts, how many places it has, how far they are
         // apart, and how far apart the results are.
         let mut size = 1;
@@ -372,7 +391,11 @@ impl StorageManager for Tiled {
                     return Err(crate::manager::other_shape(row, &cube.cell(self.ndim)?, &section.shape));
                 }
                 let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
-                parts.push((cube, place, count, done));
+                // Each window of frequencies has a cube of its own, and there its rows follow each other.
+                match parts.last_mut() {
+                    Some(last) if std::ptr::eq(last.0, cube) && last.1 + last.2 as u64 == place => last.2 += count,
+                    _ => parts.push((cube, place, count, done)),
+                }
                 (row, n, done) = (row + count as u64, n - count, done + count);
             }
         }

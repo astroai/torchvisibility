@@ -1,7 +1,7 @@
 //! What all formats have in common.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bolide_base::{Array, DType, File, Result, Source};
 use casatable::{Rows, Span};
@@ -17,11 +17,46 @@ pub struct Observation {
     pub format: &'static str,
     pub telescope: String,
     pub antennas: Antennas,
-    /// The directions in the sky that the telescope looked at.
-    pub fields: Vec<Field>,
+    /// The directions in the sky that the telescope looked at. A survey has many thousands.
+    pub fields: Later<Vec<Field>>,
     /// How the clock runs that all times are from, such as `UTC` or `TAI`.
     pub time_scale: String,
     pub parts: Vec<Arc<Part>>,
+}
+
+/// Something that some formats read from a file only when it is needed. Then it stays.
+pub struct Later<T> {
+    known: OnceLock<T>,
+    read: Option<Box<dyn Fn() -> Result<T> + Send + Sync>>,
+}
+
+impl<T> Later<T> {
+    pub(crate) fn new(read: impl Fn() -> Result<T> + Send + Sync + 'static) -> Later<T> {
+        Later {
+            known: OnceLock::new(),
+            read: Some(Box::new(read)),
+        }
+    }
+
+    pub fn get(&self) -> Result<&T> {
+        if let (None, Some(read)) = (self.known.get(), &self.read) {
+            let value = read()?;
+            return Ok(self.known.get_or_init(|| value));
+        }
+        Ok(self
+            .known
+            .get()
+            .expect("without a way to read it, it is there from the start"))
+    }
+}
+
+impl<T> From<T> for Later<T> {
+    fn from(value: T) -> Later<T> {
+        Later {
+            known: OnceLock::from(value),
+            read: None,
+        }
+    }
 }
 
 /// The antennas in the order in which `antenna1` and `antenna2` count them.

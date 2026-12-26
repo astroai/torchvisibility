@@ -71,7 +71,7 @@ pub fn open(path: &Path) -> Result<Observation> {
         format: "Measurement Set v4",
         telescope,
         antennas: known.antennas,
-        fields: known.fields,
+        fields: known.fields.into(),
         time_scale,
     })
 }

@@ -98,7 +98,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
         format: "UVH5",
         telescope: header.text("telescope_name")?.unwrap_or_default(),
         antennas,
-        fields,
+        fields: fields.into(),
         time_scale: header
             .text("timesys")?
             .map_or("UTC".to_owned(), |scale| scale.to_uppercase()),

@@ -80,7 +80,7 @@ fn read(path: &Path, file: File) -> Result<Observation> {
                 .map(|(numbers, _)| numbers)
                 .unwrap_or_default(),
         },
-        fields,
+        fields: fields.into(),
         time_scale: match time_scale {
             Some("IAT" | "TAI") => "TAI",
             Some(scale) => scale,

@@ -2,8 +2,8 @@
 //!
 //! <https://casacore.github.io/casacore-notes/229.html> describes it.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use bolide_base::{DType, Error, File, Result, Source, pool};
 use casatable::{Column, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection};
 
 /// Columns with visibilities. The first of them is what an instrument has measured.
 const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
@@ -32,7 +32,7 @@ pub fn open(path: &Path) -> Result<Observation> {
     let time = table.column("TIME")?;
     check_unit(&time, "s")?;
     check_unit(&table.column("UVW")?, "m")?;
-    let telescopes = table.subtable("OBSERVATION")?;
+    let (telescopes, directions) = (table.subtable("OBSERVATION")?, table.subtable("FIELD")?);
     Ok(Observation {
         path: path.to_owned(),
         format: "Measurement Set v2",
@@ -41,13 +41,13 @@ pub fn open(path: &Path) -> Result<Observation> {
             _ => texts(&telescopes.column("TELESCOPE_NAME")?, &Rows::Range(0..1))?.concat(),
         },
         antennas: antennas(&table.subtable("ANTENNA")?)?,
-        fields: fields(&table.subtable("FIELD")?)?,
+        fields: Later::new(move || fields(&directions)),
         time_scale: reference(&time).unwrap_or("UTC").to_owned(),
         parts: parts(&table)?,
     })
 }
 
-/// If files are far away, ask the system for all small ones that are needed before any data.
+/// If files are far away, ask the system for all small ones that are needed before any data, and those with the fields.
 fn ask(path: &Path) {
     if !gather::is_far() {
         return;
@@ -194,21 +194,19 @@ const WORTH_THREADS: usize = 1 << 18;
 
 /// One part for each description of data that has rows.
 fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
-    let kinds = table
-        .column("DATA_DESC_ID")?
-        .values::<i32>(&Rows::Range(0..table.rows()))?;
+    let kinds = table.column("DATA_DESC_ID")?;
     let descriptions = table.subtable("DATA_DESCRIPTION")?;
     let (windows, setups) = (table.subtable("SPECTRAL_WINDOW")?, table.subtable("POLARIZATION")?);
     let names = DATA.iter().filter(|name| table.has_column(name));
     let data: Vec<_> = names.map(|name| name.to_string()).collect();
     let mut parts = Vec::new();
-    for (kind, rows) in rows_of_kinds(&kinds) {
-        let kind = u64::try_from(kind)
+    for (number, (n, all)) in count_kinds(&kinds.values(&Rows::Range(0..table.rows()))?) {
+        let kind = u64::try_from(number)
             .ok()
             .filter(|&kind| kind < descriptions.rows())
             .ok_or_else(|| {
-                let (path, row) = (table.path().display(), rows.get(0));
-                damaged!("{path}: row {row} has the data description {kind}, which is not there")
+                let (path, row) = (table.path().display(), all.start);
+                damaged!("{path}: row {row} has the data description {number}, which is not there")
             })?;
         let place = |name: &str| {
             let place = descriptions.column(name)?.values::<i32>(&Rows::Range(kind..kind + 1))?[0];
@@ -226,48 +224,56 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
             Some(name) => name.to_string(),
             None => format!("code {code}"),
         };
-        let first = Rows::Range(0..1).among(&rows).get(0);
+        let (first, kinds) = (all.start, kinds.clone());
+        let rows = match all.end - all.start {
+            length if length == n => Rows::Range(all).into(),
+            _ => Later::new(move || rows_of_kind(&kinds, number, n, all.clone())),
+        };
         parts.push(Arc::new(Part {
             frequencies: windows.column("CHAN_FREQ")?.values(&window)?,
             channel_widths: windows.column("CHAN_WIDTH")?.values(&window)?,
             polarizations: codes.iter().map(name).collect(),
             data: data.clone(),
-            rows: rows.len() as u64,
+            rows: n,
             reader: Box::new(Reading::new(table, &data, rows, first)?),
         }));
     }
     Ok(parts)
 }
 
-/// The rows with each description of data. They usually follow each other, or alternate with others.
-fn rows_of_kinds(kinds: &[i32]) -> BTreeMap<i32, Rows<'static>> {
-    let mut all = BTreeMap::new();
-    let mut end = 0;
+/// How many rows have each description of data, and where the first and the last one of them are.
+fn count_kinds(kinds: &[i32]) -> BTreeMap<i32, (u64, Range<u64>)> {
+    let (mut all, mut end) = (BTreeMap::new(), 0);
     for run in kinds.chunk_by(|a, b| a == b) {
         let start = end;
         end += run.len() as u64;
-        match all.entry(run[0]) {
-            Entry::Vacant(entry) => {
-                entry.insert(Rows::Range(start..end));
-            }
-            Entry::Occupied(mut entry) => {
-                if let Rows::Range(range) = entry.get() {
-                    let rows = range.clone().collect();
-                    entry.insert(Rows::List(rows));
-                }
-                if let Rows::List(rows) = entry.get_mut() {
-                    rows.to_mut().extend(start..end);
-                }
-            }
-        }
+        let (n, rows) = all.entry(run[0]).or_insert((0, start..end));
+        (*n, rows.end) = (*n + run.len() as u64, end);
     }
     all
+}
+
+/// The `n` rows with this description of data, which are among others. A table can have so many rows that a list for
+/// every part is too much, and nobody may want this one.
+fn rows_of_kind(kinds: &Column, kind: i32, n: u64, all: Range<u64>) -> Result<Rows<'static>> {
+    let (mut rows, mut end) = (Vec::with_capacity(n as usize), all.start);
+    for run in kinds.values::<i32>(&Rows::Range(all))?.chunk_by(|a, b| a == b) {
+        let start = end;
+        end += run.len() as u64;
+        if run[0] == kind {
+            rows.extend(start..end);
+        }
+    }
+    if rows.len() as u64 != n {
+        return Err(damaged!("{}: the table has changed", kinds.table().path().display()));
+    }
+    Ok(Rows::List(rows.into()))
 }
 
 /// The columns that a part reads from.
 struct Reading {
     /// The rows of the part in the table.
-    rows: Rows<'static>,
+    rows: Later<Rows<'static>>,
     data: Vec<Column>,
     flags: Column,
     row_flags: Column,
@@ -285,7 +291,7 @@ struct Reading {
 }
 
 impl Reading {
-    fn new(table: &Table, data: &[String], rows: Rows<'static>, first: u64) -> Result<Reading> {
+    fn new(table: &Table, data: &[String], rows: Later<Rows<'static>>, first: u64) -> Result<Reading> {
         // Many files have a column for the weights of channels, and nothing in it. Some have no weights at all.
         let is_written = |name| {
             if !table.has_column(name) {
@@ -345,7 +351,7 @@ impl Reader for Reading {
     }
 
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        let rows = selection.rows.among(&self.rows);
+        let rows = selection.rows.among(self.rows.get()?);
         let (channels, polarizations) = (selection.channels, selection.polarizations);
         let (mut large, mut small) = (VecDeque::new(), Vec::new());
         for (quantity, out) in outputs {

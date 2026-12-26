@@ -42,12 +42,11 @@ impl Rows<'_> {
     }
 
     /// These rows among other rows, as numbers of the table that has them all.
-    pub fn among(&self, others: &Rows) -> Rows<'static> {
-        match (self, others) {
-            (Rows::Range(range), Rows::Range(others)) => {
-                Rows::Range(others.start + range.start..others.start + range.end)
-            }
-            _ => Rows::List((0..self.len()).map(|i| others.get(self.get(i) as usize)).collect()),
+    pub fn among<'a>(&self, others: &'a Rows) -> Rows<'a> {
+        match self {
+            Rows::Range(range) if range.is_empty() => Rows::Range(0..0),
+            Rows::Range(range) => others.part(range.start as usize..range.end as usize),
+            Rows::List(rows) => Rows::List(rows.iter().map(|&row| others.get(row as usize)).collect()),
         }
     }
 

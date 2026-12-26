@@ -1,8 +1,8 @@
 # Speed
 
-How long reads take next to other libraries, measured on 25 December 2026 with the versions python-casacore 3.8.1,
-arcae 0.5.9, pyuvdata 3.2.4 and xradio 1.4.0. All of them give the same numbers for these questions, which was checked
-first. Times are medians, and the libraries took turns.
+How long reads take next to other libraries, measured on 25 and 26 December 2026 with the versions python-casacore
+3.8.1, arcae 0.5.9, pyuvdata 3.2.4 and xradio 1.4.0. All of them give the same numbers for these questions, which was
+checked first. Times are medians, and the libraries took turns.
 
 ## Files that the system has in memory
 
@@ -11,29 +11,30 @@ milliseconds a read of vis, flags, weights and uvw takes. One thread, unless the
 
 | question | torchvisibility | casacore | arcae |
 | --- | --- | --- | --- |
-| ALMA, all of 75,895 rows × 166 channels × 2 | 74 | 205 | 118 |
-| the same with 4 threads | 31 | 198 | 88 |
-| 8 of its channels, only vis | 26 | 82 | 42 |
-| 1024 random rows of it | 3.5 | 297 | 41 |
-| VLA, all of 18,290 rows × 64 channels × 4 | 14 | 43 | 30 |
-| VLASS, a part whose 73,536 rows alternate with others | 21 | 41 | 44 |
-| SKA-Mid, all of 179,645 rows × 3 channels × 4 | 9.4 | 18 | 30 |
-| what is in ALMA: antennas, parts, frequencies | 0.35 | 1.7 | |
-| what is in VLASS, which has 12,205 fields | 5.5 | 2.5 | |
+| ALMA, all of 75,895 rows × 166 channels × 2 | 73 | 219 | 124 |
+| the same with 4 threads | 25 | 212 | 73 |
+| 8 of its channels, only vis | 24 | 94 | 43 |
+| 1024 random rows of it | 3.4 | 302 | 42 |
+| VLA, all of 18,290 rows × 64 channels × 4 | 11 | 44 | 27 |
+| VLASS, a part whose 73,536 rows alternate with others | 13 | 35 | 37 |
+| SKA-Mid, all of 179,645 rows × 3 channels × 4 | 10 | 18 | 29 |
+| what is in ALMA: antennas, parts, frequencies | 0.31 | 1.7 | |
+| what is in VLASS | 0.76 | 2.5 | |
 
 | question | torchvisibility | other |
 | --- | --- | --- |
-| ALMA in version 4, one of 92 partitions, from opening on | 14 | xradio 3,610 |
-| UVFITS of the VLA, everything | 1.0 | pyuvdata 32 |
-| UVFITS of MWA, everything | 1.2 | pyuvdata 24 |
-| UVH5 of HERA, everything | 0.4 | pyuvdata 13 |
+| ALMA in version 4, one of 92 partitions, from opening on | 34 | xradio 2,710 |
+| the same with 4 threads | 14 | xradio 3,160 |
+| UVFITS of the VLA, everything | 1.0 | pyuvdata 27 |
+| UVFITS of MWA, everything | 1.1 | pyuvdata 22 |
+| UVH5 of HERA, everything | 0.4 | pyuvdata 12 |
 
-Over 29 questions about Measurement Sets, the geometric mean is 4.4 times as fast as casacore. Over the 25 that arcae
-can answer, it is 3.2 times as fast as arcae.
+Over 29 questions about Measurement Sets, the geometric mean is 5.2 times as fast as casacore. Over the 25 that arcae
+can answer, it is 3.2 times as fast as arcae. Such averages differ by a quarter between machines of the same kind.
 
-Where it is less than twice as fast as casacore: files that are not in memory, because then the disk decides (1.2 to 2.2
-times), and VLASS and SKA-Mid with one thread (1.95 and 1.85). It takes longer than casacore to open VLASS, because it
-reads the names and directions of all fields, and the question only asks casacore for antennas and parts.
+It is less than twice as fast as casacore for all of SKA-Mid and of LOFAR with one thread (1.7 and 1.96), and for files
+that are not in memory (1.2 to 1.6), because then the disk decides. All of ALMA takes 298 ms from the disk, and 284 ms
+if one only reads the files with its tiles and does nothing with them.
 
 xradio opens all partitions with their coordinates before it reads one, and that takes most of its time.
 `torchvisibility` opens the partitions of a processing set with all processors, also when a read may use one thread.

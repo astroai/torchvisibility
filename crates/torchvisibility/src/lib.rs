@@ -15,4 +15,4 @@ mod uvfits;
 mod uvh5;
 
 pub use casatable::{Rows, Span};
-pub use observation::{Antennas, Field, Observation, Part, Quantity, Selection};
+pub use observation::{Antennas, Field, Later, Observation, Part, Quantity, Selection};

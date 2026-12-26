@@ -248,16 +248,8 @@ fn outside() -> Error {
 
 /// Copy a block from `bytes`, which start at the byte `start` of the file, to where it belongs.
 pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out: &mut [u8]) -> Result<()> {
-    let (inner, outer) = match block.repeats.split_first() {
-        Some((inner, outer)) => (*inner, outer),
-        None => (
-            Repeat {
-                count: 1,
-                from: 0,
-                to: 0,
-            },
-            &[][..],
-        ),
+    let Some((inner, outer)) = block.repeats.split_first() else {
+        return scatter_run(bytes, start, block, encoding, out);
     };
     // Counts through the outer repeats like an odometer.
     let mut place: SmallVec<[usize; 4]> = smallvec![0; outer.len()];
@@ -310,6 +302,26 @@ pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
             axis += 1;
         }
     }
+}
+
+/// The same for a block without repeats.
+fn scatter_run(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out: &mut [u8]) -> Result<()> {
+    let (first, end) = encoding.bytes(block.from, block.run as u64);
+    let place = |byte: u64| (block.base + byte).checked_sub(start).map(|byte| byte as usize);
+    let bytes = place(first)
+        .zip(place(end))
+        .and_then(|(first, end)| bytes.get(first..end));
+    let size = encoding.size();
+    let out = out.get_mut(block.to * size..(block.to + block.run) * size);
+    let (bytes, out) = bytes.zip(out).ok_or_else(outside)?;
+    match encoding {
+        Encoding::Plain { swapped, .. } => {
+            out.copy_from_slice(bytes);
+            swap(out, swapped);
+        }
+        Encoding::Bits => unpack_bits(bytes, (block.from % 8) as u32, out).ok_or_else(outside)?,
+    }
+    Ok(())
 }
 
 /// Copy `count` pieces of `length` bytes that are `from` and `to` bytes apart.

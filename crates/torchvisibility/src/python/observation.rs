@@ -87,30 +87,24 @@ impl PyObservation {
     }
 
     #[getter]
-    fn field_names(&self) -> Vec<String> {
-        self.observation.fields.iter().map(|field| field.name.clone()).collect()
+    fn field_names(&self, py: Python) -> PyResult<Vec<String>> {
+        let fields = py.detach(|| self.observation.fields.get())?;
+        Ok(fields.iter().map(|field| field.name.clone()).collect())
     }
 
     /// Where the phases are zero: two angles in radians for each field.
     #[getter]
     fn field_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let angles: Vec<_> = self
-            .observation
-            .fields
-            .iter()
-            .flat_map(|field| field.direction)
-            .collect();
+        let fields = py.detach(|| self.observation.fields.get())?;
+        let angles: Vec<_> = fields.iter().flat_map(|field| field.direction).collect();
         tensor(py, &angles, &[angles.len() / 2, 2], self.library)
     }
 
     /// What the angles are, such as `ICRS` or `J2000`.
     #[getter]
-    fn field_frames(&self) -> Vec<String> {
-        self.observation
-            .fields
-            .iter()
-            .map(|field| field.frame.clone())
-            .collect()
+    fn field_frames(&self, py: Python) -> PyResult<Vec<String>> {
+        let fields = py.detach(|| self.observation.fields.get())?;
+        Ok(fields.iter().map(|field| field.frame.clone()).collect())
     }
 
     /// The parts of the observation, each with one set of frequencies and polarizations.
