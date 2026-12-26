@@ -60,6 +60,10 @@ impl Source for Disk {
         self.file.prepare(range);
     }
 
+    fn begin(&self, ranges: &[Range<u64>]) {
+        self.file.begin(ranges);
+    }
+
     fn version(&self) -> Option<Version> {
         self.file.version()
     }
