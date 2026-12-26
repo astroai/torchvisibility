@@ -225,7 +225,7 @@ impl Blocks {
 /// Read a whole file into `out`.
 pub fn fetch(file: &Disk, out: &mut [u8], threads: usize) -> Result<()> {
     let whole = 0..out.len() as u64;
-    if let Some(way) = Direct::new(whole.clone()).way(file.file().file(), &[whole]) {
+    if let Some(way) = Direct::new(whole.clone()).way_into(file.file().file(), &whole) {
         return way.read_into(0, out, threads, |_| {});
     }
     let end = out.len() as u64;

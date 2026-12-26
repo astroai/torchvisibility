@@ -55,27 +55,28 @@ as long as without them.
 
 ## Files on a quick disk
 
-Seconds from opening to the end on a disk of a node of CANFAR that gives up to 5.7 GB/s, with nothing in memory
-(`benchmarks/cold.py`, the median of 5 turns):
+Seconds from opening to the end on a disk of a node of CANFAR that gives up to 6 GB/s, with nothing in memory
+(`benchmarks/cold.py`, the median of 5 turns, each in a new process):
 
 | question | torchvisibility | casacore | arcae | xradio |
 | --- | --- | --- | --- | --- |
-| Antennae, 200 MB, everything, 1 thread | 0.15 | 0.21 | 0.34 | |
-| everything, 4 threads | 0.086 | | 0.23 | |
-| visibilities of an eighth of the channels, 1 thread | 0.11 | 0.22 | 0.15 | |
-| visibilities of 1000 random rows, 1 thread | 0.032 | 0.11 | 0.14 | |
-| twelve times Antennae, 2.4 GB, everything, 1 thread | 2.1 | 3.1 | 4.2 | |
-| everything, 4 threads | 1.0 | | 1.9 | |
-| an eighth of the channels, 1 thread | 0.27 | 1.5 | 0.93 | |
-| 1000 random rows, 1 thread | 0.067 | 1.0 | 1.0 | |
-| Antennae in version 4, everything, 4 threads | 0.14 | | | 1.3 |
-| visibilities of an eighth of the channels, 4 threads | 0.10 | | | 0.94 |
-| visibilities of 1000 random rows, 4 threads | 0.021 | | | 0.69 |
-| UVFITS of MWA a hundred times, 310 MB, everything, 1 thread | 0.24 | | | |
+| Antennae, 200 MB, everything, 1 thread | 0.075 | 0.21 | 0.35 | |
+| everything, 4 threads | 0.052 | | 0.23 | |
+| visibilities of an eighth of the channels, 1 thread | 0.045 | 0.20 | 0.16 | |
+| visibilities of 1000 random rows, 1 thread | 0.018 | 0.079 | 0.15 | |
+| twelve times Antennae, 2.4 GB, everything, 1 thread | 1.3 | 3.0 | 4.1 | |
+| everything, 4 threads | 0.64 | | 2.0 | |
+| an eighth of the channels, 1 thread | 0.12 | 1.5 | 0.98 | |
+| 1000 random rows, 1 thread | 0.060 | 0.92 | 1.2 | |
+| Antennae in version 4, everything, 4 threads | 0.10 | | | 1.3 |
+| visibilities of an eighth of the channels, 4 threads | 0.075 | | | 0.91 |
+| visibilities of 1000 random rows, 4 threads | 0.023 | | | 0.64 |
+| UVFITS of MWA a hundred times, 310 MB, everything, 1 thread | 0.17 | | | |
 
-What was read once is in memory for the next time, also for other processes. Only what would not fit there goes straight
-from the disk to the result, for example in a training with more files than the memory can hold. When one thread read
-large parts of these files in that way, it took 13 to 62% less time than through the memory of the system.
+A disk like this gives a byte in less time than a processor needs to bring it to the memory of the system and to copy it
+from there. So large reads go straight from the disk to the result, as long as that takes less time. Then nothing stays
+in memory, and the same read needs the disk again. Once a process has lost more time with that than it takes to bring
+the bytes to the memory of the system, they go there.
 
 ## Files on shared storage
 

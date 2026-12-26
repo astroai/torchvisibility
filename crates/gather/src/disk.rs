@@ -8,7 +8,7 @@ use std::slice;
 use std::sync::Arc;
 
 use bolide_base::array::Shared;
-use bolide_base::direct::{Direct, LEAST, Loaded, Way};
+use bolide_base::direct::{Direct, LEAST, Loaded, Way, seems_cached};
 use bolide_base::file::check;
 use bolide_base::slow::Timed;
 use bolide_base::{File, Result, Source, Version};
@@ -20,6 +20,11 @@ pub trait Origin: Source {
     /// That way, if it can be the best one for these ranges. They are in order and do not overlap.
     fn way(&self, _ranges: &[Range<u64>]) -> Option<Way<'_>> {
         None
+    }
+
+    /// Whether it is of no use for these ranges, because memory has them already, as far as a few places tell.
+    fn is_ready(&self, _ranges: &[Range<u64>]) -> bool {
+        true
     }
 }
 
@@ -80,6 +85,10 @@ impl Source for Disk {
 impl Origin for Disk {
     fn way(&self, ranges: &[Range<u64>]) -> Option<Way<'_>> {
         self.direct.way(self.file().file(), ranges)
+    }
+
+    fn is_ready(&self, ranges: &[Range<u64>]) -> bool {
+        seems_cached(self.file().file(), ranges).unwrap_or(true)
     }
 }
 
@@ -185,14 +194,15 @@ pub fn past_the_cache(
         plan(i, Goal::Plan(&mut all, 0)).ok()?;
         all.is_complete.then_some(all)
     };
-    // The first part mostly tells whether the page cache has everything, and it takes no time to plan it.
+    // The first part mostly tells whether the page cache has everything, and it takes no time to plan it. Only the
+    // request for all parts asks for the way, because that counts how often somebody wants the same.
     let first = plan(0);
     let Some((first, source)) = first.and_then(|first| first.source.clone().map(|source| (first, source))) else {
         return Ok(false);
     };
     let ranges = ranges(slice::from_ref(&first));
     let is_long = ranges.last().map_or(0, |last| last.end - ranges[0].start) >= LEAST;
-    if is_long && source.way(&ranges).is_none() {
+    if is_long && source.is_ready(&ranges) {
         return Ok(false);
     }
     let count = out.len().div_ceil(part_bytes);

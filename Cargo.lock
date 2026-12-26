@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=7998508b8b1c5e0ebbdbac6a30037b1132f0598f#7998508b8b1c5e0ebbdbac6a30037b1132f0598f"
+source = "git+https://github.com/astroai/bolide?rev=ebd282858b3b89940bd06261d109ee8b256ea8f2#ebd282858b3b89940bd06261d109ee8b256ea8f2"
 dependencies = [
  "bolide-map",
  "libc",
@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=7998508b8b1c5e0ebbdbac6a30037b1132f0598f#7998508b8b1c5e0ebbdbac6a30037b1132f0598f"
+source = "git+https://github.com/astroai/bolide?rev=ebd282858b3b89940bd06261d109ee8b256ea8f2#ebd282858b3b89940bd06261d109ee8b256ea8f2"
 dependencies = [
  "libc",
 ]
@@ -23,7 +23,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=7998508b8b1c5e0ebbdbac6a30037b1132f0598f#7998508b8b1c5e0ebbdbac6a30037b1132f0598f"
+source = "git+https://github.com/astroai/bolide?rev=ebd282858b3b89940bd06261d109ee8b256ea8f2#ebd282858b3b89940bd06261d109ee8b256ea8f2"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -366,16 +366,17 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=9056cc96e7bc6a3d5007b2e23f4ebc992b77af36#9056cc96e7bc6a3d5007b2e23f4ebc992b77af36"
+source = "git+https://github.com/astroai/torchhdf5?rev=60b31203990ec398978bb01bb609601f469e1738#60b31203990ec398978bb01bb609601f469e1738"
 dependencies = [
  "bolide-base",
+ "bolide-map",
  "torchhdf5-codecs",
 ]
 
 [[package]]
 name = "torchhdf5-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=9056cc96e7bc6a3d5007b2e23f4ebc992b77af36#9056cc96e7bc6a3d5007b2e23f4ebc992b77af36"
+source = "git+https://github.com/astroai/torchhdf5?rev=60b31203990ec398978bb01bb609601f469e1738#60b31203990ec398978bb01bb609601f469e1738"
 dependencies = [
  "bolide-base",
  "bolide-pack",

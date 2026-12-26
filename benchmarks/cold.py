@@ -1,6 +1,8 @@
 """How long the first read of an observation takes, when nothing of it is in the memory of the system.
 
-The libraries take turns, because shared storage is faster at some times than at others, and what counts is the median.
+The libraries take turns, because shared storage is faster at some times than at others, and what counts is the median. Each
+turn is a new process, because a library can remember what a process has read before. It has read the same once, so that
+nobody measures how long it takes to load a library.
 
 python benchmarks/cold.py FILE... [--threads 1 4] [--only torchvisibility casacore arcae xradio] [--what all channels rows]
 """
@@ -9,6 +11,7 @@ import argparse
 import contextlib
 import io
 import itertools
+import multiprocessing
 import os
 import pathlib
 import statistics
@@ -26,6 +29,18 @@ def forget(path):
         os.close(handle)
 
 
+def turn(name, path, what, threads):
+    """Seconds for one read."""
+    warnings.filterwarnings("ignore")
+    work = getattr(read, name)(path, what, threads)
+    with contextlib.redirect_stderr(io.StringIO()):
+        work()
+        forget(path)
+        start = time.perf_counter()
+        work()
+        return time.perf_counter() - start
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="+", type=pathlib.Path)
@@ -35,15 +50,12 @@ def main():
     parser.add_argument("--only", nargs="+", default=["torchvisibility", "casacore", "arcae", "xradio"])
     options = parser.parse_args()
     warnings.filterwarnings("ignore")
+    processes = multiprocessing.get_context("spawn")
     for path, what, threads in itertools.product(options.files, options.what, options.threads):
-        works = {name: getattr(read, name)(path, what, threads) for name in options.only}
-        times = {name: [] for name, work in works.items() if work}
+        times = {name: [] for name in options.only if getattr(read, name)(path, what, threads)}
         for name in list(times) * options.repeat:
-            forget(path)
-            start = time.perf_counter()
-            with contextlib.redirect_stderr(io.StringIO()):
-                works[name]()
-            times[name].append(time.perf_counter() - start)
+            with processes.Pool(1) as pool:
+                times[name].append(pool.apply(turn, (name, path, what, threads)))
         line = [f"{name} {statistics.median(values):.3f}" for name, values in times.items()]
         print(f"{path.name[:30]:30} {what:8} {threads} threads, s: {', '.join(line)}", flush=True)
 
