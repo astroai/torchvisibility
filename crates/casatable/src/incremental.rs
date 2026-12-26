@@ -4,9 +4,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::Result;
 use bolide_base::slow::is_slow;
-use bolide_base::{Result, Source};
-use gather::scatter;
+use gather::{Goal, Origin, scatter};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -19,7 +19,7 @@ const HEADER: u64 = 512;
 
 pub(crate) struct Incremental {
     context: Context,
-    source: Arc<dyn Source>,
+    source: Arc<dyn Origin>,
     columns: Vec<Arc<ColumnDescription>>,
     bucket_bytes: u64,
     /// The first row in each bucket, and the first one behind the last bucket.
@@ -230,8 +230,8 @@ impl StorageManager for Incremental {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
-        let Some(out) = out else {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
+        let Some(out) = goal.memory() else {
             self.ask(rows);
             return Ok(());
         };

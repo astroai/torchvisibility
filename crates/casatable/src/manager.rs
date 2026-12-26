@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use bolide_base::{Error, Result};
-use gather::Encoding;
+use gather::{Encoding, Goal};
 
 use crate::cells::{Rows, Section};
 use crate::error::{argument, unsupported};
@@ -15,10 +15,10 @@ pub(crate) trait StorageManager: Send + Sync {
     /// The shape of the cell in a row, or nothing where nobody wrote one. Only columns of arrays are asked.
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
 
-    /// Write a section of every cell to `out`, which has room for exactly that. All cells need the shape that the
-    /// section is about. A scalar is a cell without axes. Without `out`, it only asks the system to get the bytes ready,
-    /// as far as it knows where they are.
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()>;
+    /// Read a section of every cell into memory that has room for exactly that. All cells need the shape that the
+    /// section is about. A scalar is a cell without axes. With another goal, it does that as far as it knows where the
+    /// bytes are.
+    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()>;
 
     /// The strings of every cell.
     fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;

@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use bolide_base::Result;
 use bolide_base::file::check;
-use bolide_base::{Result, Source};
-use gather::{Block, Encoding, Gather, swap};
+use gather::{Block, Encoding, Gather, Goal, Origin, swap};
 
 use crate::cells::{Section, volume};
 use crate::description::shape;
@@ -14,7 +14,7 @@ use crate::manager::{Context, encoding, other_shape};
 use crate::record::DataType;
 
 pub(crate) struct ArrayFile {
-    source: Arc<dyn Source>,
+    source: Arc<dyn Origin>,
     is_big: bool,
     /// Whether a number in front of the shape says how many rows share the array.
     is_counted: bool,
@@ -71,9 +71,9 @@ impl ArrayFile {
         let words = if self.is_counted { 1 } else { 0 } + 1 + section.shape.len();
         let mut heads = vec![0; starts.len() * words * 4];
         let mut gather = Gather::new(
-            &*self.source,
+            &self.source,
             Encoding::Plain { size: 4, swapped: None },
-            Some(&mut heads),
+            Goal::Read(&mut heads),
         );
         for (i, &start) in starts.iter().enumerate() {
             // The shape is checked before anything else is read. A file can end behind a shorter one.
@@ -85,7 +85,7 @@ impl ArrayFile {
         }
         gather.finish()?;
         let size = section.len();
-        let mut gather = Gather::new(&*self.source, encoding, Some(out));
+        let mut gather = Gather::new(&self.source, encoding, Goal::Read(out));
         for (i, &start) in starts.iter().enumerate() {
             let head = &heads[i * words * 4..][..words * 4];
             let first = words - section.shape.len();

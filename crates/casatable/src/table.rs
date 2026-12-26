@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Result, pool, slow};
+use gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
@@ -356,8 +357,22 @@ impl Column {
         if out.is_empty() {
             return Ok(());
         }
+        if out.len() < PART {
+            return self.read_part(rows, section, Goal::Read(out));
+        }
+        // It is faster when threads do not share a tile.
+        let together = usize::try_from(self.rows_together()?).unwrap_or(usize::MAX);
+        let mut step = (PART / row_bytes).max(1);
+        if together <= step {
+            step -= step % together;
+        }
+        let part = |i: usize| rows.part(i * step..rows.len().min((i + 1) * step));
+        let plan = |i: usize, goal: Goal| self.read_part(&part(i), section, goal);
+        if past_the_cache(out, step * row_bytes, threads, plan).map_err(|error| self.explain(error))? {
+            return Ok(());
+        }
         if threads < 2 || out.len() < 2 * PART {
-            return self.read_part(rows, section, Some(out));
+            return self.read_part(rows, section, Goal::Read(out));
         }
         // Every thread fills its own rows. When there are too few of them, it fills a range of the first axis.
         if rows.len() < threads && section.spans.first().is_some_and(|first| first.count >= threads) {
@@ -371,23 +386,16 @@ impl Column {
                 }
             }
             return pool::run_each(parts, threads, |(row, part, out)| {
-                self.read_part(&rows.part(row..row + 1), &section.part(part), Some(out))
+                self.read_part(&rows.part(row..row + 1), &section.part(part), Goal::Read(out))
             });
         }
-        // It is faster when threads do not share a tile.
-        let together = usize::try_from(self.rows_together()?).unwrap_or(usize::MAX);
-        let mut step = (PART / row_bytes).max(1);
-        if together <= step {
-            step -= step % together;
-        }
-        let part = |i: usize| rows.part(i * step..rows.len().min((i + 1) * step));
         gather::each_part(
             out.chunks_mut(step * row_bytes).enumerate().collect(),
             step * row_bytes,
             threads,
             // What fails here fails again when the part is read.
-            |i| drop(self.read_part(&part(i), section, None)),
-            |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, Some(out)),
+            |i| drop(self.read_part(&part(i), section, Goal::Ask)),
+            |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, Goal::Read(out)),
         )
     }
 
@@ -428,26 +436,23 @@ impl Column {
             let row_bytes = section.len().saturating_mul(dtype.size()).max(1);
             let most = (slow::WINDOW as usize / row_bytes).clamp(1, rows.len());
             // What fails here fails again when somebody reads it.
-            drop(self.read_part(&rows.part(0..most), section, None));
+            drop(self.read_part(&rows.part(0..most), section, Goal::Ask));
         }
     }
 
-    fn read_part(&self, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
+    fn read_part(&self, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
         if let Content::Plain(_) = &self.table.0.content {
             let read = || {
                 let (manager, place) = self.bound()?;
-                manager.read(place, rows, section, out)
+                manager.read(place, rows, section, goal)
             };
             return read().map_err(|error| self.explain(error));
         }
-        let mut parts = out.map(|out| (out.len() / rows.len(), out));
+        let (mut done, row_bytes) = (0, section.len() * self.dtype()?.size());
         for (column, rows) in self.behind(rows)? {
-            let part = parts.take().map(|(row_bytes, out)| {
-                let (out, after) = out.split_at_mut(rows.len() * row_bytes);
-                parts = Some((row_bytes, after));
-                out
-            });
-            column.read_part(&rows, section, part)?;
+            let next = done + rows.len() * row_bytes;
+            column.read_part(&rows, section, goal.part(done..next))?;
+            done = next;
         }
         Ok(())
     }

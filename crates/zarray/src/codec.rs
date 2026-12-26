@@ -1,11 +1,11 @@
 //! What has happened to the bytes of a chunk before they were written.
 
 use std::cell::RefCell;
-use std::iter;
 use std::ops::Range;
 
-use bolide_base::{Result, Source};
-use gather::each_part;
+use bolide_base::direct::Direct;
+use bolide_base::{Result, Source, pool};
+use gather::{Disk, each_part, in_order};
 use serde_json::Value;
 use torchhdf5_codecs::{Buffer, Decoder};
 
@@ -20,88 +20,102 @@ pub enum Codec {
     Zlib,
 }
 
-/// Chunks that are longer than this are not read as a whole when only a part of them is needed.
+/// Files that are longer than this are not read as a whole when only a part of the chunk is needed.
 const LONG: u64 = 1 << 20;
-/// Bytes of a chunk that one thread reads at a time.
+/// It takes longer to start threads than to unpack fewer bytes than this.
+const FOR_THREADS: usize = 256 << 10;
+/// So much of a long file is read first.
+const PAGE: u64 = 4096;
+/// Bytes of a file that one thread reads at a time.
 pub const PART: usize = 1 << 20;
-/// What is between two parts is read as well when they are closer than this.
-const GAP: usize = 1 << 16;
 
 /// How a file holds the values of a chunk.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Stored {
+pub enum Layout {
     /// They are there as they are, from this byte on.
     Plain(u64),
-    /// They have to be decoded, and these are the bytes that it takes to do so.
-    Packed(Vec<Range<usize>>),
+    /// They have to be unpacked, all at once.
+    Whole,
+    /// Each block can be unpacked on its own.
+    Blocks(Blocks),
+}
+
+/// The blocks of a chunk of Blosc 1.
+pub struct Blocks {
+    head: [u8; 16],
+    /// How many bytes a block has once it is unpacked. The last one can have fewer.
+    pub size: usize,
+    /// Where they are in the file.
+    ranges: Vec<Range<u64>>,
 }
 
 impl Codec {
-    /// Look how a chunk of `chunk_bytes` is stored, and which bytes of the file are needed for all that is wanted.
-    pub fn stored(
-        self,
-        file: &dyn Source,
-        chunk_bytes: usize,
-        is_wanted: &dyn Fn(Range<usize>) -> bool,
-    ) -> Result<Stored> {
+    /// Look how a chunk of `chunk_bytes` is stored in `file`, whose bytes may be here already.
+    pub fn layout(self, file: &Disk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
         let size = file.size();
-        let everything = Ok(Stored::Packed(iter::once(0..size as usize).collect()));
         match self {
-            Codec::Nothing if size == chunk_bytes as u64 => return Ok(Stored::Plain(0)),
+            Codec::Nothing if size == chunk_bytes as u64 => return Ok(Layout::Plain(0)),
             Codec::Nothing => {
                 return Err(damaged!("a chunk has {size} bytes, and should have {chunk_bytes}"));
             }
-            Codec::Blosc if size > LONG => {}
-            _ => return everything,
+            Codec::Blosc if size >= 16 => {}
+            _ => return Ok(Layout::Whole),
         }
+        let mut front = Vec::new();
+        let front = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                // Most often this has the table of the blocks as well.
+                front.resize(size.min(PAGE) as usize, 0);
+                file.read_at(&mut front, 0)?;
+                &front
+            }
+        };
         // Blosc 1 begins with four small numbers and three sizes: of the values, of a block, and of the file.
-        let head = file.read_range(0..16)?;
-        let sizes: &[[u8; 4]] = head[4..].as_chunks().0;
-        let (all, block) = (
-            u32::from_le_bytes(sizes[0]) as usize,
-            u32::from_le_bytes(sizes[1]) as usize,
-        );
-        let (flags, blocks) = (head[2], all.div_ceil(block.max(1)));
+        let (&head, _) = front.split_first_chunk::<16>().expect("there are 16 bytes");
+        let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as usize;
+        let (flags, all, block) = (head[2], number(4), number(8));
         // Both ways to shuffle at the same time are the sign of Blosc 2. What is not right is left to the decoder.
-        if flags & 5 == 5 || all != chunk_bytes || block == 0 {
-            return everything;
+        if flags & 5 == 5 || all != chunk_bytes || !(1..=all).contains(&block) {
+            return Ok(Layout::Whole);
         }
         // It keeps values as they are if they would not get shorter, which is what happens to noise.
         if flags & 2 != 0 {
             let is_complete = size >= 16 + all as u64;
-            return if is_complete { Ok(Stored::Plain(16)) } else { everything };
+            return Ok(if is_complete { Layout::Plain(16) } else { Layout::Whole });
         }
         // Then comes where each block starts. The threads that wrote them did not always do so in order.
-        let first = 16 + 4 * blocks;
-        if first as u64 > size {
-            return everything;
+        let table_bytes = 4 * all.div_ceil(block);
+        if 16 + table_bytes as u64 > size {
+            return Ok(Layout::Whole);
         }
-        let table = file.read_range(16..first as u64)?;
-        let starts: Vec<usize> = table
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&at| u32::from_le_bytes(at) as usize)
-            .collect();
+        let mut table = vec![0; table_bytes];
+        match front.get(16..16 + table_bytes) {
+            Some(front) => table.copy_from_slice(front),
+            None => file.read_at(&mut table, 16)?,
+        }
+        let starts = table.as_chunks().0.iter().map(|&at| u64::from(u32::from_le_bytes(at)));
+        let starts: Vec<_> = starts.collect();
         let mut sorted = starts.clone();
         sorted.sort_unstable();
-        let mut parts: Vec<_> = iter::once(0..first).collect();
-        for (i, start) in starts.into_iter().enumerate() {
-            if is_wanted(i * block..((i + 1) * block).min(all)) {
-                let next = sorted.partition_point(|&other| other <= start);
-                let end = sorted.get(next).copied().unwrap_or(usize::MAX).min(size as usize);
-                parts.push(start.min(end)..end);
-            }
-        }
-        parts.sort_unstable_by_key(|part| part.start);
-        parts.dedup_by(|next, part| {
-            let is_near = next.start <= part.end.saturating_add(GAP);
-            if is_near {
-                part.end = part.end.max(next.end);
-            }
-            is_near
+        let ranges = starts.into_iter().map(|start| {
+            let next = sorted.partition_point(|&other| other <= start);
+            let end = sorted.get(next).copied().unwrap_or(size).min(size);
+            start.min(end)..end
         });
-        Ok(Stored::Packed(parts))
+        Ok(Layout::Blocks(Blocks {
+            head,
+            size: block,
+            ranges: ranges.collect(),
+        }))
+    }
+
+    /// Whether the file of a chunk should be read as a whole, before anybody looks at how it is stored.
+    pub fn wants_whole(self, file: &Disk) -> bool {
+        match self {
+            Codec::Nothing => false,
+            Codec::Blosc => file.size() <= LONG,
+            _ => true,
+        }
     }
 
     pub fn named(name: &str) -> Result<Codec> {
@@ -139,16 +153,8 @@ impl Codec {
         Ok((codec, is_big != cfg!(target_endian = "big")))
     }
 
-    /// Decode a chunk into the front of `out`, and say how many bytes that are. Only Blosc has parts that do not need
-    /// each other. `is_wanted` can tell it which of them to leave out, and it can use many threads.
-    pub fn decode(
-        self,
-        decoder: &mut Decoder,
-        bytes: &[u8],
-        out: &mut [u8],
-        threads: usize,
-        is_wanted: &(dyn Fn(Range<usize>) -> bool + Sync),
-    ) -> Result<usize> {
+    /// Decode a chunk into the front of `out`, and say how many bytes that are.
+    pub fn decode(self, decoder: &mut Decoder, bytes: &[u8], out: &mut [u8]) -> Result<usize> {
         match self {
             Codec::Nothing => {
                 let room = out.get_mut(..bytes.len());
@@ -156,7 +162,7 @@ impl Codec {
                     .copy_from_slice(bytes);
                 Ok(bytes.len())
             }
-            Codec::Blosc => decoder.blosc_parts(bytes, out, threads, is_wanted),
+            Codec::Blosc => decoder.blosc(bytes, out),
             Codec::Zstd => decoder.zstd(bytes, out),
             Codec::Gzip => decoder.gzip(bytes, out),
             Codec::Zlib => decoder.zlib(bytes, out),
@@ -164,30 +170,86 @@ impl Codec {
     }
 }
 
-/// Read these parts of a file, which come in order, to the same places in `out`.
-pub fn fetch(file: &dyn Source, parts: &[Range<usize>], out: &mut [u8], threads: usize) -> Result<()> {
-    let (mut pieces, mut rest, mut at) = (Vec::new(), out, 0);
-    for part in parts {
-        let (piece, after) = std::mem::take(&mut rest)[part.start - at..].split_at_mut(part.len());
-        let starts = (part.start as u64..).step_by(PART);
-        pieces.extend(starts.zip(piece.chunks_mut(PART)));
-        (rest, at) = (after, part.end);
+impl Blocks {
+    /// Unpack some blocks, with their numbers and the memory where each of them goes. `bytes` are those of the whole
+    /// file, if somebody has them.
+    pub fn unpack(
+        &self,
+        file: &Disk,
+        bytes: Option<&[u8]>,
+        blocks: Vec<(usize, &mut [u8])>,
+        threads: usize,
+    ) -> Result<()> {
+        if let Some(bytes) = bytes {
+            let threads = if blocks.len() * self.size < FOR_THREADS {
+                1
+            } else {
+                threads
+            };
+            return pool::run_each(blocks, threads, |(i, out)| {
+                let range = self.ranges[i].start as usize..self.ranges[i].end as usize;
+                Desk::with(|desk| desk.decoder.blosc_block(&self.head, &bytes[range], out))
+            });
+        }
+        let mut blocks = blocks;
+        blocks.sort_unstable_by_key(|(i, _)| self.ranges[*i].start);
+        let ranges = blocks.iter().map(|(i, _)| self.ranges[*i].clone()).collect::<Vec<_>>();
+        let direct = Direct::for_decoders(0..file.size());
+        if let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone())) {
+            let jobs = blocks
+                .into_iter()
+                .zip(ranges)
+                .map(|((_, out), range)| (out, vec![range]));
+            return way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
+                Desk::with(|desk| desk.decoder.blosc_block(&self.head, loaded[0].bytes(), out))
+            });
+        }
+        // What a thread reads is in its cache when it unpacks it.
+        each_part(
+            blocks,
+            self.size,
+            threads,
+            |i| file.prepare(ranges[i].clone()),
+            |(i, out)| {
+                let range = &self.ranges[i];
+                Desk::with(|desk| {
+                    let bytes = desk.packed.sized((range.end - range.start) as usize)?;
+                    file.read_at(bytes, range.start)?;
+                    desk.decoder.blosc_block(&self.head, bytes, out)
+                })
+            },
+        )
     }
-    let places: Vec<_> = pieces.iter().map(|(at, piece)| *at..at + piece.len() as u64).collect();
+}
+
+/// Read a whole file into `out`.
+pub fn fetch(file: &Disk, out: &mut [u8], threads: usize) -> Result<()> {
+    let whole = 0..out.len() as u64;
+    if let Some(way) = Direct::for_decoders(whole.clone()).way(file.file().file(), &[whole]) {
+        return way.read_into(0, out, threads, |_| {});
+    }
+    let end = out.len() as u64;
+    let range = |i: usize| (i * PART) as u64..end.min(((i + 1) * PART) as u64);
     each_part(
-        pieces,
+        out.chunks_mut(PART).enumerate().collect(),
         PART,
         threads,
-        |i| file.prepare(places[i].clone()),
-        |(at, piece)| file.read_at(piece, at),
+        |i| file.prepare(range(i)),
+        |(i, out)| file.read_at(out, range(i).start),
     )
 }
 
-/// What a thread needs again for every chunk.
+/// What a thread needs again for every block or chunk.
 #[derive(Default)]
 pub struct Desk {
     pub decoder: Decoder,
-    /// The bytes of a chunk as its file has them, and decoded.
+    /// The bytes of one as its file has them.
+    pub packed: Buffer,
+}
+
+/// The same for a chunk whose blocks may be done by others: its file, and what was in it.
+#[derive(Default)]
+pub struct Room {
     pub packed: Buffer,
     pub chunk: Buffer,
 }
@@ -205,7 +267,21 @@ impl Desk {
             let result = work(desk);
             desk.decoder.shrink(MOST_KEPT);
             desk.packed.shrink(MOST_KEPT);
-            desk.chunk.shrink(MOST_KEPT);
+            result
+        })
+    }
+}
+
+impl Room {
+    /// Do something with the room of this thread.
+    pub fn with<T>(work: impl FnOnce(&mut Room) -> T) -> T {
+        thread_local! {
+            static ROOM: RefCell<Room> = RefCell::default();
+        }
+        ROOM.with_borrow_mut(|room| {
+            let result = work(room);
+            room.packed.shrink(MOST_KEPT);
+            room.chunk.shrink(MOST_KEPT);
             result
         })
     }

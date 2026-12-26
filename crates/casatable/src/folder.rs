@@ -3,15 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bolide_base::slow::Timed;
-use bolide_base::{File, Result, Source};
+use bolide_base::Result;
+use gather::{Disk, Origin};
 
 /// The files of one table, and the way to other tables.
 pub trait Folder: Send + Sync {
     /// What messages call it.
     fn path(&self) -> &Path;
 
-    fn open(&self, name: &str) -> Result<Arc<dyn Source>>;
+    fn open(&self, name: &str) -> Result<Arc<dyn Origin>>;
 
     /// The folder of another table, by the name that this table gives it.
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>>;
@@ -36,8 +36,8 @@ impl Folder for Directory {
         &self.0
     }
 
-    fn open(&self, name: &str) -> Result<Arc<dyn Source>> {
-        Ok(Arc::new(Timed(File::open(self.0.join(name))?)))
+    fn open(&self, name: &str) -> Result<Arc<dyn Origin>> {
+        Ok(Arc::new(Disk::open(self.0.join(name))?))
     }
 
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {

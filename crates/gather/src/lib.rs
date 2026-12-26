@@ -3,12 +3,16 @@
 //! Somebody who knows a format says where its values are: [`Block`]s of a file that repeat at fixed distances, as they
 //! do in tiles and chunks. How they are read does not depend on the format, and is decided here.
 
+mod disk;
+
 use std::ops::Range;
+use std::sync::Arc;
 use std::thread;
 
 use bolide_base::file::check;
 use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
 use bolide_base::{Error, Result, Source, pool};
+pub use disk::{Disk, Goal, Origin, Plan, in_order, past_the_cache};
 use smallvec::{SmallVec, smallvec};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
@@ -109,23 +113,25 @@ impl Block {
     }
 }
 
+/// A block, with its first byte in the file and the one behind its last.
+type Placed = (u64, u64, Block);
+
 /// Collects blocks and reads them.
 pub struct Gather<'a> {
-    source: &'a dyn Source,
+    source: &'a Arc<dyn Origin>,
     encoding: Encoding,
-    out: Option<&'a mut [u8]>,
-    /// Blocks that are read together soon, with their bytes in the file.
-    blocks: Vec<(u64, u64, Block)>,
+    goal: Goal<'a>,
+    /// Blocks that are read together soon.
+    blocks: Vec<Placed>,
     scratch: Vec<u8>,
 }
 
 impl<'a> Gather<'a> {
-    /// Without memory for the values, it only asks the system to get them ready.
-    pub fn new(source: &'a dyn Source, encoding: Encoding, out: Option<&'a mut [u8]>) -> Self {
+    pub fn new(source: &'a Arc<dyn Origin>, encoding: Encoding, goal: Goal<'a>) -> Self {
         Gather {
             source,
             encoding,
-            out,
+            goal,
             blocks: Vec::new(),
             scratch: Vec::new(),
         }
@@ -201,25 +207,23 @@ impl<'a> Gather<'a> {
         if !blocks.is_sorted_by_key(|block| block.0) {
             blocks.sort_by_key(|block| block.0);
         }
-        let questions = questions(&blocks);
-        let Some(out) = self.out.as_deref_mut() else {
-            let mut together = Together::new(|range| self.source.prepare(range));
-            let mut left = WINDOW;
-            for (_, range) in &questions {
-                together.add(range.clone());
-                left = left.saturating_sub(range.end - range.start);
-                if left == 0 {
-                    break;
-                }
+        let out = match &mut self.goal {
+            Goal::Read(out) => &mut **out,
+            Goal::Ask => {
+                self.ask(&blocks);
+                return Ok(());
             }
-            together.finish();
-            return Ok(());
+            Goal::Plan(plan, start) => {
+                plan.add(self.source, self.encoding, *start, blocks);
+                return Ok(());
+            }
         };
+        let questions = questions(&blocks);
         let bytes = questions.iter().map(|(_, range)| range.end - range.start).sum();
         let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
-        let soon = Soon::of_copies(self.source, questions.len(), bytes, &ranges);
+        let soon = Soon::of_copies(&**self.source, questions.len(), bytes, &ranges);
         let (mut i, mut question) = (0, 0);
-        while let Some(&(start, mut end, ref first)) = blocks.get(i) {
+        while let Some(&(start, end, ref first)) = blocks.get(i) {
             check(&(start..end), self.source.size())?;
             while questions.get(question + 1).is_some_and(|next| next.0 <= i) {
                 question += 1;
@@ -239,16 +243,15 @@ impl<'a> Gather<'a> {
                 i += 1;
                 continue;
             }
-            let mut n = 1;
+            let (mut n, mut range) = (1, start..end);
             for (next, next_end, _) in &blocks[i + 1..] {
-                if *next > end.saturating_add(GAP) || next_end.max(&end) - start > LONGEST {
+                if !is_close(&range, *next, *next_end) {
                     break;
                 }
-                end = end.max(*next_end);
+                range.end = range.end.max(*next_end);
                 n += 1;
             }
-            check(&(start..end), self.source.size())?;
-            let length = (end - start) as usize;
+            let length = check(&range, self.source.size())?;
             if self.scratch.len() < length {
                 self.scratch.resize(length, 0);
             }
@@ -263,11 +266,30 @@ impl<'a> Gather<'a> {
         self.blocks = blocks;
         Ok(())
     }
+
+    fn ask(&self, blocks: &[Placed]) {
+        let mut together = Together::new(|range| self.source.prepare(range));
+        let mut left = WINDOW;
+        for (_, range) in questions(blocks) {
+            left = left.saturating_sub(range.end - range.start);
+            together.add(range);
+            if left == 0 {
+                break;
+            }
+        }
+        together.finish();
+    }
+}
+
+/// Whether one read should bring this range and the next block, because the gap between them is short, and both together
+/// are not too long.
+fn is_close(range: &Range<u64>, start: u64, end: u64) -> bool {
+    start <= range.end.saturating_add(GAP) && end.max(range.end) - range.start <= LONGEST
 }
 
 /// What a slow disk is asked for, and which block is the first one of each question. Blocks can be a few bytes long, and
 /// one question for each of them would be too many.
-fn questions(blocks: &[(u64, u64, Block)]) -> SmallVec<[(usize, Range<u64>); 2]> {
+fn questions(blocks: &[Placed]) -> SmallVec<[(usize, Range<u64>); 2]> {
     let mut questions: SmallVec<[(usize, Range<u64>); 2]> = SmallVec::new();
     for (i, &(start, end, _)) in blocks.iter().enumerate() {
         let mut from = start;
@@ -480,6 +502,9 @@ mod tests {
 
     struct Memory(Vec<u8>);
 
+    impl Origin for Memory {}
+    impl Origin for Far {}
+
     impl Source for Memory {
         fn size(&self) -> u64 {
             self.0.len() as u64
@@ -542,8 +567,9 @@ mod tests {
             (1, 50_000_000, 0, 10),
         ] {
             expect_very_slow();
-            let (file, mut out) = (Far::default(), vec![0; count * run]);
-            let mut gather = Gather::new(&file, encoding, Some(&mut out));
+            let (file, mut out) = (Arc::new(Far::default()), vec![0; count * run]);
+            let source: Arc<dyn Origin> = file.clone();
+            let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
             (0..count).for_each(|i| gather.add(Block::run(0, (i * step) as u64, i * run, run)).unwrap());
             gather.finish().unwrap();
             let n = file.0.lock().unwrap().len();
@@ -554,8 +580,8 @@ mod tests {
     #[test]
     fn any_blocks_give_the_values_that_they_name() {
         let mut random = Random(1);
-        let source = Memory((0..3 << 20).map(|_| random.below(256) as u8).collect());
-        let bytes = &source.0;
+        let memory = Arc::new(Memory((0..3 << 20).map(|_| random.below(256) as u8).collect()));
+        let (bytes, source): (_, Arc<dyn Origin>) = (&memory.0, memory.clone());
         let encodings = [
             Encoding::Bits,
             Encoding::Plain { size: 1, swapped: None },
@@ -627,10 +653,21 @@ mod tests {
                 blocks.push(block);
             }
             let mut out = vec![0; to * encoding.size()];
-            let mut gather = Gather::new(&source, encoding, Some(&mut out));
-            blocks.into_iter().for_each(|block| gather.add(block).unwrap());
+            let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
+            blocks.iter().for_each(|block| gather.add(block.clone()).unwrap());
             gather.finish().unwrap();
             assert_eq!(wanted.len(), to);
+            // The same when somebody first makes a plan.
+            let (mut plan, mut again) = (Plan::default(), vec![0; 5 + out.len()]);
+            let mut gather = Gather::new(&source, encoding, Goal::Plan(&mut plan, 5));
+            blocks.into_iter().for_each(|block| gather.add(block).unwrap());
+            gather.finish().unwrap();
+            let loaded = plan
+                .reads
+                .iter()
+                .map(|read| &bytes[read.range.start as usize..read.range.end as usize]);
+            disk::fill(&plan.reads, loaded, &mut again).unwrap();
+            assert_eq!(again[5..], out);
             for (to, value) in wanted {
                 assert_eq!(
                     out[to * value.len()..][..value.len()],

@@ -6,8 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use bolide_base::{Result, Source};
-use gather::{Block, Encoding, Gather};
+use bolide_base::Result;
+use gather::{Block, Encoding, Gather, Goal, Origin};
 use smallvec::{SmallVec, smallvec};
 
 use crate::aips::AipsIo;
@@ -57,7 +57,7 @@ pub(crate) struct Tiled {
     ndim: usize,
     cubes: Vec<Cube>,
     places: Places,
-    files: Mutex<Vec<Option<Arc<dyn Source>>>>,
+    files: Mutex<Vec<Option<Arc<dyn Origin>>>>,
 }
 
 impl Tiled {
@@ -186,7 +186,7 @@ impl Tiled {
         })
     }
 
-    fn file(&self, number: usize) -> Result<Arc<dyn Source>> {
+    fn file(&self, number: usize) -> Result<Arc<dyn Origin>> {
         let mut files = self.files.lock().unwrap();
         if let Some(file) = &files[number] {
             return Ok(file.clone());
@@ -374,12 +374,12 @@ impl StorageManager for Tiled {
         self.find(row)?.0.map(|cube| cube.cell(self.ndim)).transpose()
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, mut out: Option<&mut [u8]>) -> Result<()> {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
         let place_in_tile = self.order[column].ok_or_else(|| unsupported!("it is a coordinate of tiles"))?;
         let (encoding, size) = (self.encodings[column], section.len());
         let bytes = encoding.size() * size;
         let mut done = 0;
-        let mut open: Option<(usize, Arc<dyn Source>)> = None;
+        let mut open: Option<(usize, Arc<dyn Origin>)> = None;
         // Rows that follow each other in the same file are gathered together.
         let mut parts: Vec<(&Cube, u64, usize, usize)> = Vec::new();
         for (mut row, mut n) in rows.runs() {
@@ -404,12 +404,10 @@ impl StorageManager for Tiled {
             if open.as_ref().is_none_or(|open| open.0 != number) {
                 open = Some((number, self.file(number)?));
             }
-            let source = &*open.as_ref().expect("it was just opened").1;
+            let source = &open.as_ref().expect("it was just opened").1;
             let (first, last) = (same[0].3, same[same.len() - 1]);
-            let out = out
-                .as_deref_mut()
-                .map(|out| &mut out[first * bytes..(last.3 + last.2) * bytes]);
-            let mut gather = Gather::new(source, encoding, out);
+            let goal = goal.part(first * bytes..(last.3 + last.2) * bytes);
+            let mut gather = Gather::new(source, encoding, goal);
             for &(cube, place, count, done) in same {
                 cube.add(
                     &mut gather,

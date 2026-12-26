@@ -1,14 +1,16 @@
 //! Descriptions of arrays: shapes, chunks, types and names of the axes.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use bolide_base::slow::Timed;
-use bolide_base::{DType, Error, File, Result, Source};
+use bolide_base::{DType, Error, Result, Source};
+use gather::Disk;
 use serde_json::Value;
 
 use crate::Map;
-use crate::codec::{Codec, Desk};
+use crate::codec::{Codec, Desk, Room};
 use crate::error::{damaged, unsupported};
+use crate::kept::Kept;
 use crate::kind::Kind;
 use crate::read::Span;
 
@@ -32,6 +34,7 @@ pub struct Array {
     pub(crate) is_swapped: bool,
     /// The bytes of one value in chunks that nobody wrote.
     pub(crate) fill: Vec<u8>,
+    pub(crate) kept: Arc<Kept>,
 }
 
 impl Array {
@@ -75,6 +78,7 @@ impl Array {
             codec,
             is_swapped,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
+            kept: Arc::default(),
         }
         .checked()
     }
@@ -125,6 +129,7 @@ impl Array {
             codec,
             is_swapped,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
+            kept: Arc::default(),
         }
         .checked()
     }
@@ -175,8 +180,8 @@ impl Array {
         size.ok_or_else(|| unsupported!("{}: the values have no fixed size", self.path.display()))
     }
 
-    /// The file of a chunk, if somebody wrote it. No chunk that is right has more than `most` bytes.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<Timed<File>>> {
+    /// Where the file of a chunk is, if somebody wrote it.
+    pub(crate) fn path_of(&self, place: &[usize]) -> PathBuf {
         let mut name = self.prefix.to_owned();
         for (i, number) in place.iter().enumerate() {
             if i > 0 {
@@ -188,9 +193,16 @@ impl Array {
             // An array without axes has one chunk.
             name = if self.prefix.is_empty() { "0".into() } else { "c".into() };
         }
-        match File::open(self.path.join(name)) {
-            Ok(file) if file.size() > most as u64 => Err(damaged!("{}: this chunk is too long", file.path().display())),
-            Ok(file) => Ok(Some(Timed(file))),
+        self.path.join(name)
+    }
+
+    /// The file of a chunk, if somebody wrote it. No chunk that is right has more than `most` bytes.
+    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<Disk>> {
+        match Disk::open(self.path_of(place)) {
+            Ok(file) if file.size() > most as u64 => {
+                Err(damaged!("{}: this chunk is too long", file.file().path().display()))
+            }
+            Ok(file) => Ok(Some(file)),
             Err(Error::Missing(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -240,17 +252,15 @@ impl Array {
         for i in 0..length.div_ceil(chunk) {
             let n = chunk.min(length - texts.len());
             let end = texts.len() + n;
-            let chunk = Desk::with(|desk| {
+            let chunk = Room::with(|room| {
                 let Some(file) = self.chunk(&[i], LONGEST_TEXT)? else {
                     return Ok(vec![String::new(); n]);
                 };
-                file.read_at(desk.packed.sized(file.size() as usize)?, 0)?;
+                file.read_at(room.packed.sized(file.size() as usize)?, 0)?;
                 // Nobody knows before how long it will be. Memory that stays empty costs nothing.
-                let room = desk.chunk.sized(LONGEST_TEXT)?;
-                let size = self
-                    .codec
-                    .decode(&mut desk.decoder, desk.packed.bytes(), room, 1, &|_| true)?;
-                texts_of_any_length(&room[..size])
+                let chunk = room.chunk.sized(LONGEST_TEXT)?;
+                let size = Desk::with(|desk| self.codec.decode(&mut desk.decoder, room.packed.bytes(), chunk))?;
+                texts_of_any_length(&chunk[..size])
             })?;
             texts.extend(chunk.into_iter().take(n));
             if texts.len() != end {

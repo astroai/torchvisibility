@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bolide_base::{Result, Source};
-use gather::{Encoding, Gather};
+use bolide_base::Result;
+use gather::{Encoding, Gather, Goal, Origin};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -38,7 +38,7 @@ struct Column {
 
 pub(crate) struct Standard {
     context: Context,
-    source: Arc<dyn Source>,
+    source: Arc<dyn Origin>,
     bucket_bytes: u64,
     buckets: u64,
     sets: Vec<Set>,
@@ -135,15 +135,8 @@ impl Standard {
     }
 
     /// Add `size` values of every row, for all of the rows.
-    fn gather(
-        &self,
-        column: &Column,
-        rows: &Rows,
-        encoding: Encoding,
-        section: &Section,
-        out: Option<&mut [u8]>,
-    ) -> Result<()> {
-        let mut gather = Gather::new(&*self.source, encoding, out);
+    fn gather(&self, column: &Column, rows: &Rows, encoding: Encoding, section: &Section, goal: Goal) -> Result<()> {
+        let mut gather = Gather::new(&self.source, encoding, goal);
         let (size, mut to) = (section.len(), 0);
         let cell = volume(&section.shape)?;
         for (mut row, mut n) in rows.runs() {
@@ -185,7 +178,7 @@ impl Standard {
             rows,
             encoding(DataType::Int64, self.context.is_big)?,
             &Section::all(&[]),
-            Some(&mut bytes),
+            Goal::Read(&mut bytes),
         )?;
         Ok(bytes
             .as_chunks()
@@ -218,7 +211,7 @@ impl Standard {
             rows,
             encoding,
             &Section::all(&[]),
-            Some(places.as_flattened_mut()),
+            Goal::Read(places.as_flattened_mut()),
         )?;
         Ok(places)
     }
@@ -390,7 +383,7 @@ impl StorageManager for Standard {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, out: Option<&mut [u8]>) -> Result<()> {
+    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
         let column = &self.columns[column];
         let encoding = encoding(column.description.dtype, self.context.is_big)?;
         if !column.description.is_array || column.description.is_direct {
@@ -398,9 +391,9 @@ impl StorageManager for Standard {
             if column.description.is_array && *fixed != section.shape {
                 return Err(other_shape(rows.get(0), fixed, &section.shape));
             }
-            return self.gather(column, rows, encoding, section, out);
+            return self.gather(column, rows, encoding, section, goal);
         }
-        let Some(out) = out else { return Ok(()) };
+        let Some(out) = goal.memory() else { return Ok(()) };
         let starts = self.starts(column, rows)?;
         if let Some(i) = starts.iter().position(|&start| start == 0) {
             return Err(damaged!("row {} has no value", rows.get(i)));
@@ -419,7 +412,7 @@ impl StorageManager for Standard {
             self.check_room(rows, size)?;
             let mut bytes = vec![0; size * rows.len()];
             let encoding = Encoding::Plain { size, swapped: None };
-            self.gather(column, rows, encoding, &Section::all(&[]), Some(&mut bytes))?;
+            self.gather(column, rows, encoding, &Section::all(&[]), Goal::Read(&mut bytes))?;
             let before_zero = |bytes: &[u8]| text(bytes.split(|&byte| byte == 0).next().unwrap_or_default());
             return Ok(bytes.chunks(size).map(|bytes| vec![before_zero(bytes)]).collect());
         }

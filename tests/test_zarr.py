@@ -1,5 +1,7 @@
 """Zarr stores as zarr-python writes them."""
 
+import time
+
 import numcodecs
 import numpy as np
 import pytest
@@ -217,3 +219,30 @@ def test_real_stores(store):
             assert ours[...] == theirs[...].tolist()
         else:
             same(ours[...], theirs[...])
+
+
+def test_blocks_that_stay(tmp_path):
+    """Blocks that somebody wants again come from memory, and always from the file as it is now."""
+    values = numbers("<f4", (300, 50, 40))
+    names = ["blosc lz4", "zstd", "gzip", "nothing"]
+    for i, name in enumerate(names):
+        write(tmp_path / f"{i}.zarr", 3, values, (200, 50, 16), name)
+    write(tmp_path / "small.zarr", 2, values, (200, 50, 16), "blosc zlib")
+    stores = [tmp_path / f"{i}.zarr" for i in range(len(names))] + [tmp_path / "small.zarr"]
+    # Until then, another change of these files could go unnoticed.
+    time.sleep(3.1)
+    arrays = [tv.Group(store)["values"] for store in stores]
+    for limit in (1 << 28, 1 << 20, 0):
+        tv.keep_unpacked(limit)
+        for _ in range(60):
+            key = section(values.shape)
+            for array in arrays:
+                same(array[key], values[key])
+    tv.keep_unpacked(1 << 28)
+    for _ in range(3):
+        same(arrays[1][5:7], values[5:7])
+    # Another program writes the first chunks again.
+    zarr.open_group(stores[1])["values"][:200] = -values[:200]
+    for _ in range(3):
+        same(arrays[1][5:7], -values[5:7])
+    same(arrays[1][195:205], np.concatenate([-values[195:200], values[200:205]]))

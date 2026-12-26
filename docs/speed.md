@@ -39,6 +39,42 @@ if one only reads the files with its tiles and does nothing with them.
 xradio opens all partitions with their coordinates before it reads one, and that takes most of its time.
 `torchvisibility` opens the partitions of a processing set with all processors, also when a read may use one thread.
 
+## Small batches
+
+Whoever trains a network reads a few rows after the other. Of a compressed store, that is a small part of a block that
+has to be unpacked as a whole, so a block that is unpacked for the second time stays in memory. Milliseconds for all
+quantities of 64 random rows, one thread, the mean of an epoch:
+
+| store of version 4 | first epoch | later | without keeping anything |
+| --- | --- | --- | --- |
+| Antennae, 18,000 rows × 166 channels × 2 | 0.20 | 0.15 | 2.0 |
+| LOFAR, 13,875 rows × 15 channels × 4 | 0.08 | 0.05 | 2.3 |
+
+These blocks take up to 256 MB in each process, which `keep_unpacked` changes. If blocks do not fit, reads take
+as long as without them.
+
+## Files on a quick disk
+
+Bytes from a disk usually go to the page cache of the system first, and from there to the result. A disk that gives
+several gigabytes in a second is quicker than that. When it is, and much of a file is wanted that is not in memory, the
+bytes go past the page cache. Seconds from opening to the end on a disk of a node of CANFAR that gives 5.7 GB/s, with
+nothing in memory (`benchmarks/cold.py`, the median of 5 turns):
+
+| question | torchvisibility | casacore | arcae | xradio |
+| --- | --- | --- | --- | --- |
+| Antennae, 200 MB, everything, 1 thread | 0.113 | 0.293 | 0.321 | |
+| everything, 4 threads | 0.050 | | 0.203 | |
+| visibilities of an eighth of the channels, 1 thread | 0.042 | 0.262 | 0.158 | |
+| visibilities of 1000 random rows, 1 thread | 0.032 | 0.116 | 0.143 | |
+| twelve times Antennae, 2.4 GB, everything, 1 thread | 1.4 | 3.1 | 4.2 | |
+| everything, 4 threads | 0.67 | | 1.9 | |
+| an eighth of the channels, 1 thread | 0.16 | 1.4 | 0.92 | |
+| 1000 random rows, 1 thread | 0.066 | 0.97 | 1.1 | |
+| Antennae in version 4, everything, 4 threads | 0.099 | | | 1.2 |
+| visibilities of an eighth of the channels, 4 threads | 0.079 | | | 0.84 |
+| visibilities of 1000 random rows, 4 threads | 0.021 | | | 0.66 |
+| UVFITS of MWA a hundred times, 310 MB, everything, 1 thread | 0.17 | | | |
+
 ## Files on shared storage
 
 On the Ceph storage of CANFAR, where one answer takes 20 to 60 milliseconds, with 4 cores and nothing in memory. Seconds

@@ -17,12 +17,20 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<table::PyTable>()?;
     module.add_class::<table::PyColumn>()?;
     module.add_class::<zarr::PyGroup>()?;
-    module.add_class::<zarr::PyVariable>()
+    module.add_class::<zarr::PyVariable>()?;
+    module.add_function(wrap_pyfunction!(keep_unpacked, module)?)
 }
 
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     register(module)
+}
+
+/// Keep no more bytes than this of blocks that were unpacked more than once, for whoever wants other rows of the same
+/// ones. At first that is 256 MB for each process.
+#[pyfunction]
+fn keep_unpacked(bytes: usize) {
+    bolide_base::recent::limit(bytes);
 }
 
 /// Lists in lists, from the values one after the other.

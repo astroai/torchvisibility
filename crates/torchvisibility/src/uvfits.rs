@@ -6,8 +6,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
 
+use bolide_base::direct::{Direct, LEAST, Loaded};
 use bolide_base::slow::Timed;
 use bolide_base::{DType, Error, File, Result, Source};
 use casatable::Rows;
@@ -256,6 +258,7 @@ struct Parameter {
 
 struct Groups {
     file: Timed<File>,
+    direct: Direct,
     start: u64,
     count: u64,
     /// Bytes of a group.
@@ -328,6 +331,7 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
+            direct: Direct::new(main.data.clone()),
             file: Timed(file),
         })
     }
@@ -360,6 +364,7 @@ impl Groups {
         self.visit(
             &Rows::Range(0..self.count),
             0..self.parameters.len() * NUMBER,
+            &mut [].iter(),
             |row, group| {
                 if self.value(group, name) == wanted {
                     rows.push(row as u64);
@@ -378,8 +383,8 @@ impl Groups {
         }
     }
 
-    /// Call `work` for every row, with its place in `rows` and with these bytes of its group.
-    fn visit(&self, rows: &Rows, bytes: Range<usize>, mut work: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+    /// The reads for these bytes of the groups of some rows. Each brings one group or many, with what is between them.
+    fn reads(&self, rows: &Rows, bytes: Range<usize>) -> impl Iterator<Item = Range<u64>> {
         let length = bytes.len();
         // It takes less time to read a short gap than to go to its other end.
         let together = if self.size - length <= GAP {
@@ -387,17 +392,36 @@ impl Groups {
         } else {
             1
         };
-        let (mut place, mut buffer) = (0, Vec::new());
-        for (first, n) in rows.runs() {
-            for done in (0..n).step_by(together) {
-                let count = together.min(n - done);
-                buffer.resize((count - 1) * self.size + length, 0);
-                let at = self.start + (first + done as u64) * self.size as u64 + bytes.start as u64;
-                self.file.read_at(&mut buffer, at)?;
-                for group in buffer.chunks(self.size) {
-                    work(place, &group[..length])?;
-                    place += 1;
+        rows.runs().flat_map(move |(first, n)| {
+            (0..n).step_by(together).map(move |done| {
+                let start = self.start + (first + done as u64) * self.size as u64 + bytes.start as u64;
+                start..start + ((together.min(n - done) - 1) * self.size + length) as u64
+            })
+        })
+    }
+
+    /// Call `work` for every row, with its place in `rows` and with these bytes of its group. They come from the first
+    /// ones that are `loaded`, or else from the file.
+    fn visit(
+        &self,
+        rows: &Rows,
+        bytes: Range<usize>,
+        loaded: &mut slice::Iter<Loaded>,
+        mut work: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (length, mut place, mut buffer) = (bytes.len(), 0, Vec::new());
+        for range in self.reads(rows, bytes) {
+            let bytes = match loaded.next() {
+                Some(loaded) => loaded.bytes(),
+                None => {
+                    buffer.resize((range.end - range.start) as usize, 0);
+                    self.file.read_at(&mut buffer, range.start)?;
+                    &buffer
                 }
+            };
+            for group in bytes.chunks(self.size) {
+                work(place, &group[..length])?;
+                place += 1;
             }
         }
         Ok(())
@@ -450,13 +474,33 @@ impl Reader for Band {
                 }
             }
         }
-        let ranges: Vec<_> = parts.iter().map(|(part, _)| part.clone()).collect();
+        let numbers: Vec<_> = parts.iter().map(|(part, _)| part.clone()).collect();
+        let (parameters, visibilities) = self.wanted(&parts[0].1, &places);
+        let wanted = [parameters, visibilities];
+        if rows.len() as u64 * wanted.iter().map(|bytes| bytes.len() as u64).sum::<u64>() >= LEAST {
+            let ranges = numbers.iter().map(|part| {
+                let rows = rows.part(part.clone());
+                let reads = wanted.iter().filter(|bytes| !bytes.is_empty());
+                reads.flat_map(|bytes| groups.reads(&rows, bytes.clone())).collect()
+            });
+            let ranges: Vec<Vec<_>> = ranges.collect();
+            if let Some(way) = groups
+                .direct
+                .way(groups.file.0.file(), &gather::in_order(ranges.concat()))
+            {
+                return way.read_each(
+                    parts.into_iter().zip(ranges).collect(),
+                    threads,
+                    |(part, outs): (Range<usize>, _), loaded| self.read_part(&rows.part(part), &places, outs, &loaded),
+                );
+            }
+        }
         gather::each_part(
             parts,
             step * groups.size,
             threads,
-            |i| groups.ask(&rows.part(ranges[i].clone())),
-            |(part, outs)| self.read_part(&rows.part(part), &places, outs),
+            |i| groups.ask(&rows.part(numbers[i].clone())),
+            |(part, outs)| self.read_part(&rows.part(part), &places, outs, &[]),
         )
     }
 }
@@ -508,26 +552,44 @@ impl Places {
 
 type Output<'a> = (Quantity, usize, &'a mut [u8]);
 
+fn is_spectral(out: &Output) -> bool {
+    matches!(out.0, Quantity::Vis | Quantity::Flags | Quantity::Weights)
+}
+
 impl Band {
-    fn read_part(&self, rows: &Rows, places: &Places, outs: Vec<Output>) -> Result<()> {
-        let is_spectral = |out: &Output| matches!(out.0, Quantity::Vis | Quantity::Flags | Quantity::Weights);
+    /// The bytes of a group that these outputs need: some in front with its parameters, and some with its visibilities.
+    /// When they are close to each other, the first ones are both, and the others are none.
+    fn wanted(&self, outs: &[Output], places: &Places) -> (Range<usize>, Range<usize>) {
+        let (mut parameters, mut visibilities) = (0..self.common.groups.parameters.len() * NUMBER, places.bytes());
+        let has_spectral = outs.iter().any(is_spectral);
+        if !has_spectral {
+            visibilities.end = visibilities.start;
+        }
+        if outs.iter().all(is_spectral) {
+            parameters.end = 0;
+        } else if has_spectral && visibilities.start - parameters.end <= GAP {
+            (parameters.end, visibilities.start) = (visibilities.end, visibilities.end);
+        }
+        (parameters, visibilities)
+    }
+
+    /// Read some rows, whose bytes may be `loaded` already.
+    fn read_part(&self, rows: &Rows, places: &Places, outs: Vec<Output>, loaded: &[Loaded]) -> Result<()> {
+        let (parameters, visibilities) = self.wanted(&outs, places);
         let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.into_iter().partition(is_spectral);
-        let groups = &self.common.groups;
-        let (parameters, visibilities) = (0..groups.parameters.len() * NUMBER, places.bytes());
-        // One read serves both when they are close to each other.
-        let is_close = visibilities.start - parameters.end <= GAP;
-        if !others.is_empty() && !spectral.is_empty() && is_close {
-            return groups.visit(rows, 0..visibilities.end, |row, group| {
-                self.parameters(row, &group[parameters.clone()], &mut others)?;
-                visibilities_of(row, &group[visibilities.start..], places, &mut spectral);
+        let (groups, mut loaded) = (&self.common.groups, loaded.iter());
+        if !parameters.is_empty() {
+            let has_both = parameters.end > places.start;
+            groups.visit(rows, parameters, &mut loaded, |row, group| {
+                self.parameters(row, group, &mut others)?;
+                if has_both {
+                    visibilities_of(row, &group[places.start..], places, &mut spectral);
+                }
                 Ok(())
-            });
+            })?;
         }
-        if !others.is_empty() {
-            groups.visit(rows, parameters, |row, group| self.parameters(row, group, &mut others))?;
-        }
-        if !spectral.is_empty() {
-            groups.visit(rows, visibilities, |row, group| {
+        if !visibilities.is_empty() {
+            groups.visit(rows, visibilities, &mut loaded, |row, group| {
                 visibilities_of(row, group, places, &mut spectral);
                 Ok(())
             })?;

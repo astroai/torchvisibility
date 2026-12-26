@@ -44,6 +44,10 @@ loader = torch.utils.data.DataLoader(Batches(part, 4096), batch_size=None, shuff
 A read uses all processors, or as many as `threads=` says. On a disk or a network that takes a while to answer, it asks
 for what comes next before it needs it.
 
+Batches of a few rows often come from the same compressed chunk of Zarr or HDF5. What is unpacked for the second
+time stays in memory for the next batch, up to 256 MB in each process. `tv.keep_unpacked(bytes)` changes that limit, and
+0 keeps nothing.
+
 ## Tables and stores
 
 What an observation does not show is a level below:

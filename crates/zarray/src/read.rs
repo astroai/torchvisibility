@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
-use bolide_base::{DType, Element, Result, Source, pool};
-use gather::{Block, Encoding, Gather, each_part, meanwhile};
+use bolide_base::{DType, Element, Result, Source, Version, memory, pool};
+use gather::{Block, Disk, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
+use torchhdf5_codecs::Buffer;
 
-use crate::codec::{Codec, Desk, PART, Stored, fetch};
+use crate::codec::{Blocks, Codec, Desk, Layout, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
+use crate::kept::{Found, Kept};
 use crate::{Array, Kind};
 
 /// With more tasks than this for each thread, it is worth to find out first how slow the files are.
@@ -79,10 +82,38 @@ struct Task<'a> {
 }
 
 /// The same bytes of every row: where they are in the chunk, where they go in the result, and how many they are.
-struct Run {
-    from: usize,
-    to: usize,
-    size: usize,
+pub struct Run {
+    pub from: usize,
+    pub to: usize,
+    pub size: usize,
+}
+
+/// What a request wants from a chunk.
+struct Wanted<'a> {
+    /// Some rows, in order.
+    rows: &'a [usize],
+    row_bytes: usize,
+    /// Of each row, nothing in front of these bytes or behind them.
+    part: Range<usize>,
+}
+
+impl Wanted<'_> {
+    /// What it needs from the first row that ends behind this byte.
+    fn next(&self, byte: usize) -> Option<Range<usize>> {
+        let bytes = |row: usize| row * self.row_bytes + self.part.start..row * self.row_bytes + self.part.end;
+        let row = self.rows.partition_point(|&row| bytes(row).end <= byte);
+        self.rows.get(row).map(|&row| bytes(row))
+    }
+
+    /// The numbers of the blocks that it needs, if each of them has so many bytes.
+    fn blocks(&self, size: usize) -> Vec<usize> {
+        let (mut blocks, mut next) = (Vec::new(), 0);
+        while let Some(bytes) = self.next(next * size) {
+            blocks.extend(next.max(bytes.start / size)..bytes.end.div_ceil(size));
+            next = bytes.end.div_ceil(size);
+        }
+        blocks
+    }
 }
 
 impl Array {
@@ -293,6 +324,16 @@ impl Read<'_> {
         (chunk, inside)
     }
 
+    /// The number of a chunk among all of them.
+    fn number(&self, place: &[usize]) -> usize {
+        let (shape, chunks) = (&self.array.shape, &self.array.chunks);
+        let counts = shape.iter().zip(chunks).map(|(length, chunk)| length.div_ceil(*chunk));
+        place
+            .iter()
+            .zip(counts)
+            .fold(0, |number, (i, count)| number * count + i)
+    }
+
     /// The place of a chunk on each axis of the rows.
     fn unfold(&self, mut chunk: usize) -> Vec<usize> {
         let mut place = vec![0; self.axes];
@@ -361,10 +402,6 @@ impl Read<'_> {
     }
 
     fn run(&self, task: Task, threads: usize) -> Result<()> {
-        Desk::with(|desk| self.run_at(desk, task, threads))
-    }
-
-    fn run_at(&self, desk: &mut Desk, task: Task, threads: usize) -> Result<()> {
         let array = self.array;
         let Task {
             place,
@@ -372,7 +409,6 @@ impl Read<'_> {
             mut pieces,
         } = task;
         let section = self.section_of(&range);
-        let chunk_bytes = array.chunks.iter().product::<usize>() * self.size;
         let row_bytes = array.chunks[self.axes..].iter().product::<usize>() * self.size;
         // The rows of the chunk, for every row of the pieces.
         let out_bytes = section.iter().map(|span| span.count).product::<usize>() * self.size;
@@ -383,64 +419,70 @@ impl Read<'_> {
                 rows.iter().map(|&row| self.place(row).1).collect()
             })
             .collect();
-        let mut wanted: Vec<usize> = inside.concat();
-        wanted.sort_unstable();
+        let mut rows: Vec<usize> = inside.concat();
+        rows.sort_unstable();
         for trailing in chunks_of(&section, &array.chunks[self.axes..]) {
             let runs = self.runs(&section, &trailing);
             let place = [&*place, &*trailing].concat();
-            // A chunk that does not get shorter is still not much longer than its values.
-            let most = chunk_bytes.saturating_add(chunk_bytes / 8 + (1 << 16));
-            let Some(file) = array.chunk(&place, most)? else {
-                let row = array.fill.repeat(row_bytes / self.size);
-                for piece in &mut pieces {
-                    piece.out.chunks_mut(out_bytes).for_each(|out| copy(&row, out, &runs));
-                }
-                continue;
-            };
             let first = runs.first().map_or(0, |run| run.from);
             let last = runs.last().map_or(0, |run| run.from + run.size);
-            let is_wanted = |block: Range<usize>| {
-                let row = wanted.partition_point(|row| row * row_bytes + last <= block.start);
-                wanted.get(row).is_some_and(|row| row * row_bytes + first < block.end)
+            let mut part = Part {
+                kept: &array.kept,
+                number: self.number(&place),
+                chunk_bytes: self.chunk_bytes(),
+                out_bytes,
+                wanted: Wanted {
+                    rows: &rows,
+                    row_bytes,
+                    part: first..last,
+                },
+                runs,
+                pieces: &mut pieces,
+                inside: &inside,
             };
-            let parts = match array.codec.stored(&file, chunk_bytes, &is_wanted)? {
-                Stored::Packed(parts) => parts,
-                Stored::Plain(base) => {
-                    self.gather(&file, base, &section, &trailing, (&mut pieces, &inside), threads)?;
-                    continue;
-                }
-            };
-            // Zstandard makes the most out of chunks that are all the same, with 4 bytes for 128 kilobytes.
-            let size = file.size() as usize;
-            if chunk_bytes >> 16 > size {
-                return Err(damaged!("a chunk of {chunk_bytes} bytes has only {size} in its file"));
-            }
-            let bytes = desk.packed.sized(size)?;
-            fetch(&file, &parts, bytes, threads)?;
-            let (decoder, bytes) = (&mut desk.decoder, &*bytes);
-            let right = |size| match size {
-                size if size == chunk_bytes => Ok(()),
-                size => Err(damaged!("a chunk has {size} bytes, and should have {chunk_bytes}")),
-            };
-            // The result can take the chunk as it is, if it wants all of it in this order.
-            if let ([piece], [rows], [run]) = (&mut *pieces, &*inside, &*runs)
-                && run.size == row_bytes
-                && out_bytes == row_bytes
-                && rows.len() * row_bytes == chunk_bytes
-                && rows.iter().enumerate().all(|(i, &row)| i == row)
-            {
-                let done = array.codec.decode(decoder, bytes, piece.out, threads, &|_| true);
-                done.and_then(right)?;
+            // What somebody has unpacked before may still be here.
+            let mut found = part.find(|| Version::at(&array.path_of(&place)).ok());
+            if found.is_all() {
+                part.copy(&[], &found);
                 continue;
             }
-            let chunk = desk.chunk.sized(chunk_bytes)?;
-            let done = array.codec.decode(decoder, bytes, chunk, threads, &is_wanted);
-            done.and_then(right)?;
-            for (piece, rows) in pieces.iter_mut().zip(&inside) {
-                for (out, row) in piece.out.chunks_mut(out_bytes).zip(rows) {
-                    copy(&chunk[row * row_bytes..][..row_bytes], out, &runs);
-                }
+            // A chunk that does not get shorter is still not much longer than its values.
+            let chunk_bytes = part.chunk_bytes;
+            let most = chunk_bytes.saturating_add(chunk_bytes / 8 + (1 << 16));
+            let Some(file) = array.chunk(&place, most)? else {
+                part.fill(&array.fill);
+                continue;
+            };
+            // Zstandard makes the most out of chunks that are all the same, with 4 bytes for 128 kilobytes.
+            if (chunk_bytes >> 16) as u64 > file.size() {
+                return Err(damaged!(
+                    "a chunk of {chunk_bytes} bytes has only {} in its file",
+                    file.size()
+                ));
             }
+            // Somebody may have replaced the file since then.
+            if found.version() != Some(file.file().opened()) {
+                found = Found::default();
+            }
+            Room::with(|room| {
+                let is_here = array.codec.wants_whole(&file);
+                if is_here {
+                    fetch(&file, room.packed.sized(file.size() as usize)?, threads)?;
+                }
+                let bytes = is_here.then(|| room.packed.bytes());
+                match array.codec.layout(&file, bytes, chunk_bytes)? {
+                    Layout::Blocks(blocks) => part.read_blocks(&file, bytes, &blocks, found, &mut room.chunk, threads),
+                    Layout::Plain(base) if !is_here => {
+                        self.gather(file, base, &section, &trailing, (part.pieces, &inside), threads)
+                    }
+                    _ => {
+                        if !is_here {
+                            fetch(&file, room.packed.sized(file.size() as usize)?, threads)?;
+                        }
+                        part.read_whole(&file, room.packed.bytes(), array.codec, &mut room.chunk)
+                    }
+                }
+            })?;
         }
         let unit = array.kind.unit();
         if array.is_swapped && unit > 1 {
@@ -457,13 +499,14 @@ impl Read<'_> {
     /// Read rows of a chunk whose file has the values as they are, from the byte `base` on.
     fn gather(
         &self,
-        file: &dyn Source,
+        file: Disk,
         base: u64,
         section: &[Span],
         place: &[usize],
         (pieces, inside): (&mut [Piece], &[Vec<usize>]),
         threads: usize,
     ) -> Result<()> {
+        let file: Arc<dyn Origin> = Arc::new(file);
         // One row, first of all. Then `near` and `far` are the values of a row of the chunk, and of the result.
         let mut row = Block::run(base, 0, 0, 1);
         let (mut near, mut far) = (1, 1);
@@ -482,18 +525,9 @@ impl Read<'_> {
                 swapped: None,
             },
         );
-        let step = if threads < 2 {
-            usize::MAX / row_bytes
-        } else {
-            (PART / row_bytes).max(1)
-        };
-        let parts = pieces
-            .iter_mut()
-            .zip(inside)
-            .flat_map(|(piece, rows)| rows.chunks(step).zip(piece.out.chunks_mut(step * row_bytes)))
-            .collect::<Vec<_>>();
-        let read = |rows: &[usize], out: Option<&mut [u8]>| {
-            let (mut gather, mut done) = (Gather::new(file, encoding, out), 0);
+        let step = (PART / row_bytes).max(1);
+        let read = |rows: &[usize], goal: Goal| {
+            let (mut gather, mut done) = (Gather::new(&file, encoding, goal), 0);
             for run in rows.chunk_by(|a, b| a + 1 == *b) {
                 let mut block = row.clone();
                 block.from += (run[0] * near) as u64;
@@ -504,13 +538,25 @@ impl Read<'_> {
             }
             gather.finish()
         };
+        if let ([piece], [rows]) = (&mut *pieces, inside) {
+            let part = |i: usize| &rows[i * step..rows.len().min((i + 1) * step)];
+            if past_the_cache(piece.out, step * row_bytes, threads, |i, goal| read(part(i), goal))? {
+                return Ok(());
+            }
+        }
+        let step = if threads < 2 { usize::MAX / row_bytes } else { step };
+        let parts = pieces
+            .iter_mut()
+            .zip(inside)
+            .flat_map(|(piece, rows)| rows.chunks(step).zip(piece.out.chunks_mut(step * row_bytes)))
+            .collect::<Vec<_>>();
         let rows: Vec<_> = parts.iter().map(|(rows, _)| *rows).collect();
         each_part(
             parts,
             PART,
             threads,
-            |i| drop(read(rows[i], None)),
-            |(rows, out)| read(rows, Some(out)),
+            |i| drop(read(rows[i], Goal::Ask)),
+            |(rows, out)| read(rows, Goal::Read(out)),
         )
     }
 
@@ -555,6 +601,134 @@ impl Read<'_> {
     }
 }
 
+/// What somebody wants from one chunk, and where it goes.
+struct Part<'a, 'b> {
+    kept: &'a Kept,
+    /// The number of the chunk.
+    number: usize,
+    chunk_bytes: usize,
+    /// Bytes of a row in the result.
+    out_bytes: usize,
+    wanted: Wanted<'a>,
+    runs: Vec<Run>,
+    pieces: &'a mut [Piece<'b>],
+    /// The rows of the chunk, for every row of the pieces.
+    inside: &'a [Vec<usize>],
+}
+
+impl Part<'_, '_> {
+    /// What is here already.
+    fn find(&self, version: impl FnOnce() -> Option<Version>) -> Found {
+        self.kept.find(self.number, |size| self.wanted.blocks(size), version)
+    }
+
+    /// Give every row its values, from blocks that were found, or else from the chunk.
+    fn copy(&mut self, chunk: &[u8], found: &Found) {
+        for (piece, rows) in self.pieces.iter_mut().zip(self.inside) {
+            for (out, row) in piece.out.chunks_mut(self.out_bytes).zip(rows) {
+                let row = row * self.wanted.row_bytes..(row + 1) * self.wanted.row_bytes;
+                found.copy(chunk, row, out, &self.runs);
+            }
+        }
+    }
+
+    /// Nobody wrote this chunk, so all of its values are this one.
+    fn fill(&mut self, value: &[u8]) {
+        let row = value.repeat(self.wanted.row_bytes / value.len());
+        for piece in &mut *self.pieces {
+            piece
+                .out
+                .chunks_mut(self.out_bytes)
+                .for_each(|out| copy(&row, out, &self.runs));
+        }
+    }
+
+    /// The memory for the result, if that takes the chunk as it is.
+    fn whole(&mut self) -> Option<&mut [u8]> {
+        let ([piece], [rows], [run]) = (&mut *self.pieces, self.inside, &*self.runs) else {
+            return None;
+        };
+        let is_whole = run.size == self.wanted.row_bytes
+            && piece.out.len() == self.chunk_bytes
+            && self.out_bytes == run.size
+            && rows.iter().enumerate().all(|(i, &row)| i == row);
+        is_whole.then_some(&mut *piece.out)
+    }
+
+    /// Whether what is unpacked now can stay for the next one who wants something from it. That is not so if most of it
+    /// is wanted now, or if the file is so young that another change could go unnoticed.
+    fn can_stay(&self, bytes: usize, file: &Disk) -> bool {
+        let wanted = self.wanted.rows.len() * self.runs.iter().map(|run| run.size).sum::<usize>();
+        2 * wanted < bytes && file.file().is_settled()
+    }
+
+    /// Unpack the blocks that are wanted and not `found`.
+    fn read_blocks(
+        &mut self,
+        file: &Disk,
+        bytes: Option<&[u8]>,
+        blocks: &Blocks,
+        mut found: Found,
+        chunk: &mut Buffer,
+        threads: usize,
+    ) -> Result<()> {
+        let size = blocks.size;
+        if let Some(out) = self.whole() {
+            return blocks.unpack(file, bytes, out.chunks_mut(size).enumerate().collect(), threads);
+        }
+        found.expect(size);
+        let mut missing = self.wanted.blocks(size);
+        missing.retain(|&block| found.block(block).is_none());
+        let can_stay = self.can_stay(missing.len() * size, file);
+        // Some get memory of their own, so that they can stay there.
+        let (staying, others): (Vec<_>, Vec<_>) = missing
+            .into_iter()
+            .partition(|&block| can_stay && self.kept.wants((self.number, block)));
+        let mut staying = staying
+            .into_iter()
+            .map(|block| {
+                let bytes = size.min(self.chunk_bytes - block * size);
+                Ok((block, memory::Buffer::new(bytes)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let chunk = chunk.sized(if others.is_empty() { 0 } else { self.chunk_bytes })?;
+        let mut others = others.into_iter().peekable();
+        let to_chunk = chunk.chunks_mut(size).enumerate();
+        let to_chunk = to_chunk.filter(|(i, _)| others.next_if_eq(i).is_some());
+        let to_stay = staying.iter_mut().map(|(block, out)| (*block, &mut **out));
+        blocks.unpack(file, bytes, to_stay.chain(to_chunk).collect(), threads)?;
+        for (block, bytes) in staying {
+            let block = self.kept.keep(file.file(), (self.number, block), size, bytes);
+            found.add(block);
+        }
+        self.copy(chunk, &found);
+        Ok(())
+    }
+
+    /// Unpack a chunk that is one block, or that nobody knows how to divide.
+    fn read_whole(&mut self, file: &Disk, bytes: &[u8], codec: Codec, chunk: &mut Buffer) -> Result<()> {
+        let size = self.chunk_bytes;
+        let unpack = |out: &mut [u8]| match Desk::with(|desk| codec.decode(&mut desk.decoder, bytes, out))? {
+            found if found == size => Ok(()),
+            found => Err(damaged!("a chunk has {found} bytes, and should have {size}")),
+        };
+        if let Some(out) = self.whole() {
+            return unpack(out);
+        }
+        if self.can_stay(size, file) && self.kept.wants((self.number, 0)) {
+            let mut bytes = memory::Buffer::new(size)?;
+            unpack(&mut bytes)?;
+            self.copy(&bytes, &Found::default());
+            self.kept.keep(file.file(), (self.number, 0), size, bytes);
+            return Ok(());
+        }
+        let chunk = chunk.sized(size)?;
+        unpack(chunk)?;
+        self.copy(chunk, &Found::default());
+        Ok(())
+    }
+}
+
 /// The places of all chunks that a section needs.
 fn chunks_of(section: &[Span], chunks: &[usize]) -> Vec<Vec<usize>> {
     let mut places = vec![Vec::new()];
@@ -568,7 +742,7 @@ fn chunks_of(section: &[Span], chunks: &[usize]) -> Vec<Vec<usize>> {
     places
 }
 
-fn copy(from: &[u8], out: &mut [u8], runs: &[Run]) {
+pub fn copy(from: &[u8], out: &mut [u8], runs: &[Run]) {
     match runs {
         // All runs have the same size, and mostly it is the one of a few values.
         [first, _, ..] if first.size == 4 => copy_sized::<4>(from, out, runs),
@@ -606,5 +780,41 @@ fn swap(bytes: &mut [u8], unit: usize) {
             .iter_mut()
             .for_each(|value| value.reverse()),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_that_somebody_wants() {
+        let mut seed = 1_u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..2000 {
+            let (row_bytes, size) = (1 + below(40), 1 + below(60));
+            let mut rows: Vec<_> = (0..1 + below(6)).map(|_| below(30)).collect();
+            rows.sort_unstable();
+            let start = below(row_bytes);
+            let wanted = Wanted {
+                rows: &rows,
+                row_bytes,
+                part: start..start + 1 + below(row_bytes - start),
+            };
+            let is_wanted =
+                |byte: usize| rows.contains(&(byte / row_bytes)) && wanted.part.contains(&(byte % row_bytes));
+            let block = |i: usize| i * size..((i + 1) * size).min(30 * row_bytes);
+            let has: Vec<_> = (0..(30 * row_bytes).div_ceil(size))
+                .filter(|&i| {
+                    let next = wanted.next(block(i).start);
+                    next.is_some_and(|next| next.start < block(i).end)
+                })
+                .collect();
+            assert!(has.iter().all(|&i| block(i).any(is_wanted)));
+            assert_eq!(wanted.blocks(size), has);
+        }
     }
 }
