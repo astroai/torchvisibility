@@ -41,22 +41,27 @@ xradio opens all partitions with their coordinates before it reads one, and that
 
 ## Files on shared storage
 
-On the Ceph storage of CANFAR, where each answer takes 40 to 60 milliseconds, with 4 cores and nothing in memory.
-Seconds from opening to the end (`benchmarks/cold.py`), for everything, or only for the visibilities:
+On the Ceph storage of CANFAR, where one answer takes 20 to 60 milliseconds, with 4 cores and nothing in memory. Seconds
+from opening to the end (`benchmarks/cold.py`, the median of 3 to 7 turns), for everything, or only for the visibilities:
 
 | question | torchvisibility | casacore | arcae | xradio |
 | --- | --- | --- | --- | --- |
-| Antennae, 200 MB, everything, 1 thread | 0.56 | 0.88 | 1.27 | |
-| everything, 4 threads | 0.37 | | 0.65 | |
-| visibilities of an eighth of the channels, 1 thread | 0.39 | 0.75 | 0.83 | |
-| visibilities of 1000 random rows, 1 thread | 0.29 | 0.58 | 0.93 | |
-| the same with 4 threads | 0.29 | | 0.74 | |
-| twelve times Antennae, 2.4 GB, an eighth of the channels, 4 threads | 1.1 | | 4.0 | |
-| visibilities of 1000 random rows of it, 4 threads | 1.1 | | 8.3 | |
-| HL Tau, 2.9 GB, 25 million rows × 4 channels × 2, everything, 4 threads | 3.7 to 6.5 | | 19 | |
-| visibilities of one of its channels, 1 thread | 2.5 | 17 | 14 | |
-| visibilities of 1000 random rows of it, 1 thread | 1.0 | 11 | 8.3 | |
-| Antennae in version 4, all four partitions, 4 threads | 0.83 | | | 2.2 |
+| Antennae, 200 MB, everything, 1 thread | 0.43 | 0.94 | 0.92 | |
+| everything, 4 threads | 0.39 | | 0.67 | |
+| visibilities of an eighth of the channels, 1 thread | 0.28 | 0.76 | 0.86 | |
+| visibilities of 1000 random rows, 1 thread | 0.31 | 0.65 | 0.73 | |
+| the same with 4 threads | 0.29 | | 0.68 | |
+| twelve times Antennae, 2.4 GB, an eighth of the channels, 4 threads | 0.99 | | 3.9 | |
+| visibilities of 1000 random rows of it, 4 threads | 0.97 | | 7.5 | |
+| HL Tau, 2.9 GB, 25 million rows × 4 channels × 2, everything, 4 threads | 4.1 | | 17 | |
+| visibilities of one of its channels, 1 thread | 2.1 | 13 | 11 | |
+| visibilities of 1000 random rows of it, 1 thread | 1.1 | 9.9 | 7.2 | |
+| Antennae in version 4, all four partitions, 4 threads | 0.61 | | | 2.1 |
+| visibilities of an eighth of the channels, 4 threads | 0.43 | | | 1.4 |
+| visibilities of 1000 random rows, 4 threads | 0.26 | | | 1.1 |
+
+Other programs use the same storage, so the same read can take twice as long an hour later. The libraries take turns for
+this reason.
 
 A folder that answers each question after 20 milliseconds, and as many at once as one likes, gives the 200 MB of
 visibilities of Antennae after 0.28 seconds. That is as long as it takes to ask for all of them at once, and one read

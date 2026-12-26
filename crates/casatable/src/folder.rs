@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bolide_base::slow::Timed;
 use bolide_base::{File, Result, Source};
 
 /// The files of one table, and the way to other tables.
@@ -17,7 +18,7 @@ pub trait Folder: Send + Sync {
 
     fn read(&self, name: &str) -> Result<Vec<u8>> {
         let file = self.open(name)?;
-        gather::read_range(&*file, 0..file.size())
+        file.read_range(0..file.size())
     }
 }
 
@@ -36,7 +37,7 @@ impl Folder for Directory {
     }
 
     fn open(&self, name: &str) -> Result<Arc<dyn Source>> {
-        Ok(Arc::new(File::open(self.0.join(name))?))
+        Ok(Arc::new(Timed(File::open(self.0.join(name))?)))
     }
 
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {

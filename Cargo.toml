@@ -5,14 +5,14 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
 # Both are repositories of their own. torchhdf5 has to name the same commit of bolide, or its arrays are of another type.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "569953ddda8e27d728fc1639100c95a58b4eb88c" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "7ae6f043abf431f6968a699233891bb4cc0abe77" }
-torchhdf5-codecs = { git = "https://github.com/astroai/torchhdf5", rev = "7ae6f043abf431f6968a699233891bb4cc0abe77" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "7592687ab68b0872e8deda66451f7a946e76ff20" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "8bd84c6a6d9e41c1c2464b567481b26a0caf96fc" }
+torchhdf5-codecs = { git = "https://github.com/astroai/torchhdf5", rev = "8bd84c6a6d9e41c1c2464b567481b26a0caf96fc" }
 gather = { path = "crates/gather" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }

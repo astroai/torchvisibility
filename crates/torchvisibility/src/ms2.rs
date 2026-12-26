@@ -7,7 +7,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{DType, Error, File, Result, Source, pool};
+use bolide_base::slow::Timed;
+use bolide_base::{DType, Error, File, Result, Source, pool, slow};
 use casatable::{Column, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
@@ -28,7 +29,7 @@ pub fn open(path: &Path) -> Result<Observation> {
             path.display()
         ));
     }
-    ask(path);
+    ask(path)?;
     let time = table.column("TIME")?;
     check_unit(&time, "s")?;
     check_unit(&table.column("UVW")?, "m")?;
@@ -47,10 +48,10 @@ pub fn open(path: &Path) -> Result<Observation> {
     })
 }
 
-/// If files are far away, ask the system for all small ones that are needed before any data, and those with the fields.
-fn ask(path: &Path) {
-    if !gather::is_far() {
-        return;
+/// If files may be far away, ask the system for all small ones that are needed before any data, and those with the fields.
+fn ask(path: &Path) -> Result<()> {
+    if !slow::may_be_very_slow() {
+        return Ok(());
     }
     let mut files = Vec::new();
     for table in [
@@ -68,8 +69,8 @@ fn ask(path: &Path) {
         let entries = entries.filter(|entry| entry.file_name().to_str().is_some_and(is_small));
         files.extend(entries.map(|entry| entry.path()));
     }
-    gather::ask_each(files.len(), |i| {
-        if let Ok(file) = File::open(&files[i]) {
+    let ask = |i: usize| {
+        if let Ok(file) = File::open(&files[i]).map(Timed) {
             let size = file.size();
             file.prepare(0..size.min(SMALL));
             // Behind the numbers of a large file, its last part says where they are.
@@ -77,7 +78,9 @@ fn ask(path: &Path) {
                 file.prepare((size - SMALL / 8).max(SMALL)..size);
             }
         }
-    });
+        Ok(())
+    };
+    slow::wait_for_all(files.len(), ask).map(drop)
 }
 
 /// The text in each of these rows.
@@ -379,7 +382,7 @@ impl Reader for Reading {
         }
         let mut is_asked = false;
         while let Some((quantity, section, out)) = large.pop_front() {
-            if gather::is_slow() && !std::mem::replace(&mut is_asked, true) {
+            if slow::is_slow() && !std::mem::replace(&mut is_asked, true) {
                 for (quantity, section, _) in large.iter().chain(&small) {
                     self.column(*quantity, selection.data).ask(&rows, section);
                 }

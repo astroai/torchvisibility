@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bolide_base::slow::Timed;
 use bolide_base::{DType, Error, File, Result, Source};
 use serde_json::Value;
 
@@ -175,7 +176,7 @@ impl Array {
     }
 
     /// The file of a chunk, if somebody wrote it. No chunk that is right has more than `most` bytes.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<File>> {
+    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<Timed<File>>> {
         let mut name = self.prefix.to_owned();
         for (i, number) in place.iter().enumerate() {
             if i > 0 {
@@ -189,7 +190,7 @@ impl Array {
         }
         match File::open(self.path.join(name)) {
             Ok(file) if file.size() > most as u64 => Err(damaged!("{}: this chunk is too long", file.path().display())),
-            Ok(file) => Ok(Some(file)),
+            Ok(file) => Ok(Some(Timed(file))),
             Err(Error::Missing(_)) => Ok(None),
             Err(error) => Err(error),
         }

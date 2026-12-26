@@ -98,6 +98,14 @@ def test_choices(observation):
     found = part.read(slice(100), dtypes={"vis": torch.complex128, "antenna1": "int64"}, quantities=["vis", "antenna1"])
     assert torch.equal(found["vis"], whole["vis"][:100].to(torch.complex128))
     assert torch.equal(found["antenna1"], whole["antenna1"][:100].long())
+    # PyTorch can keep signs in a flag instead of in memory. Rows are counted with it, and nobody writes behind it.
+    rows = torch._neg_view(torch.tensor([-3, -50, -4]))
+    assert torch.equal(part.read(rows)["vis"], whole["vis"][[3, 50, 4]])
+    for hidden in [out["vis"].conj(), torch._neg_view(out["vis"])]:
+        before = out["vis"].clone()
+        with pytest.raises((ValueError, BufferError), match="read-only|written"):
+            part.read(slice(200, 300), out={"vis": hidden}, quantities=["vis"])
+        assert torch.equal(out["vis"], before)
     # Processes that load data get a copy.
     copy = pickle.loads(pickle.dumps(part))
     assert torch.equal(copy[:50]["vis"], whole["vis"][:50])

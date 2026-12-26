@@ -9,9 +9,11 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
 
-use bolide_base::{DType, Result, pool};
+use bolide_base::{DType, Result, pool, slow};
+use gather::meanwhile;
 use zarray::{Array, Group, Map, Span, Value};
 
 use crate::convert::span;
@@ -21,7 +23,7 @@ use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, S
 /// Seconds from the Modified Julian Date 0 to the beginning of 1970.
 const UNIX: f64 = 40587.0 * 86400.0;
 
-/// Arrays that every partition needs before anything else is read.
+/// Small arrays that most partitions have, and all values of them are needed to open it.
 const SMALL: [&str; 10] = [
     "time",
     "frequency",
@@ -35,20 +37,34 @@ const SMALL: [&str; 10] = [
     "antenna_xds/ANTENNA_DISH_DIAMETER",
 ];
 
+/// Where fields are, by one of these names.
+const CENTERS: [&str; 2] = ["FIELD_PHASE_CENTER_DIRECTION", "FIELD_REFERENCE_CENTER_DIRECTION"];
+
 pub fn open(path: &Path) -> Result<Observation> {
     let group = Group::open(path)?;
+    // Every partition has some dozens of small files to read.
+    let is_far = slow::may_be_very_slow();
     let partitions = if is_partition(&group) {
+        if is_far {
+            ask(slice::from_ref(&group));
+        }
         vec![Partition::open(&group)?]
     } else {
         let mut names = group.names()?;
         names.sort_by_cached_key(|name| natural(name));
-        // Every partition has a dozen small files to read.
         let mut found: Vec<_> = names.iter().map(|name| (name, None)).collect();
-        pool::run_each(found.iter_mut().collect(), pool::available(), |(name, partition)| {
-            let inner = group.find_group(name)?.filter(is_partition);
-            *partition = inner.as_ref().map(Partition::open).transpose()?;
-            Ok::<_, bolide_base::Error>(())
-        })?;
+        let mut open = || {
+            pool::run_each(found.iter_mut().collect(), pool::available(), |(name, partition)| {
+                let inner = group.find_group(name)?.filter(is_partition);
+                *partition = inner.as_ref().map(Partition::open).transpose()?;
+                Ok::<_, bolide_base::Error>(())
+            })
+        };
+        if is_far {
+            meanwhile(|| ask_all(&group, &names), open)?;
+        } else {
+            open()?;
+        }
         found.into_iter().filter_map(|(_, partition)| partition).collect()
     };
     if partitions.is_empty() {
@@ -74,6 +90,54 @@ pub fn open(path: &Path) -> Result<Observation> {
         fields: known.fields.into(),
         time_scale,
     })
+}
+
+/// The same as [`ask`] for all partitions of a set.
+fn ask_all(set: &Group, names: &[String]) {
+    for_all(names, |name| set.ask(name));
+    let found = for_all(names, |name| set.find_group(name).ok().flatten().filter(is_partition));
+    ask(&found.into_iter().flatten().collect::<Vec<_>>());
+}
+
+/// Ask the system for all that [`Partition::open`] needs from these partitions. What is wrong with one of them shows when
+/// it is read.
+fn ask(partitions: &[Group]) {
+    // Where something is, and whether its values are needed as well.
+    let mut wanted = Vec::new();
+    for group in partitions {
+        let mut want = |name: &str, all| wanted.push((group, name.to_owned(), all));
+        want("antenna_xds", false);
+        want("EFFECTIVE_INTEGRATION_TIME", false);
+        SMALL.iter().for_each(|name| want(name, true));
+        let about = group.attributes().get("data_groups").and_then(Value::as_object);
+        for about in about.into_iter().flat_map(Map::values).filter_map(Value::as_object) {
+            for (key, name) in about {
+                match (key.as_str(), name.as_str()) {
+                    ("correlated_data" | "flag" | "weight" | "uvw", Some(name)) => want(name, false),
+                    ("field_and_source", Some(name)) => {
+                        want(name, false);
+                        want(&format!("{name}/field_name"), true);
+                        CENTERS
+                            .iter()
+                            .for_each(|center| want(&format!("{name}/{center}"), true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for_all(&wanted, |(group, name, _)| group.ask(name));
+    wanted.retain(|&(.., all)| all);
+    for_all(&wanted, |(group, name, _)| {
+        if let Ok(array) = group.array(name) {
+            array.ask();
+        }
+    });
+}
+
+/// Calls `ask` with all of these, on more threads for as long as that takes a while.
+fn for_all<T: Sync, A: Send>(all: &[T], ask: impl Fn(&T) -> A + Sync) -> Vec<A> {
+    slow::wait_for_all(all.len(), |i| Ok(ask(&all[i]))).unwrap_or_default()
 }
 
 fn is_partition(group: &Group) -> bool {
@@ -146,11 +210,6 @@ impl Partition {
     }
 
     fn read(group: &Group) -> Result<Partition> {
-        gather::ask_each(SMALL.len(), |i| {
-            if let Ok(array) = group.array(SMALL[i]) {
-                array.ask();
-            }
-        });
         let time = group.array("time")?;
         check_unit(&time, "s")?;
         match text(&time.attributes, "format") {
@@ -296,8 +355,7 @@ impl Axes {
 /// All fields that a data group speaks of, and for each time which of them it is.
 fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, Vec<usize>)> {
     // A single dish has no phase center.
-    let centers = ["FIELD_PHASE_CENTER_DIRECTION", "FIELD_REFERENCE_CENTER_DIRECTION"];
-    let Some(center) = centers.into_iter().find(|name| about.has(name)) else {
+    let Some(center) = CENTERS.into_iter().find(|name| about.has(name)) else {
         return Ok((Vec::new(), Vec::new()));
     };
     let center = about.array(center)?;
@@ -488,40 +546,51 @@ impl Reader for Grid {
         let baselines = self.antennas[0].len();
         let time = |row: u64| row as usize / baselines;
         let baseline = |row: u64| row as usize % baselines;
-        let section = [span(selection.channels), span(selection.polarizations)];
         let data = &self.data[selection.data];
-        let large = |quantity: Quantity| match quantity {
-            Quantity::Vis => Some(&data.vis),
-            Quantity::Flags => data.flags.as_ref(),
-            Quantity::Weights => data.weights.as_ref(),
-            _ => None,
+        // The arrays of the file that have one value or more for each row, and what is wanted of their other axes.
+        let stored = |quantity: Quantity| {
+            let section = vec![span(selection.channels), span(selection.polarizations)];
+            match quantity {
+                Quantity::Vis => Some((&data.vis, section)),
+                Quantity::Flags => data.flags.as_ref().map(|flags| (flags, section)),
+                Quantity::Weights => data.weights.as_ref().map(|weights| (weights, section)),
+                Quantity::Uvw => data.uvw.as_ref().map(|uvw| (uvw, vec![Span::first(3)])),
+                Quantity::IntegrationTime => match &self.integration_time {
+                    IntegrationTime::Each(array) => Some((&**array, Vec::new())),
+                    _ => None,
+                },
+                _ => None,
+            }
         };
         let mut later: VecDeque<_> = outputs.iter().map(|(quantity, _)| *quantity).collect();
         for (quantity, out) in outputs {
             later.pop_front();
-            if gather::is_slow() {
-                let arrays = later.drain(..).filter_map(large);
-                arrays.for_each(|array| array.ask_rows(2, &rows, &section));
-            }
-            if let Some(array) = large(quantity) {
-                array.read_rows(2, &rows, &section, out, threads)?;
+            let mut read = || match stored(quantity) {
+                Some((array, section)) => array.read_rows(2, &rows, &section, &mut *out, threads),
+                None => Ok(()),
+            };
+            if slow::is_slow() && !later.is_empty() {
+                let next: Vec<_> = later.drain(..).filter_map(stored).collect();
+                let ask = || {
+                    next.iter()
+                        .for_each(|(array, section)| array.ask_rows(2, &rows, section))
+                };
+                meanwhile(ask, read)?;
+            } else {
+                read()?;
             }
             if quantity == Quantity::Flags {
                 out.iter_mut().for_each(|flag| *flag = u8::from(*flag != 0));
                 self.flag_missing(data, &rows, out, threads)?;
             }
             match quantity {
-                Quantity::Vis | Quantity::Flags | Quantity::Weights => {}
-                Quantity::Uvw => {
-                    let mut uvw = data.uvw.iter();
-                    uvw.try_for_each(|uvw| uvw.read_rows(2, &rows, &[Span::first(3)], out, threads))?;
-                }
+                Quantity::Vis | Quantity::Flags | Quantity::Weights | Quantity::Uvw => {}
                 Quantity::Time => each(&rows, out, |row| self.times[time(row)].to_ne_bytes()),
-                Quantity::IntegrationTime => match &self.integration_time {
-                    IntegrationTime::Each(array) => array.read_rows(2, &rows, &[], out, threads)?,
-                    IntegrationTime::Same(seconds) => each(&rows, out, |_| seconds.to_ne_bytes()),
-                    IntegrationTime::Unknown => {}
-                },
+                Quantity::IntegrationTime => {
+                    if let IntegrationTime::Same(seconds) = &self.integration_time {
+                        each(&rows, out, |_| seconds.to_ne_bytes());
+                    }
+                }
                 Quantity::Antenna1 => each(&rows, out, |row| self.antennas[0][baseline(row)].to_ne_bytes()),
                 Quantity::Antenna2 => each(&rows, out, |row| self.antennas[1][baseline(row)].to_ne_bytes()),
                 Quantity::Field => {

@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use bolide_base::slow::Timed;
 use bolide_base::{DType, Error, File, Result, Source};
 use casatable::Rows;
 
@@ -254,7 +255,7 @@ struct Parameter {
 }
 
 struct Groups {
-    file: File,
+    file: Timed<File>,
     start: u64,
     count: u64,
     /// Bytes of a group.
@@ -327,7 +328,7 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
-            file,
+            file: Timed(file),
         })
     }
 
@@ -392,7 +393,7 @@ impl Groups {
                 let count = together.min(n - done);
                 buffer.resize((count - 1) * self.size + length, 0);
                 let at = self.start + (first + done as u64) * self.size as u64 + bytes.start as u64;
-                gather::read(&self.file, &mut buffer, at)?;
+                self.file.read_at(&mut buffer, at)?;
                 for group in buffer.chunks(self.size) {
                     work(place, &group[..length])?;
                     place += 1;

@@ -179,7 +179,7 @@ pub fn fetch(file: &dyn Source, parts: &[Range<usize>], out: &mut [u8], threads:
         PART,
         threads,
         |i| file.prepare(places[i].clone()),
-        |(at, piece)| gather::read(file, piece, at),
+        |(at, piece)| file.read_at(piece, at),
     )
 }
 

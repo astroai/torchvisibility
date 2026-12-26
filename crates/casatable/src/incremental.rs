@@ -4,8 +4,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::slow::is_slow;
 use bolide_base::{Result, Source};
-use gather::{is_slow, scatter};
+use gather::scatter;
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -120,7 +121,7 @@ impl Incremental {
         let start = HEADER + number * self.bucket_bytes;
         // The index has checked that the file has this bucket.
         let mut bytes = vec![0; self.bucket_bytes as usize];
-        gather::read(&*self.source, &mut bytes, start)?;
+        self.source.read_at(&mut bytes, start)?;
         let mut io = AipsIo::new(&bytes, self.context.is_big);
         let place = io.u32()?;
         let is_long = place >> 28 != 0;

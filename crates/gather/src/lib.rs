@@ -3,22 +3,26 @@
 //! Somebody who knows a format says where its values are: [`Block`]s of a file that repeat at fixed distances, as they
 //! do in tiles and chunks. How they are read does not depend on the format, and is decided here.
 
-mod slow;
+use std::ops::Range;
+use std::thread;
 
 use bolide_base::file::check;
-use bolide_base::{Error, Result, Source};
+use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
+use bolide_base::{Error, Result, Source, pool};
 use smallvec::{SmallVec, smallvec};
-
-use slow::Ahead;
-pub use slow::{WINDOW, ask_each, each_part, expect_far, is_far, is_slow, read, read_range};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
 const LONGEST: u64 = 1 << 19;
+/// A longer piece becomes several, so that a slow disk can be asked for one after the other.
+const LONG: u64 = 1 << 23;
 /// Pieces of this length are read straight to where they belong.
 const DIRECT: u64 = 1 << 13;
 /// What is between two pieces is read as well when they are closer than this, because one more read takes as long as
 /// so many bytes.
 const GAP: u64 = 1 << 14;
+/// A slow disk is asked for pieces together that are closer than this, until they are so long.
+const FAR_GAP: u64 = 1 << 18;
+const QUESTION: u64 = 1 << 18;
 /// So many blocks are looked at together, or more if that gives a slow disk enough to do.
 const MOST_BLOCKS: usize = 1 << 12;
 const MOST_SLOW_BLOCKS: usize = 1 << 15;
@@ -131,11 +135,12 @@ impl<'a> Gather<'a> {
         if block.run == 0 || block.repeats.iter().any(|repeat| repeat.count == 0) {
             return Ok(());
         }
-        if let Some((_, end, last)) = self.blocks.last_mut() {
+        if let Some((start, end, last)) = self.blocks.last_mut() {
             // The next tile often goes on where the last one ended.
             let is_next = last.repeats.is_empty() && block.repeats.is_empty() && last.to + last.run == block.to;
             if let Encoding::Plain { size, .. } = self.encoding
                 && is_next
+                && *end - *start < LONG
                 && *end == block.base + block.from * size as u64
             {
                 last.run += block.run;
@@ -165,9 +170,13 @@ impl<'a> Gather<'a> {
                 }
                 return Ok(());
             }
-        } else if self.encoding == Encoding::Bits && end - start > LONGEST {
+        }
+        let most = match self.encoding {
+            Encoding::Plain { size, .. } => (LONG as usize / size.max(1)).max(1),
             // Without the last byte, because the first and the last one can be shared with other runs.
-            let most = (LONGEST as usize - 1) * 8;
+            Encoding::Bits => (LONGEST as usize - 1) * 8,
+        };
+        if block.repeats.is_empty() && block.run > most {
             for first in (0..block.run).step_by(most) {
                 let run = most.min(block.run - first);
                 self.add(Block::run(block.base, block.from + first as u64, block.to + first, run))?;
@@ -192,14 +201,30 @@ impl<'a> Gather<'a> {
         if !blocks.is_sorted_by_key(|block| block.0) {
             blocks.sort_by_key(|block| block.0);
         }
-        let mut ahead = Ahead::new(self.source, &blocks, |&(start, end, _)| start..end);
+        let questions = questions(&blocks);
         let Some(out) = self.out.as_deref_mut() else {
-            ahead.fill();
+            let mut together = Together::new(|range| self.source.prepare(range));
+            let mut left = WINDOW;
+            for (_, range) in &questions {
+                together.add(range.clone());
+                left = left.saturating_sub(range.end - range.start);
+                if left == 0 {
+                    break;
+                }
+            }
+            together.finish();
             return Ok(());
         };
-        let mut i = 0;
+        let bytes = questions.iter().map(|(_, range)| range.end - range.start).sum();
+        let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
+        let soon = Soon::of_copies(self.source, questions.len(), bytes, &ranges);
+        let (mut i, mut question) = (0, 0);
         while let Some(&(start, mut end, ref first)) = blocks.get(i) {
             check(&(start..end), self.source.size())?;
+            while questions.get(question + 1).is_some_and(|next| next.0 <= i) {
+                question += 1;
+            }
+            soon.ask(question);
             if let Encoding::Plain { size, swapped } = self.encoding
                 && first.repeats.is_empty()
                 && end - start >= DIRECT
@@ -207,8 +232,7 @@ impl<'a> Gather<'a> {
                 let to = first.to * size..(first.to + first.run) * size;
                 let (out, mut at) = (out.get_mut(to).ok_or_else(outside)?, start);
                 for part in out.chunks_mut(LONGEST as usize) {
-                    ahead.ask((i, at), part.len() as u64);
-                    read(self.source, part, at)?;
+                    self.source.read_at(part, at)?;
                     swap(part, swapped);
                     at += part.len() as u64;
                 }
@@ -229,8 +253,7 @@ impl<'a> Gather<'a> {
                 self.scratch.resize(length, 0);
             }
             let bytes = &mut self.scratch[..length];
-            ahead.ask((i, start), end - start);
-            read(self.source, bytes, start)?;
+            self.source.read_at(bytes, start)?;
             for (_, _, block) in &blocks[i..i + n] {
                 scatter(bytes, start, block, self.encoding, out)?;
             }
@@ -240,6 +263,52 @@ impl<'a> Gather<'a> {
         self.blocks = blocks;
         Ok(())
     }
+}
+
+/// What a slow disk is asked for, and which block is the first one of each question. Blocks can be a few bytes long, and
+/// one question for each of them would be too many.
+fn questions(blocks: &[(u64, u64, Block)]) -> SmallVec<[(usize, Range<u64>); 2]> {
+    let mut questions: SmallVec<[(usize, Range<u64>); 2]> = SmallVec::new();
+    for (i, &(start, end, _)) in blocks.iter().enumerate() {
+        let mut from = start;
+        if let Some((_, last)) = questions.last_mut() {
+            if last.end - last.start < QUESTION && start <= last.end.saturating_add(FAR_GAP) {
+                last.end = last.end.max(end);
+                continue;
+            }
+            // Short gaps are read as well.
+            if start <= last.end.saturating_add(GAP) {
+                from = start.min(last.end);
+            }
+        }
+        questions.push((i, from..end));
+    }
+    questions
+}
+
+/// Calls `read` with each part, on several threads and in order. While reads are slow, `ask` gets the numbers of parts
+/// that come soon, and gives the system a hint. Every part is about so many bytes of a file.
+pub fn each_part<T: Send>(
+    parts: Vec<T>,
+    bytes: usize,
+    threads: usize,
+    ask: impl Fn(usize) + Sync,
+    read: impl Fn(T) -> Result<()> + Sync,
+) -> Result<()> {
+    let soon = Soon::of_each(parts.len(), (parts.len() as u64).saturating_mul(bytes as u64), &ask);
+    pool::run_each(parts.into_iter().enumerate().collect(), threads, |(i, part)| {
+        soon.ask(i);
+        read(part)
+    })
+}
+
+/// Runs `work` while another thread asks for files that are needed soon. On some storage that takes as long as to read
+/// them, even with many questions at once. Without another thread, nobody asks.
+pub fn meanwhile<T>(ask: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
+    thread::scope(|scope| {
+        let _ = thread::Builder::new().spawn_scoped(scope, ask);
+        work()
+    })
 }
 
 fn outside() -> Error {
@@ -403,6 +472,10 @@ pub fn unpack_bits(bytes: &[u8], first: u32, out: &mut [u8]) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use bolide_base::slow::expect_very_slow;
+
     use super::*;
 
     struct Memory(Vec<u8>);
@@ -427,6 +500,54 @@ mod tests {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             (self.0 >> 33) as usize % n
+        }
+    }
+
+    /// A long file that nobody reads before it was asked for the same bytes.
+    #[derive(Default)]
+    struct Far(Mutex<Vec<Range<u64>>>);
+
+    impl Source for Far {
+        fn size(&self) -> u64 {
+            1 << 40
+        }
+        fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+            let (asked, end) = (self.0.lock().unwrap(), at + out.len() as u64);
+            let is_known = |at: u64| asked.iter().any(|range| range.contains(&at));
+            // Where one question ends, the next one goes on.
+            let ends = asked
+                .iter()
+                .map(|range| range.end)
+                .filter(|at| (at + 1..end).contains(at));
+            assert!(
+                is_known(at) && is_known(end - 1) && ends.into_iter().all(is_known),
+                "{at}..{end}"
+            );
+            Ok(())
+        }
+        fn prepare(&self, range: Range<u64>) {
+            self.0.lock().unwrap().push(range);
+        }
+    }
+
+    #[test]
+    fn a_slow_disk_is_asked_first_and_with_few_questions() {
+        let encoding = Encoding::Plain { size: 1, swapped: None };
+        // How many pieces, how long and how far apart they are, and how many questions that makes at most.
+        for (count, run, step, most) in [
+            (20_000, 500, 2300, 20),
+            (5000, 100, 15_000, 20),
+            (300, 100_000, 110_000, 20),
+            (100, 700_000, 1 << 20, 100),
+            (1, 50_000_000, 0, 10),
+        ] {
+            expect_very_slow();
+            let (file, mut out) = (Far::default(), vec![0; count * run]);
+            let mut gather = Gather::new(&file, encoding, Some(&mut out));
+            (0..count).for_each(|i| gather.add(Block::run(0, (i * step) as u64, i * run, run)).unwrap());
+            gather.finish().unwrap();
+            let n = file.0.lock().unwrap().len();
+            assert!(n <= most, "{n} questions for {count} pieces");
         }
     }
 
@@ -456,7 +577,7 @@ mod tests {
             let encoding = encodings[random.below(encodings.len())];
             // Asking for bytes changes nothing about them.
             if round % 2 == 0 {
-                expect_far();
+                expect_very_slow();
             }
             let values = bytes.len() * if encoding == Encoding::Bits { 8 } else { 1 } / encoding.size();
             let (mut wanted, mut to) = (Vec::new(), 0);

@@ -3,12 +3,16 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bolide_base::{DType, Element, Result, Source};
-use gather::{Block, Encoding, Gather, WINDOW, each_part, is_slow};
+use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
+use bolide_base::{DType, Element, Result, Source, pool};
+use gather::{Block, Encoding, Gather, each_part, meanwhile};
 
 use crate::codec::{Codec, Desk, PART, Stored, fetch};
 use crate::error::{argument, damaged, unsupported};
 use crate::{Array, Kind};
+
+/// With more tasks than this for each thread, it is worth to find out first how slow the files are.
+const MANY: usize = 4;
 
 /// `count` places along an axis, from `start` on, and `step` apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,16 +171,12 @@ impl Array {
             section,
             size,
         };
-        let chunk_bytes = self.chunks.iter().product::<usize>() * size;
-        let mut left = (WINDOW as usize / chunk_bytes.max(1)).clamp(1, 512);
-        let mut last = None;
-        for &row in rows {
-            let chunk = Some(read.place(row).0);
-            if chunk != last && left > 0 {
-                read.ask(&read.unfold(read.place(row).0), section);
-                (last, left) = (chunk, left - 1);
-            }
-        }
+        let mut places: Vec<_> = rows.iter().map(|&row| read.place(row).0).collect();
+        places.dedup();
+        let files = places
+            .iter()
+            .flat_map(|&place| read.files(&read.unfold(place), section));
+        read.ask(&files.take(read.window()).collect::<Vec<_>>());
     }
 }
 
@@ -212,17 +212,43 @@ impl Read<'_> {
         if tasks.len() < threads && self.array.codec == Codec::Blosc {
             return tasks.into_iter().try_for_each(|task| self.run(task, threads));
         }
-        let places: Vec<_> = tasks
-            .iter()
-            .map(|task| (task.place.clone(), task.range.clone()))
-            .collect();
-        each_part(
-            tasks,
-            self.array.chunks.iter().product::<usize>() * self.size,
-            threads,
-            |i| self.ask(&places[i].0, &self.section_of(&places[i].1)),
-            |task| self.run(task, 1),
-        )
+        // Every task reads as many files as the others, apart from those at the end.
+        let each = self.files(&tasks[0].place, &self.section_of(&tasks[0].range)).len();
+        let (mut tasks, mut is_first) = (tasks.into_iter(), true);
+        while tasks.len() > 0 {
+            // The threads that decode chunks are too few to wait until all files are open, if those are far away. Then
+            // many others go ahead of them. Whether files are far away is known after a few.
+            let is_far = may_be_very_slow();
+            let count = match is_first {
+                _ if is_far => self.window().div_ceil(each),
+                true if tasks.len() > MANY * threads => threads,
+                _ => tasks.len(),
+            };
+            is_first = false;
+            let some: Vec<_> = tasks.by_ref().take(count).collect();
+            let places: Vec<_> = some
+                .iter()
+                .map(|task| (task.place.clone(), task.range.clone()))
+                .collect();
+            let files = |(place, range): &(Vec<usize>, Range<usize>)| self.files(place, &self.section_of(range));
+            if is_far {
+                let ask = || self.ask(&places.iter().flat_map(files).collect::<Vec<_>>());
+                meanwhile(ask, || pool::run_each(some, threads, |task| self.run(task, 1)))?;
+            } else {
+                let ask = |i: usize| self.ask(&files(&places[i]));
+                each_part(some, each * self.chunk_bytes(), threads, ask, |task| self.run(task, 1))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        self.array.chunks.iter().product::<usize>() * self.size
+    }
+
+    /// Nobody asks for more chunks than this before the first of them is read.
+    fn window(&self) -> usize {
+        (WINDOW as usize / self.chunk_bytes().max(1)).clamp(1, 4096)
     }
 
     /// The section with only this range of its first axis.
@@ -235,13 +261,21 @@ impl Read<'_> {
         section
     }
 
-    /// Ask the system for the chunks that the section needs at this place of the rows. If that fails, so will reading.
-    fn ask(&self, place: &[usize], section: &[Span]) {
-        for trailing in chunks_of(section, &self.array.chunks[self.axes..]) {
-            if let Ok(Some(file)) = self.array.chunk(&[place, &trailing].concat(), usize::MAX) {
+    /// The chunks that a section needs at this place of the rows. Each is a file.
+    fn files(&self, place: &[usize], section: &[Span]) -> Vec<Vec<usize>> {
+        let trailing = chunks_of(section, &self.array.chunks[self.axes..]).into_iter();
+        trailing.map(|trailing| [place, &trailing].concat()).collect()
+    }
+
+    /// Ask the system for these chunks. If that fails, so will reading.
+    fn ask(&self, files: &[Vec<usize>]) {
+        let asked = wait_for_all(files.len(), |i| {
+            if let Some(file) = self.array.chunk(&files[i], usize::MAX)? {
                 file.prepare(0..file.size().min(WINDOW));
             }
-        }
+            Ok(())
+        });
+        drop(asked);
     }
 
     /// The chunk that has a row, and which row of that chunk it is. Both are counted as if the axes of the rows were one.

@@ -1,8 +1,10 @@
 //! Groups: folders of arrays and other groups, with attributes.
 
 use std::collections::BTreeMap;
+use std::fs::DirEntry;
 use std::path::{Component, Path, PathBuf};
 
+use bolide_base::slow::{Timed, is_slow};
 use bolide_base::{Error, File, Result, Source};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -95,10 +97,30 @@ impl Group {
         open().map_err(|error| error.at(path.display()))
     }
 
+    /// If reads are slow at the moment, ask the system for the description of something in this group.
+    pub fn ask(&self, name: &str) {
+        let (true, Ok(path)) = (is_slow(), self.inside(name)) else {
+            return;
+        };
+        for names in [&["zarr.json"][..], &[".zarray", ".zattrs", ".zgroup"]] {
+            let files = names
+                .iter()
+                .filter_map(|name| File::open(path.join(name)).map(Timed).ok());
+            if files.map(|file| file.prepare(0..file.size().min(LONGEST))).count() > 0 {
+                return;
+            }
+        }
+    }
+
     /// The names of all folders in this one, in the order of the alphabet.
     pub fn names(&self) -> Result<Vec<String>> {
         let entries = std::fs::read_dir(&self.path).map_err(|error| Error::io(&self.path, &error))?;
-        let folders = entries.flatten().filter(|entry| entry.path().is_dir());
+        // Another question about each entry is only needed for links.
+        let is_folder = |entry: &DirEntry| match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry.path().is_dir(),
+        };
+        let folders = entries.flatten().filter(is_folder);
         let mut names: Vec<_> = folders
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
@@ -135,14 +157,14 @@ fn json(path: &Path) -> Result<Option<Value>> {
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
-        Ok(file) => file,
+        Ok(file) => Timed(file),
         Err(Error::Missing(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
     if file.size() > LONGEST {
         return Err(damaged!("{}: this file is too long", path.display()));
     }
-    gather::read_range(&file, 0..file.size()).map(Some)
+    file.read_range(0..file.size()).map(Some)
 }
 
 fn map(value: Option<Value>) -> Map {

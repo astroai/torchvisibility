@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Element, Result, pool};
+use bolide_base::{Array, DType, Element, Result, pool, slow};
 
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
@@ -424,9 +424,9 @@ impl Column {
     /// If reads are slow at the moment, ask the system to get this ready, or the first part of it.
     pub fn ask(&self, rows: &Rows, section: &Section) {
         let Ok(dtype) = self.dtype() else { return };
-        if gather::is_slow() && !rows.is_empty() && rows.check(self.table.rows()).is_ok() {
+        if slow::is_slow() && !rows.is_empty() && rows.check(self.table.rows()).is_ok() {
             let row_bytes = section.len().saturating_mul(dtype.size()).max(1);
-            let most = (gather::WINDOW as usize / row_bytes).clamp(1, rows.len());
+            let most = (slow::WINDOW as usize / row_bytes).clamp(1, rows.len());
             // What fails here fails again when somebody reads it.
             drop(self.read_part(&rows.part(0..most), section, None));
         }

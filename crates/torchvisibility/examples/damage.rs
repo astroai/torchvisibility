@@ -73,7 +73,7 @@ fn main() -> io::Result<()> {
         // When the process dies, this is how to find out why.
         fs::write(folder.join("seed"), format!("{seed} {}", file.display()))?;
         if random.below(2) == 0 {
-            gather::expect_far();
+            bolide_base::slow::expect_very_slow();
         }
         let (known, began) = (count(), Instant::now());
         let is_open = catch_unwind(AssertUnwindSafe(|| read(&copies[i], &mut random)));
