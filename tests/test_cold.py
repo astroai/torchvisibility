@@ -1,4 +1,4 @@
-"""From a quick disk, large parts of files that are not in memory come in another way. They have to be the same."""
+"""Files that are not in memory can come in other ways, as the disk and the memory decide. The numbers are the same."""
 
 import os
 

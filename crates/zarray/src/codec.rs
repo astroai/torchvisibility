@@ -194,7 +194,7 @@ impl Blocks {
         let mut blocks = blocks;
         blocks.sort_unstable_by_key(|(i, _)| self.ranges[*i].start);
         let ranges = blocks.iter().map(|(i, _)| self.ranges[*i].clone()).collect::<Vec<_>>();
-        let direct = Direct::for_decoders(0..file.size());
+        let direct = Direct::new(0..file.size());
         if let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone())) {
             let jobs = blocks
                 .into_iter()
@@ -225,7 +225,7 @@ impl Blocks {
 /// Read a whole file into `out`.
 pub fn fetch(file: &Disk, out: &mut [u8], threads: usize) -> Result<()> {
     let whole = 0..out.len() as u64;
-    if let Some(way) = Direct::for_decoders(whole.clone()).way(file.file().file(), &[whole]) {
+    if let Some(way) = Direct::new(whole.clone()).way(file.file().file(), &[whole]) {
         return way.read_into(0, out, threads, |_| {});
     }
     let end = out.len() as u64;

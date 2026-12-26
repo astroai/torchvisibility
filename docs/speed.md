@@ -55,25 +55,27 @@ as long as without them.
 
 ## Files on a quick disk
 
-Bytes from a disk usually go to the page cache of the system first, and from there to the result. A disk that gives
-several gigabytes in a second is quicker than that. When it is, and much of a file is wanted that is not in memory, the
-bytes go past the page cache. Seconds from opening to the end on a disk of a node of CANFAR that gives 5.7 GB/s, with
-nothing in memory (`benchmarks/cold.py`, the median of 5 turns):
+Seconds from opening to the end on a disk of a node of CANFAR that gives up to 5.7 GB/s, with nothing in memory
+(`benchmarks/cold.py`, the median of 5 turns):
 
 | question | torchvisibility | casacore | arcae | xradio |
 | --- | --- | --- | --- | --- |
-| Antennae, 200 MB, everything, 1 thread | 0.113 | 0.293 | 0.321 | |
-| everything, 4 threads | 0.050 | | 0.203 | |
-| visibilities of an eighth of the channels, 1 thread | 0.042 | 0.262 | 0.158 | |
-| visibilities of 1000 random rows, 1 thread | 0.032 | 0.116 | 0.143 | |
-| twelve times Antennae, 2.4 GB, everything, 1 thread | 1.4 | 3.1 | 4.2 | |
-| everything, 4 threads | 0.67 | | 1.9 | |
-| an eighth of the channels, 1 thread | 0.16 | 1.4 | 0.92 | |
-| 1000 random rows, 1 thread | 0.066 | 0.97 | 1.1 | |
-| Antennae in version 4, everything, 4 threads | 0.099 | | | 1.2 |
-| visibilities of an eighth of the channels, 4 threads | 0.079 | | | 0.84 |
-| visibilities of 1000 random rows, 4 threads | 0.021 | | | 0.66 |
-| UVFITS of MWA a hundred times, 310 MB, everything, 1 thread | 0.17 | | | |
+| Antennae, 200 MB, everything, 1 thread | 0.15 | 0.21 | 0.34 | |
+| everything, 4 threads | 0.086 | | 0.23 | |
+| visibilities of an eighth of the channels, 1 thread | 0.11 | 0.22 | 0.15 | |
+| visibilities of 1000 random rows, 1 thread | 0.032 | 0.11 | 0.14 | |
+| twelve times Antennae, 2.4 GB, everything, 1 thread | 2.1 | 3.1 | 4.2 | |
+| everything, 4 threads | 1.0 | | 1.9 | |
+| an eighth of the channels, 1 thread | 0.27 | 1.5 | 0.93 | |
+| 1000 random rows, 1 thread | 0.067 | 1.0 | 1.0 | |
+| Antennae in version 4, everything, 4 threads | 0.14 | | | 1.3 |
+| visibilities of an eighth of the channels, 4 threads | 0.10 | | | 0.94 |
+| visibilities of 1000 random rows, 4 threads | 0.021 | | | 0.69 |
+| UVFITS of MWA a hundred times, 310 MB, everything, 1 thread | 0.24 | | | |
+
+What was read once is in memory for the next time, also for other processes. Only what would not fit there goes straight
+from the disk to the result, for example in a training with more files than the memory can hold. When one thread read
+large parts of these files in that way, it took 13 to 62% less time than through the memory of the system.
 
 ## Files on shared storage
 
