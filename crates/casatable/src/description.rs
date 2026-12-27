@@ -85,18 +85,27 @@ impl TableFile {
     }
 }
 
-/// The number of rows when somebody last wrote. `table.dat` can be older, if that program still has the table open.
-pub(crate) fn rows_in_lock(lock: &[u8]) -> Option<u64> {
-    // In front of it is a list of processes that wait.
+/// The number of rows when somebody last wrote, if `table.lock` tells it. `table.dat` can be older, and even say that
+/// there are none, if that program did not close the table.
+pub(crate) fn rows_in_lock(lock: &[u8]) -> Result<Option<u64>> {
+    // In front of it is a list of processes that wait. Before anybody has written, there is nothing else.
     const INFO: usize = 260;
-    let length = u32::from_be_bytes(lock.get(INFO..INFO + 4)?.try_into().ok()?) as usize;
-    let mut io = AipsIo::new(lock.get(INFO + 4..)?.get(..length)?, true);
-    let rows = match io.start("sync").ok()?.version {
-        1 => io.u32().ok()?.into(),
-        2 => io.u64().ok()?,
-        _ => return None,
+    if lock.is_empty() || lock.len() == INFO {
+        return Ok(None);
+    }
+    let cut = || damaged!("table.lock is cut off, which says how many rows there are");
+    let (length, info) = lock.get(INFO..).and_then(<[u8]>::split_first_chunk).ok_or_else(cut)?;
+    let info = info.get(..u32::from_be_bytes(*length) as usize).ok_or_else(cut)?;
+    if info.is_empty() {
+        return Ok(None);
+    }
+    let mut io = AipsIo::new(info, true);
+    let rows = match io.start("sync")?.version {
+        1 => io.u32()?.into(),
+        2 => io.u64()?,
+        version => return Err(unsupported!("table.lock has the version {version}")),
     };
-    (rows > 0).then_some(rows)
+    Ok((rows > 0).then_some(rows))
 }
 
 fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain> {

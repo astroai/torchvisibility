@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use bolide_base::direct::Direct;
 use bolide_base::{Result, Source, pool};
-use gather::{Disk, each_part, in_order};
+use gather::{Disk, Origin, each_part, in_order};
 use serde_json::Value;
 use torchhdf5_codecs::{Buffer, Decoder};
 
@@ -196,12 +196,12 @@ impl Blocks {
         let ranges = blocks.iter().map(|(i, _)| self.ranges[*i].clone()).collect::<Vec<_>>();
         let direct = Direct::new(0..file.size());
         if let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone())) {
-            let jobs = blocks
-                .into_iter()
-                .zip(ranges)
-                .map(|((_, out), range)| (out, vec![range]));
-            return way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
-                Desk::with(|desk| desk.decoder.blosc_block(&self.head, loaded[0].bytes(), out))
+            return file.steady(&mut || {
+                let jobs = blocks.iter_mut().zip(&ranges);
+                let jobs = jobs.map(|((_, out), range)| (&mut **out, vec![range.clone()]));
+                way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
+                    Desk::with(|desk| desk.decoder.blosc_block(&self.head, loaded[0].bytes(), out))
+                })
             });
         }
         // What a thread reads is in its cache when it unpacks it.
@@ -226,7 +226,7 @@ impl Blocks {
 pub fn fetch(file: &Disk, out: &mut [u8], threads: usize) -> Result<()> {
     let whole = 0..out.len() as u64;
     if let Some(way) = Direct::new(whole.clone()).way_into(file.file().file(), &whole) {
-        return way.read_into(0, out, threads, |_| {});
+        return file.steady(&mut || way.read_into(0, out, threads, |_| {}));
     }
     let end = out.len() as u64;
     let range = |i: usize| (i * PART) as u64..end.min(((i + 1) * PART) as u64);

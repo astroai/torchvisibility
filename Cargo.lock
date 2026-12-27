@@ -366,7 +366,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=ef5b053da12e13b7500889ca4bc3080552b3968b#ef5b053da12e13b7500889ca4bc3080552b3968b"
+source = "git+https://github.com/astroai/torchhdf5?rev=b50fe2effedc01c4667bf70604c3c10fc9f4b8aa#b50fe2effedc01c4667bf70604c3c10fc9f4b8aa"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -376,7 +376,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=ef5b053da12e13b7500889ca4bc3080552b3968b#ef5b053da12e13b7500889ca4bc3080552b3968b"
+source = "git+https://github.com/astroai/torchhdf5?rev=b50fe2effedc01c4667bf70604c3c10fc9f4b8aa#b50fe2effedc01c4667bf70604c3c10fc9f4b8aa"
 dependencies = [
  "bolide-base",
  "bolide-pack",

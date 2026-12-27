@@ -9,10 +9,10 @@ use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
-use bolide_base::direct::{Direct, LEAST, Loaded};
-use bolide_base::slow::Timed;
-use bolide_base::{DType, Error, File, Result, Source};
+use bolide_base::direct::{LEAST, Loaded};
+use bolide_base::{DType, Error, Result, Source};
 use casatable::Rows;
+use gather::{Disk, Origin};
 
 use crate::error::{damaged, unsupported};
 use crate::fits::{Hdu, Table};
@@ -31,11 +31,11 @@ const GAP: usize = 1 << 14;
 const PART: usize = 1 << 21;
 
 pub fn open(path: &Path) -> Result<Observation> {
-    let file = File::open(path)?;
+    let file = Disk::open(path)?;
     read(path, file).map_err(|error| error.at(path.display()))
 }
 
-fn read(path: &Path, file: File) -> Result<Observation> {
+fn read(path: &Path, file: Disk) -> Result<Observation> {
     let mut hdus = Hdu::all(&file)?.into_iter();
     let main = hdus.next().filter(|main| main.is_groups().unwrap_or(false));
     let main = main.ok_or_else(|| unsupported!("this FITS file has no random groups, so it is no UVFITS"))?;
@@ -257,8 +257,7 @@ struct Parameter {
 }
 
 struct Groups {
-    file: Timed<File>,
-    direct: Direct,
+    file: Disk,
     start: u64,
     count: u64,
     /// Bytes of a group.
@@ -270,7 +269,7 @@ struct Groups {
 }
 
 impl Groups {
-    fn new(file: File, main: &Hdu) -> Result<Groups> {
+    fn new(file: Disk, main: &Hdu) -> Result<Groups> {
         if main.number("BITPIX")? != Some(-32.0) {
             return Err(unsupported!(
                 "the visibilities are not written as numbers of 32 bits with a decimal point"
@@ -331,8 +330,7 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
-            direct: Direct::new(main.data.clone()),
-            file: Timed(file),
+            file,
         })
     }
 
@@ -361,17 +359,20 @@ impl Groups {
     /// The rows in which a parameter has this value.
     fn rows_where(&self, name: &str, wanted: f64) -> Result<Rows<'static>> {
         let mut rows = Vec::new();
-        self.visit(
-            &Rows::Range(0..self.count),
-            0..self.parameters.len() * NUMBER,
-            &mut [].iter(),
-            |row, group| {
-                if self.value(group, name) == wanted {
-                    rows.push(row as u64);
-                }
-                Ok(())
-            },
-        )?;
+        self.file.steady(&mut || {
+            rows.clear();
+            self.visit(
+                &Rows::Range(0..self.count),
+                0..self.parameters.len() * NUMBER,
+                &mut [].iter(),
+                |row, group| {
+                    if self.value(group, name) == wanted {
+                        rows.push(row as u64);
+                    }
+                    Ok(())
+                },
+            )
+        })?;
         Ok(Rows::List(rows.into()))
     }
 
@@ -401,7 +402,7 @@ impl Groups {
     }
 
     /// Call `work` for every row, with its place in `rows` and with these bytes of its group. They come from the first
-    /// ones that are `loaded`, or else from the file.
+    /// ones that are `loaded`, or else from the file, which has to be [`steady`](Origin::steady).
     fn visit(
         &self,
         rows: &Rows,
@@ -415,7 +416,7 @@ impl Groups {
                 Some(loaded) => loaded.bytes(),
                 None => {
                     buffer.resize((range.end - range.start) as usize, 0);
-                    self.file.read_at(&mut buffer, range.start)?;
+                    self.file.read_once(&mut buffer, range.start)?;
                     &buffer
                 }
             };
@@ -484,15 +485,13 @@ impl Reader for Band {
                 reads.flat_map(|bytes| groups.reads(&rows, bytes.clone())).collect()
             });
             let ranges: Vec<Vec<_>> = ranges.collect();
-            if let Some(way) = groups
-                .direct
-                .way(groups.file.0.file(), &gather::in_order(ranges.concat()))
-            {
-                return way.read_each(
-                    parts.into_iter().zip(ranges).collect(),
-                    threads,
-                    |(part, outs): (Range<usize>, _), loaded| self.read_part(&rows.part(part), &places, outs, &loaded),
-                );
+            if let Some(way) = groups.file.way(&gather::in_order(ranges.concat())) {
+                return groups.file.steady(&mut || {
+                    let jobs = parts.iter_mut().zip(ranges.iter().cloned());
+                    way.read_each(jobs.collect(), threads, |(part, outs), loaded| {
+                        self.read_part(&rows.part(part.clone()), &places, outs, &loaded)
+                    })
+                });
             }
         }
         gather::each_part(
@@ -500,7 +499,12 @@ impl Reader for Band {
             step * groups.size,
             threads,
             |i| groups.ask(&rows.part(numbers[i].clone())),
-            |(part, outs)| self.read_part(&rows.part(part), &places, outs, &[]),
+            |(part, mut outs)| {
+                let rows = rows.part(part);
+                groups
+                    .file
+                    .steady(&mut || self.read_part(&rows, &places, &mut outs, &[]))
+            },
         )
     }
 }
@@ -574,9 +578,9 @@ impl Band {
     }
 
     /// Read some rows, whose bytes may be `loaded` already.
-    fn read_part(&self, rows: &Rows, places: &Places, outs: Vec<Output>, loaded: &[Loaded]) -> Result<()> {
-        let (parameters, visibilities) = self.wanted(&outs, places);
-        let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.into_iter().partition(is_spectral);
+    fn read_part(&self, rows: &Rows, places: &Places, outs: &mut [Output], loaded: &[Loaded]) -> Result<()> {
+        let (parameters, visibilities) = self.wanted(outs, places);
+        let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.iter_mut().partition(|out| is_spectral(out));
         let (groups, mut loaded) = (&self.common.groups, loaded.iter());
         if !parameters.is_empty() {
             let has_both = parameters.end > places.start;
@@ -598,7 +602,7 @@ impl Band {
     }
 
     /// Everything about a row that is in the parameters of its group.
-    fn parameters(&self, row: usize, group: &[u8], outs: &mut [Output]) -> Result<()> {
+    fn parameters(&self, row: usize, group: &[u8], outs: &mut [&mut Output]) -> Result<()> {
         let groups = &self.common.groups;
         for (quantity, row_bytes, out) in outs {
             let out = &mut out[row * *row_bytes..][..*row_bytes];
@@ -671,7 +675,7 @@ impl Groups {
 }
 
 /// The visibilities of a row, their flags and their weights. Nobody should use one whose weight is not positive.
-fn visibilities_of(row: usize, bytes: &[u8], places: &Places, outs: &mut [Output]) {
+fn visibilities_of(row: usize, bytes: &[u8], places: &Places, outs: &mut [&mut Output]) {
     let weight = |triple: &[u8; TRIPLE]| f32::from_be_bytes([triple[8], triple[9], triple[10], triple[11]]);
     for (quantity, row_bytes, out) in outs {
         let out = &mut out[row * *row_bytes..][..*row_bytes];

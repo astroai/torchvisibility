@@ -261,66 +261,8 @@ impl<'a> Gather<'a> {
                 return Ok(());
             }
         };
-        let questions = questions(&blocks);
-        let bytes = questions.iter().map(|(_, range)| range.end - range.start).sum();
-        let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
-        let span = blocks.first().zip(blocks.last()).map(|(first, last)| first.0..last.1);
-        let span = span.filter(|span| span.end - span.start >= SHOWN && !is_slow());
-        let look = span.and_then(|span| self.source.look(span));
-        let soon = Soon::of_copies(&**self.source, questions.len(), bytes, &ranges);
-        let (mut i, mut question) = (0, 0);
-        while let Some(&(start, end, ref first)) = blocks.get(i) {
-            check(&(start..end), self.source.size())?;
-            while questions.get(question + 1).is_some_and(|next| next.0 <= i) {
-                question += 1;
-            }
-            soon.ask(question);
-            if let Encoding::Plain { size, swapped } = self.encoding
-                && first.repeats.is_empty()
-                && end - start >= DIRECT
-            {
-                let to = first.to * size..(first.to + first.run) * size;
-                let (out, mut at) = (out.get_mut(to).ok_or_else(outside)?, start);
-                if let (true, Some(look)) = (is_past, &look) {
-                    copy_past(&look.bytes()[start as usize..end as usize], swapped, out);
-                    i += 1;
-                    continue;
-                }
-                for part in out.chunks_mut(LONGEST as usize) {
-                    self.source.read_at(part, at)?;
-                    swap(part, swapped);
-                    at += part.len() as u64;
-                }
-                i += 1;
-                continue;
-            }
-            let (mut n, mut range) = (1, start..end);
-            for (next, next_end, _) in &blocks[i + 1..] {
-                if !is_close(&range, *next, *next_end) {
-                    break;
-                }
-                range.end = range.end.max(*next_end);
-                n += 1;
-            }
-            let length = check(&range, self.source.size())?;
-            let bytes = match &look {
-                Some(look) if length as u64 >= SHOWN => &look.bytes()[start as usize..range.end as usize],
-                _ => {
-                    if self.scratch.len() < length {
-                        self.scratch.resize(length, 0);
-                    }
-                    self.source.read_at(&mut self.scratch[..length], start)?;
-                    &self.scratch[..length]
-                }
-            };
-            for (_, _, block) in &blocks[i..i + n] {
-                scatter(bytes, start, block, self.encoding, out)?;
-            }
-            i += n;
-        }
-        if let Some(look) = look {
-            look.check()?;
-        }
+        let (source, encoding, scratch) = (self.source, self.encoding, &mut self.scratch);
+        source.steady(&mut || read(&**source, encoding, &blocks, out, is_past, scratch))?;
         blocks.clear();
         self.blocks = blocks;
         Ok(())
@@ -338,6 +280,78 @@ impl<'a> Gather<'a> {
         }
         together.finish();
     }
+}
+
+/// Read blocks, which are in order, into `out`.
+fn read(
+    source: &dyn Origin,
+    encoding: Encoding,
+    blocks: &[Placed],
+    out: &mut [u8],
+    is_past: bool,
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    let questions = questions(blocks);
+    let bytes = questions.iter().map(|(_, range)| range.end - range.start).sum();
+    let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
+    let span = blocks.first().zip(blocks.last()).map(|(first, last)| first.0..last.1);
+    let span = span.filter(|span| span.end - span.start >= SHOWN && !is_slow());
+    let look = span.and_then(|span| source.look(span));
+    let soon = Soon::of_copies(source, questions.len(), bytes, &ranges);
+    let (mut i, mut question) = (0, 0);
+    while let Some(&(start, end, ref first)) = blocks.get(i) {
+        check(&(start..end), source.size())?;
+        while questions.get(question + 1).is_some_and(|next| next.0 <= i) {
+            question += 1;
+        }
+        soon.ask(question);
+        if let Encoding::Plain { size, swapped } = encoding
+            && first.repeats.is_empty()
+            && end - start >= DIRECT
+        {
+            let to = first.to * size..(first.to + first.run) * size;
+            let (out, mut at) = (out.get_mut(to).ok_or_else(outside)?, start);
+            if let (true, Some(look)) = (is_past, &look) {
+                copy_past(&look.bytes()[start as usize..end as usize], swapped, out);
+                i += 1;
+                continue;
+            }
+            for part in out.chunks_mut(LONGEST as usize) {
+                source.read_once(part, at)?;
+                swap(part, swapped);
+                at += part.len() as u64;
+            }
+            i += 1;
+            continue;
+        }
+        let (mut n, mut range) = (1, start..end);
+        for (next, next_end, _) in &blocks[i + 1..] {
+            if !is_close(&range, *next, *next_end) {
+                break;
+            }
+            range.end = range.end.max(*next_end);
+            n += 1;
+        }
+        let length = check(&range, source.size())?;
+        let bytes = match &look {
+            Some(look) if length as u64 >= SHOWN => &look.bytes()[start as usize..range.end as usize],
+            _ => {
+                if scratch.len() < length {
+                    scratch.resize(length, 0);
+                }
+                source.read_once(&mut scratch[..length], start)?;
+                &scratch[..length]
+            }
+        };
+        for (_, _, block) in &blocks[i..i + n] {
+            scatter(bytes, start, block, encoding, out)?;
+        }
+        i += n;
+    }
+    if let Some(look) = look {
+        look.check()?;
+    }
+    Ok(())
 }
 
 /// Whether one read should bring this range and the next block, because the gap between them is short, and both together

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use bolide_base::{File, Result, Source};
+use bolide_base::{Result, Source};
 
 use crate::error::damaged;
 
@@ -23,7 +23,7 @@ pub struct Hdu {
 
 impl Hdu {
     /// All headers of a file.
-    pub fn all(file: &File) -> Result<Vec<Hdu>> {
+    pub fn all(file: &dyn Source) -> Result<Vec<Hdu>> {
         let (mut all, mut at): (Vec<Hdu>, u64) = (Vec::new(), 0);
         // What follows the last header can be anything.
         while at < file.size() && (at == 0 || starts_with(file, at, b"XTENSION")?) {
@@ -35,7 +35,7 @@ impl Hdu {
         Ok(all)
     }
 
-    fn read(file: &File, start: u64) -> Result<Hdu> {
+    fn read(file: &dyn Source, start: u64) -> Result<Hdu> {
         let (mut cards, mut at, mut block) = (HashMap::new(), start, [0; BLOCK]);
         for _ in 0..MOST_BLOCKS {
             file.read_at(&mut block, at)?;
@@ -103,7 +103,7 @@ impl Hdu {
     }
 }
 
-fn starts_with(file: &File, at: u64, text: &[u8; 8]) -> Result<bool> {
+fn starts_with(file: &dyn Source, at: u64, text: &[u8; 8]) -> Result<bool> {
     let mut found = [0; 8];
     Ok(at + 8 <= file.size() && {
         file.read_at(&mut found, at)?;
@@ -151,7 +151,7 @@ struct Column {
 }
 
 impl Table {
-    pub fn read(file: &File, header: Hdu) -> Result<Table> {
+    pub fn read(file: &dyn Source, header: Hdu) -> Result<Table> {
         let axes = header.axes()?;
         let &[row_size, rows] = &*axes else {
             return Err(damaged!("a table should have 2 axes, and has {}", axes.len()));

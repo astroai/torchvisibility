@@ -57,7 +57,7 @@ impl Standard {
         let sets = notes.block(4, AipsIo::u32)?;
         notes.end(object)?;
 
-        let source = context.folder.open(&context.file(""))?;
+        let source = context.open("")?;
         let header = source.read_range(0..HEADER.min(source.size()))?;
         let mut io = AipsIo::new(&header, context.is_big);
         let object = io.start("StandardStMan")?;

@@ -9,6 +9,8 @@ import resource
 import shutil
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 import torchvisibility as tv
@@ -80,6 +82,17 @@ def test_a_missing_end_is_an_error(copy):
         read_everything(copy)
 
 
+@pytest.mark.parametrize("copy", ["table"], indirect=True)
+def test_a_lock_that_is_cut_off_is_an_error(copy):
+    """It has the number of rows. `table.dat` has one as well, which can be too old, and says 0 here."""
+    file = copy / "table.lock"
+    for size in [file.stat().st_size - 1, 270, 262, 100]:
+        with open(file, "r+b") as opened:
+            opened.truncate(size)
+        with pytest.raises(OSError, match=r"table\.lock is cut off"):
+            tv.open(copy)
+
+
 @pytest.mark.parametrize("question", [{}, {"channels": slice(3, 7), "quantities": ["vis"]}])
 @pytest.mark.parametrize("copy", ["table"], indirect=True)
 def test_an_end_that_goes_missing_later_is_an_error(copy, question):
@@ -91,6 +104,38 @@ def test_an_end_that_goes_missing_later_is_an_error(copy, question):
             opened.truncate(file.stat().st_size * 2 // 3)
     with pytest.raises(OSError, match=r"\w"):
         part.read(threads=1, **question)
+
+
+def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
+    """The system can bring zeros for the end of a file that is cut off during a read, and the size tells nothing later."""
+    parts = tv.open(copy, library=None).parts
+
+    def answers():
+        return [{name: bytes(memoryview(value)) for name, value in part.read(threads=1).items()} for part in parts]
+
+    right, file = answers(), max(files(copy), key=lambda file: file.stat().st_size)
+    content, end = file.read_bytes(), time.monotonic() + 1.5
+
+    def change():
+        chance = random.Random(1)
+        with open(file, "r+b", buffering=0) as opened:
+            while time.monotonic() < end:
+                place = chance.randrange(len(content))
+                opened.truncate(place)
+                opened.seek(place)
+                opened.write(content[place:])
+                # Some reads need more time than others until they are at work.
+                time.sleep(chance.choice([0.00003, 0.0003, 0.03]))
+
+    other = threading.Thread(target=change)
+    other.start()
+    wrong = 0
+    while other.is_alive():
+        try:
+            wrong += answers() != right
+        except OSError:
+            pass
+    assert (wrong, answers() == right) == (0, True)
 
 
 if __name__ == "__main__":

@@ -203,7 +203,7 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
     let names = DATA.iter().filter(|name| table.has_column(name));
     let data: Vec<_> = names.map(|name| name.to_string()).collect();
     let mut parts = Vec::new();
-    for (number, (n, all)) in count_kinds(&kinds.values(&Rows::Range(0..table.rows()))?) {
+    for (number, (n, all)) in count_kinds(kinds.array::<i32>(&Rows::Range(0..table.rows()))?.numbers()) {
         let kind = u64::try_from(number)
             .ok()
             .filter(|&kind| kind < descriptions.rows())
@@ -246,26 +246,36 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
 
 /// How many rows have each description of data, and where the first and the last one of them are.
 fn count_kinds(kinds: &[i32]) -> BTreeMap<i32, (u64, Range<u64>)> {
-    let (mut all, mut end) = (BTreeMap::new(), 0);
+    // Most runs are short, and to look in a map for each of them would take much longer than to count its rows.
+    let (mut few, mut all, mut end) = (vec![(0, 0..0); 256], BTreeMap::new(), 0);
     for run in kinds.chunk_by(|a, b| a == b) {
         let start = end;
         end += run.len() as u64;
-        let (n, rows) = all.entry(run[0]).or_insert((0, start..end));
+        let (n, rows) = match few.get_mut(run[0] as usize) {
+            Some(known) => known,
+            None => all.entry(run[0]).or_default(),
+        };
+        if *n == 0 {
+            rows.start = start;
+        }
         (*n, rows.end) = (*n + run.len() as u64, end);
     }
+    all.extend((0..).zip(few).filter(|(_, (n, _))| *n > 0));
     all
 }
 
 /// The `n` rows with this description of data, which are among others. A table can have so many rows that a list for
 /// every part is too much, and nobody may want this one.
 fn rows_of_kind(kinds: &Column, kind: i32, n: u64, all: Range<u64>) -> Result<Rows<'static>> {
-    let (mut rows, mut end) = (Vec::with_capacity(n as usize), all.start);
-    for run in kinds.values::<i32>(&Rows::Range(all))?.chunk_by(|a, b| a == b) {
-        let start = end;
-        end += run.len() as u64;
-        if run[0] == kind {
-            rows.extend(start..end);
+    const TOGETHER: usize = 16;
+    let (mut rows, mut row) = (Vec::with_capacity(n as usize), all.start);
+    for kinds in kinds.array::<i32>(&Rows::Range(all))?.numbers::<i32>().chunks(TOGETHER) {
+        // The processor compares all of these at once, and most often none of them is right.
+        if kinds.iter().fold(false, |any, &other| any | (other == kind)) {
+            let wanted = (row..).zip(kinds).filter(|(_, other)| **other == kind);
+            rows.extend(wanted.map(|(row, _)| row));
         }
+        row += TOGETHER as u64;
     }
     if rows.len() as u64 != n {
         return Err(damaged!("{}: the table has changed", kinds.table().path().display()));

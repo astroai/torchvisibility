@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use bolide_base::slow::{Timed, is_slow};
 use bolide_base::{Error, File, Result, Source};
+use gather::Disk;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -156,8 +157,8 @@ fn json(path: &Path) -> Result<Option<Value>> {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
-        Ok(file) => Timed(file),
+    let file = match Disk::open(path) {
+        Ok(file) => file,
         Err(Error::Missing(_)) => return Ok(None),
         Err(error) => return Err(error),
     };

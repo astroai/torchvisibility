@@ -1,22 +1,41 @@
-//! The way past the page cache, for whoever reads much of a file that is not in memory. [`bolide_base::direct`] knows
-//! when that is the best one.
+//! Files on a disk: what is done when another program writes to one during a read, and the way past the page cache, for
+//! whoever reads much that is not in memory. [`bolide_base::direct`] knows when that is the best one.
 
 use std::iter;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use bolide_base::array::Shared;
 use bolide_base::direct::{Direct, LEAST, Loaded, Way, seems_cached};
-use bolide_base::file::{Look, check};
+use bolide_base::file::{Bytes, Look, check};
 use bolide_base::slow::Timed;
-use bolide_base::{File, Result, Source, Version};
+use bolide_base::{Error, File, Result, Source, Version};
 
 use crate::{Block, Encoding, Placed, is_close, scatter};
 
+/// So often is something read, at most, while another program writes to the file.
+const TRIES: usize = 5;
+/// Linux writes the time of its last tick to a file, and no usual one has fewer than 100 ticks in a second. Two changes
+/// that are closer to each other can have the same time.
+const TICK: Duration = Duration::from_millis(10);
+
 /// Bytes that can have a way past the page cache.
 pub trait Origin: Source {
+    /// Call `work`, which reads something, and call it again if the bytes have changed meanwhile.
+    fn steady(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        work()
+    }
+
+    /// Read bytes for the work of [`Origin::steady`], without another look whether they have changed.
+    fn read_once(&self, out: &mut [u8], at: u64) -> Result<()> {
+        self.read_at(out, at)
+    }
+
     /// That way, if it can be the best one for these ranges. They are in order and do not overlap.
     fn way(&self, _ranges: &[Range<u64>]) -> Option<Way<'_>> {
         None
@@ -33,10 +52,18 @@ pub trait Origin: Source {
     }
 }
 
+impl Origin for Bytes {}
+
 /// An open file, whose reads are watched.
+///
+/// If another program cuts the file off during a read, the system can bring zeros for its last bytes, and no error. When
+/// that program writes the bytes again at once, not even the size tells it. So everything that is read here is read again
+/// if the file has another version afterwards.
 pub struct Disk {
     file: Timed<File>,
     direct: Direct,
+    /// Whether it still is the version that was opened, and another one could not look the same.
+    is_settled: AtomicBool,
 }
 
 impl Disk {
@@ -44,6 +71,7 @@ impl Disk {
         let file = File::open(path)?;
         Ok(Disk {
             direct: Direct::new(0..file.size()),
+            is_settled: AtomicBool::new(file.is_settled()),
             file: Timed(file),
         })
     }
@@ -51,6 +79,37 @@ impl Disk {
     pub fn file(&self) -> &File {
         &self.file.0
     }
+
+    /// The same as [`Origin::steady`] while somebody has written to the file since it was opened, or shortly before.
+    fn try_often(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let file = self.file();
+        let version = || Version::now(file.file()).map_err(|error| Error::io(file.path(), &error));
+        for left in (0..TRIES).rev() {
+            let mut before = version()?;
+            if is_young(&before) {
+                thread::sleep(TICK);
+                before = version()?;
+            }
+            let is_sure = !is_young(&before);
+            let result = work();
+            let after = version()?;
+            // While somebody writes a file, it gets longer all the time, and what is there already stays as it is.
+            if is_sure && after == before || left == 0 && after.size > before.size {
+                return result;
+            }
+        }
+        Err(Error::File(format!(
+            "{}: another program changes this file while it is read",
+            file.path().display()
+        )))
+    }
+}
+
+/// Whether another change now could have the same time as the last one.
+fn is_young(version: &Version) -> bool {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let age = now.unwrap_or_default().as_nanos() as i64 - version.changed_ns;
+    (0..TICK.as_nanos() as i64).contains(&age)
 }
 
 impl Source for Disk {
@@ -59,7 +118,7 @@ impl Source for Disk {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        self.file.read_at(out, at)
+        self.steady(&mut || self.read_once(out, at))
     }
 
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
@@ -88,6 +147,21 @@ impl Source for Disk {
 }
 
 impl Origin for Disk {
+    fn steady(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        if self.is_settled.load(Relaxed) {
+            let result = work();
+            if self.file().is_unchanged() {
+                return result;
+            }
+            self.is_settled.store(false, Relaxed);
+        }
+        self.try_often(work)
+    }
+
+    fn read_once(&self, out: &mut [u8], at: u64) -> Result<()> {
+        self.file.read_at(out, at)
+    }
+
     fn way(&self, ranges: &[Range<u64>]) -> Option<Way<'_>> {
         self.direct.way(self.file().file(), ranges)
     }
@@ -95,7 +169,9 @@ impl Origin for Disk {
     fn look(&self, range: Range<u64>) -> Option<Look<'_>> {
         let file = self.file();
         let is_here = !file.is_far() && seems_cached(file.file(), &[range]) == Some(true);
-        is_here.then(|| file.look()).flatten()
+        let look = is_here.then(|| file.look()).flatten()?;
+        // Once a page was gone, it is never shown again.
+        look.check().is_ok().then_some(look)
     }
 
     fn is_ready(&self, ranges: &[Range<u64>]) -> bool {
@@ -228,15 +304,17 @@ pub fn past_the_cache(
     let Some(way) = source.way(&self::ranges(&plans)) else {
         return Ok(false);
     };
-    let jobs = plans.into_iter().zip(out.chunks_mut(part_bytes)).map(|(plan, out)| {
-        let ranges = plan.reads.iter().map(|read| read.range.clone()).collect();
-        ((plan.reads, out), ranges)
-    });
-    way.read_each(
-        jobs.collect(),
-        threads,
-        |(reads, out): (Vec<Together>, &mut [u8]), loaded| fill(&reads, loaded.iter().map(Loaded::bytes), out),
-    )?;
+    source.steady(&mut || {
+        let jobs = plans.iter().zip(out.chunks_mut(part_bytes)).map(|(plan, out)| {
+            let ranges = plan.reads.iter().map(|read| read.range.clone()).collect();
+            ((&*plan.reads, out), ranges)
+        });
+        way.read_each(
+            jobs.collect(),
+            threads,
+            |(reads, out): (&[Together], &mut [u8]), loaded| fill(reads, loaded.iter().map(Loaded::bytes), out),
+        )
+    })?;
     Ok(true)
 }
 
@@ -266,4 +344,76 @@ pub fn in_order(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
         is_one
     });
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+
+    const BYTES: [u8; 10_000] = [7; 10_000];
+
+    /// An open file, and the same one for another program that writes to it.
+    fn file(name: &str) -> (Disk, fs::File) {
+        let path = std::env::temp_dir().join(format!("gather-{name}-{}", std::process::id()));
+        fs::write(&path, BYTES).unwrap();
+        let disk = Disk::open(&path).unwrap();
+        let other = fs::File::options().write(true).open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        (disk, other)
+    }
+
+    /// Read everything while something happens in each try, and count them.
+    fn read(disk: &Disk, during: impl Fn(usize)) -> (Result<Vec<u8>>, usize) {
+        let (tries, mut out) = (Cell::new(0), vec![0; BYTES.len()]);
+        let done = disk.steady(&mut || {
+            tries.set(tries.get() + 1);
+            let done = disk.read_once(&mut out, 0);
+            during(tries.get());
+            done
+        });
+        (done.map(|()| out), tries.get())
+    }
+
+    #[test]
+    fn whatever_was_read_during_a_change_is_read_again() {
+        let (disk, other) = file("again");
+        let cut = || other.set_len(100).unwrap();
+        let restore = || other.write_all_at(&BYTES[100..], 100).unwrap();
+        for _ in 0..5 {
+            // The size is the same as before, and so may be the time if the last change was just now.
+            let (found, tries) = read(&disk, |i| {
+                if i == 1 {
+                    cut();
+                    restore();
+                }
+            });
+            assert_eq!((found.unwrap(), tries), (BYTES.to_vec(), 2));
+        }
+        // What is gone is an error, and the rest is still there.
+        cut();
+        assert!(read(&disk, |_| ()).0.is_err());
+        let mut start = [0; 100];
+        disk.read_at(&mut start, 0).unwrap();
+        assert_eq!(start, BYTES[..100]);
+        restore();
+        assert_eq!(read(&disk, |_| ()).0.unwrap(), BYTES);
+    }
+
+    #[test]
+    fn a_file_that_changes_all_the_time_is_an_error_unless_it_gets_longer() {
+        let (disk, other) = file("always");
+        let (found, tries) = read(&disk, |_| other.write_all_at(&[7], 0).unwrap());
+        let error = found.unwrap_err().to_string();
+        assert!(error.ends_with("another program changes this file while it is read"));
+        assert_eq!(tries, TRIES);
+        let end = Cell::new(BYTES.len() as u64);
+        let (found, _) = read(&disk, |_| {
+            other.write_all_at(&[8; 50], end.replace(end.get() + 50)).unwrap();
+        });
+        assert_eq!(found.unwrap(), BYTES);
+    }
 }

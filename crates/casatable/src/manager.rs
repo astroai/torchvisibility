@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use bolide_base::file::Bytes;
 use bolide_base::{Error, Result};
-use gather::{Encoding, Goal};
+use gather::{Encoding, Goal, Origin};
 
 use crate::cells::{Rows, Section};
 use crate::error::{argument, unsupported};
@@ -38,6 +39,17 @@ pub(crate) struct Context {
 impl Context {
     pub fn file(&self, suffix: &str) -> String {
         format!("table.f{}{suffix}", self.number)
+    }
+
+    /// Open a file from which many small pieces are needed. If it is short, all of it is read at once, which takes less
+    /// time.
+    pub fn open(&self, suffix: &str) -> Result<Arc<dyn Origin>> {
+        const SHORT: u64 = 1 << 15;
+        let file = self.folder.open(&self.file(suffix))?;
+        Ok(match file.size() {
+            ..=SHORT => Arc::new(Bytes(Arc::new(file.read_range(0..file.size())?))),
+            _ => file,
+        })
     }
 }
 

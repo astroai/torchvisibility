@@ -22,7 +22,7 @@ pub(crate) struct ArrayFile {
 
 impl ArrayFile {
     pub fn open(context: &Context, suffix: &str) -> Result<ArrayFile> {
-        let source = context.folder.open(&context.file(suffix))?;
+        let source = context.open(suffix)?;
         let version = source.read_range(0..4)?;
         Ok(ArrayFile {
             is_counted: version != [0; 4],

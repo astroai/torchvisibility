@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Element, Result, pool, slow, stores};
+use bolide_base::{Array, DType, Element, Error, Result, pool, slow, stores};
 use gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
@@ -151,12 +151,11 @@ impl Table {
     }
 
     fn plain(folder: Arc<dyn Folder>, plain: Plain) -> Result<Inner> {
-        // Without the file, or if it says nothing, table.dat is right.
-        let rows = folder
-            .read("table.lock")
-            .ok()
-            .and_then(|lock| rows_in_lock(&lock))
-            .unwrap_or(plain.rows);
+        let lock = match folder.read("table.lock") {
+            Err(Error::Missing(_)) => None,
+            lock => rows_in_lock(&lock?)?,
+        };
+        let rows = lock.unwrap_or(plain.rows);
         let hypercolumns = Arc::new(plain.hypercolumns);
         let bind = |manager: Manager| Bound {
             context: Context {
@@ -403,13 +402,18 @@ impl Column {
 
     /// Everything in these rows, one cell after the other, for columns that are small. All cells need the same shape.
     pub fn values<T: Element>(&self, rows: &Rows) -> Result<Vec<T>> {
+        self.array::<T>(rows).map(|array| array.numbers::<T>().to_vec())
+    }
+
+    /// The same in one piece of memory that others have used before. For many rows, that takes half as long.
+    pub fn array<T: Element>(&self, rows: &Rows) -> Result<Array> {
         let dtype = self.dtype()?;
         if dtype != T::DTYPE {
             let (name, wanted) = (dtype.name(), T::DTYPE.name());
             return Err(self.explain(damaged!("its type is {name}, and should be {wanted}")));
         }
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Array::new(dtype, &[0]);
         }
         let row = rows.get(0);
         let shape = self
@@ -418,7 +422,7 @@ impl Column {
         let section = Section::all(&shape);
         let mut array = Array::new(dtype, &[rows.len(), section.len()])?;
         self.read(rows, &section, array.bytes_mut(), 1)?;
-        Ok(array.numbers::<T>().to_vec())
+        Ok(array)
     }
 
     fn rows_together(&self) -> Result<u64> {
