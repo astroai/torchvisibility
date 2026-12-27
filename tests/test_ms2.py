@@ -64,10 +64,10 @@ def assert_same_part(part, rows):
         expected["weights"] = rows.getcol("WEIGHT_SPECTRUM")
     elif rows.iscelldefined("WEIGHT", 0):
         expected["weights"] = np.broadcast_to(rows.getcol("WEIGHT")[:, None], expected["flags"].shape)
-    assert set(part.quantities) == {"vis", *expected}
+    assert set(part.quantities) == {"vis", "direction", *expected}
     for name in part.data:
         expected["vis"] = rows.getcol(name)
-        found = part.read(quantities=part.quantities, data=name)
+        found = part.read(quantities=list(expected), data=name)
         assert set(found) == set(expected)
         for quantity, value in found.items():
             assert value.dtype == expected[quantity].dtype

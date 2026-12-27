@@ -16,7 +16,7 @@ use gather::{Disk, Origin};
 
 use crate::error::{damaged, unsupported};
 use crate::fits::{Hdu, Table};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frequency_frame};
+use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frequency_frame};
 
 const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
@@ -65,6 +65,7 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
             Some(table) => places(&table.expect("ID. NO.", 1)?),
             None => HashMap::new(),
         },
+        fields: Arc::new(fields.into()),
         path: path.to_owned(),
         frequency_frame: frequency_frame(main.text("SPECSYS").unwrap_or_default()),
         groups,
@@ -85,7 +86,7 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
                 .map(|(numbers, _)| numbers)
                 .unwrap_or_default(),
         },
-        fields: fields.into(),
+        fields: common.fields.clone(),
         scan_names: Vec::new(),
         time_scale: match time_scale {
             Some("IAT" | "TAI") => "TAI",
@@ -132,6 +133,7 @@ fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
             name,
             direction: [longitudes[i].to_radians(), latitudes[i].to_radians()],
             frame: frame(epochs.as_ref().and_then(|(epochs, _)| epochs.get(i).copied())),
+            motion: None,
         };
         return Ok(names.into_iter().enumerate().map(field).collect());
     }
@@ -144,6 +146,7 @@ fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
         name: main.text("OBJECT").unwrap_or_default().to_owned(),
         direction: [angle("RA")?, angle("DEC")?],
         frame: frame(main.number("EPOCH")?.or(main.number("EQUINOX")?)),
+        motion: None,
     }])
 }
 
@@ -163,6 +166,7 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
             mixed_polarizations: Vec::new(),
             data: vec!["DATA".to_owned()],
             rows: Rows::len(&rows) as u64,
+            fields: common.fields.clone(),
             reader: Box::new(Band {
                 common: common.clone(),
                 rows,
@@ -229,6 +233,7 @@ pub fn polarization(code: f64) -> Result<String> {
 /// What all parts of a file share.
 struct Common {
     path: PathBuf,
+    fields: Arc<Later<Vec<Field>>>,
     groups: Groups,
     frequency_frame: String,
     /// The places of the antennas and the sources in our lists, by the numbers that they have in the file.
@@ -461,7 +466,7 @@ impl Reader for Band {
             Quantity::Vis => DType::Complex64,
             Quantity::Flags => DType::Bool,
             Quantity::Weights => DType::Float32,
-            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => DType::Float64,
+            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime | Quantity::Direction => DType::Float64,
             Quantity::Antenna1 | Quantity::Antenna2 | Quantity::Field | Quantity::Scan => DType::Int32,
         }
     }

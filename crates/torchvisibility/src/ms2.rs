@@ -2,7 +2,7 @@
 //!
 //! <https://casacore.github.io/casacore-notes/229.html> describes it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,12 +12,14 @@ use bolide_base::{DType, Error, File, Result, Source, pool, slow, stores};
 use casatable::{Column, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
+use crate::motion::{Ephemeris, Motion};
 use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection};
 
 /// Columns with visibilities. The first of them is what an instrument has measured.
 const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
 /// Before anything is read, no more bytes than this are asked for from a file.
 const SMALL: u64 = 1 << 20;
+const DAY: f64 = 86400.0;
 /// What the numbers in the table POLARIZATION mean, from 1 on.
 const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "RL", "LR", "LL", "XX", "XY", "YX", "YY"];
 
@@ -34,6 +36,7 @@ pub fn open(path: &Path) -> Result<Observation> {
     check_unit(&time, "s")?;
     check_unit(&table.column("UVW")?, "m")?;
     let (telescopes, directions) = (table.subtable("OBSERVATION")?, table.subtable("FIELD")?);
+    let fields = Arc::new(Later::new(move || fields(&directions)));
     Ok(Observation {
         path: path.to_owned(),
         format: "Measurement Set v2",
@@ -42,10 +45,10 @@ pub fn open(path: &Path) -> Result<Observation> {
             _ => texts(&telescopes.column("TELESCOPE_NAME")?, &Rows::Range(0..1))?.concat(),
         },
         antennas: antennas(&table.subtable("ANTENNA")?)?,
-        fields: Later::new(move || fields(&directions)),
         scan_names: Vec::new(),
         time_scale: reference(&time).unwrap_or("UTC").to_owned(),
-        parts: parts(&table)?,
+        parts: parts(&table, &fields)?,
+        fields,
     })
 }
 
@@ -130,9 +133,16 @@ fn fields(table: &Table) -> Result<Vec<Field>> {
     let (rows, directions) = (Rows::Range(0..table.rows()), table.column("PHASE_DIR")?);
     check_unit(&directions, "rad")?;
     let (names, frames) = (texts(&table.column("NAME")?, &rows)?, frames(&directions, &rows)?);
+    let numbers = |name| match table.has_column(name) {
+        true => table.column(name)?.values::<i32>(&rows),
+        false => Ok(Vec::new()),
+    };
+    let (rates, ephemerides) = (numbers("NUM_POLY")?, numbers("EPHEMERIS_ID")?);
+    let starts = table.column("TIME")?.values::<f64>(&rows)?;
     // More numbers than two say how a direction changes with time. Mostly all fields have as many.
     let all = directions.values::<f64>(&rows).unwrap_or_default();
     let each = all.len() / names.len().max(1);
+    let mut known = HashMap::new();
     let field = |(row, (name, frame))| {
         let own: Vec<f64>;
         let direction = match each {
@@ -142,16 +152,109 @@ fn fields(table: &Table) -> Result<Vec<Field>> {
             }
             _ => &all[row * each..(row + 1) * each],
         };
-        let &[first, second, ..] = direction else {
-            return Err(damaged!("{}: field {row} has no direction", table.path().display()));
+        let count = rates.get(row).map_or(0, |&count| usize::try_from(count).unwrap_or(0));
+        let Some([first, rates @ ..]) = direction.as_chunks().0.get(..=count) else {
+            let path = table.path().display();
+            return Err(damaged!(
+                "{path}: field {row} has {} angles for its direction",
+                direction.len()
+            ));
         };
-        Ok(Field {
+        let field = Field {
             name,
-            direction: [first, second],
+            direction: *first,
             frame,
-        })
+            motion: rates.iter().flatten().any(|&rate| rate != 0.0).then(|| Motion::Rates {
+                start: starts[row],
+                rates: rates.to_vec(),
+            }),
+        };
+        let Some(&number) = ephemerides.get(row).filter(|&&number| number >= 0) else {
+            return Ok(field);
+        };
+        let ephemeris = known.entry(number).or_insert_with(|| ephemeris(table, number));
+        Ok(moving(field, ephemeris, starts[row]))
     };
     names.into_iter().zip(frames).enumerate().map(field).collect()
+}
+
+/// A field that follows something. What the table has as its direction is how far beside it the telescope looks.
+fn moving(field: Field, ephemeris: &Result<(Arc<Ephemeris>, String)>, start: f64) -> Field {
+    let (motion, frame) = match (ephemeris, &field.motion) {
+        (Ok((path, frame)), None) => {
+            let (path, offset) = (path.clone(), field.direction);
+            (Motion::Beside { path, offset }, frame.clone())
+        }
+        (Ok(_), Some(_)) => {
+            let error = unsupported!("it follows an ephemeris, and has rates of its own");
+            (Motion::Unknown(error), String::new())
+        }
+        (Err(error), _) => (Motion::Unknown(error.clone()), String::new()),
+    };
+    Field {
+        name: field.name,
+        direction: motion.at(field.direction, start).unwrap_or([f64::NAN; 2]),
+        frame,
+        motion: Some(motion),
+    }
+}
+
+/// Where something was at some times, and the frame of these directions. The table for it lies among the files of FIELD.
+fn ephemeris(table: &Table, number: i32) -> Result<(Arc<Ephemeris>, String)> {
+    let start = format!("EPHEM{number}_");
+    let entries = std::fs::read_dir(table.path()).map_err(|error| Error::io(table.path(), &error))?;
+    let names = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok());
+    let name = names
+        .filter(|name| name.starts_with(&start) && name.ends_with(".tab"))
+        .min();
+    let name = name.ok_or_else(|| {
+        let path = table.path().display();
+        Error::Missing(format!("{path}: there is no table {start}*.tab with an ephemeris"))
+    })?;
+    let table = Table::open(table.path().join(name))?;
+    let read = || {
+        let (longitudes, latitudes) = (angles(&table, "RA")?, angles(&table, "DEC")?);
+        let directions: Vec<_> = longitudes.into_iter().zip(latitudes).map(|(a, b)| [a, b]).collect();
+        let days = numbers_in(&table, "MJD", &["d"])?.0;
+        let distances = numbers_in(&table, "Rho", &["AU", "km", "m"])?.0;
+        let times = days.into_iter().map(|day| day * DAY).collect();
+        Ok(Arc::new(Ephemeris::new(times, &directions, &distances)?))
+    };
+    let path = read().map_err(|error: Error| error.at(table.path().display()))?;
+    // The programs CASA and XRADIO disagree about files that do not say this.
+    let frame = table.keywords().get("posrefsys").and_then(Value::as_str).unwrap_or("");
+    let frame = frame.strip_prefix("ICRF/").unwrap_or(frame);
+    Ok((path, frame.strip_suffix(".0").unwrap_or(frame).to_uppercase()))
+}
+
+fn angles(table: &Table, name: &str) -> Result<Vec<f64>> {
+    let (mut angles, unit) = numbers_in(table, name, &["deg", "rad"])?;
+    if unit == "deg" {
+        angles.iter_mut().for_each(|angle| *angle = angle.to_radians());
+    }
+    Ok(angles)
+}
+
+/// All numbers of a column of an ephemeris, and which of these units they have.
+fn numbers_in(table: &Table, name: &str, units: &[&'static str]) -> Result<(Vec<f64>, &'static str)> {
+    let column = table.column(name)?;
+    let keywords = &column.description().keywords;
+    let unit = match (keywords.get("QuantumUnits"), keywords.get("UNIT")) {
+        (
+            Some(Value::Array {
+                values: Values::String(units),
+                ..
+            }),
+            _,
+        ) => units.first().map(String::as_str),
+        (_, unit) => unit.and_then(Value::as_str),
+    };
+    match units.iter().find(|known| Some(**known) == unit) {
+        Some(known) => Ok((column.values(&Rows::Range(0..table.rows()))?, known)),
+        None => Err(unsupported!("column {name}: the unit is {unit:?}")),
+    }
 }
 
 /// The frame of the direction in each row. It is the same for all, or another column has it.
@@ -201,7 +304,7 @@ const LARGE: usize = 1 << 22;
 const WORTH_THREADS: usize = 1 << 18;
 
 /// One part for each description of data that has rows.
-fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
+fn parts(table: &Table, fields: &Arc<Later<Vec<Field>>>) -> Result<Vec<Arc<Part>>> {
     let kinds = table.column("DATA_DESC_ID")?;
     let descriptions = table.subtable("DATA_DESCRIPTION")?;
     let (windows, setups) = (table.subtable("SPECTRAL_WINDOW")?, table.subtable("POLARIZATION")?);
@@ -251,6 +354,7 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
             mixed_polarizations: Vec::new(),
             data: data.clone(),
             rows: n,
+            fields: fields.clone(),
             reader: Box::new(Reading::new(table, &data, rows, first)?),
         }));
     }
@@ -360,7 +464,8 @@ impl Reading {
             Quantity::IntegrationTime => &self.integration_time,
             Quantity::Antenna1 => &self.antenna1,
             Quantity::Antenna2 => &self.antenna2,
-            Quantity::Field => &self.field,
+            // `Part` finds the directions.
+            Quantity::Field | Quantity::Direction => &self.field,
             Quantity::Scan => &self.scan,
         }
     }

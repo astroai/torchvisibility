@@ -6,6 +6,7 @@
 mod convert;
 mod error;
 mod fits;
+mod motion;
 mod ms2;
 mod ms4;
 mod observation;

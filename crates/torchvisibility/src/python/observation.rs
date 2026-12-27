@@ -1,7 +1,6 @@
 //! `Observation` and `Part`: visibilities of any format.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::python::{Library, View};
@@ -10,10 +9,11 @@ use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use super::far::{Name, Source, away, name};
 use super::select;
 use crate::{Observation, Part, Quantity, Selection, Span};
 
-const QUANTITIES: [(&str, Quantity); 10] = [
+const QUANTITIES: [(&str, Quantity); 11] = [
     ("vis", Quantity::Vis),
     ("flags", Quantity::Flags),
     ("weights", Quantity::Weights),
@@ -24,6 +24,7 @@ const QUANTITIES: [(&str, Quantity); 10] = [
     ("antenna2", Quantity::Antenna2),
     ("field", Quantity::Field),
     ("scan", Quantity::Scan),
+    ("direction", Quantity::Direction),
 ];
 /// What one gets without asking for anything: the first ones of the list, if the file has them.
 const USUAL: usize = 4;
@@ -33,20 +34,31 @@ const USUAL: usize = 4;
 pub struct PyObservation {
     observation: Observation,
     library: Library,
+    /// What it was opened from, if that was no path.
+    source: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl PyObservation {
     #[new]
     #[pyo3(signature = (path, library=Library::PyTorch))]
-    fn new(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<PyObservation> {
-        let observation = py.detach(|| Observation::open(path))?;
-        Ok(PyObservation { observation, library })
+    fn new(path: &Bound<'_, PyAny>, library: Library) -> PyResult<PyObservation> {
+        let found = Source::of(path)?;
+        let source = matches!(found, Source::Far(..)).then(|| path.clone().unbind());
+        let observation = away(path.py(), || match found {
+            Source::Disk(path) => Observation::open(path),
+            Source::Far(store, name) => Observation::open_from(store, name),
+        })?;
+        Ok(PyObservation {
+            observation,
+            library,
+            source,
+        })
     }
 
     #[getter]
-    fn path(&self) -> PathBuf {
-        self.observation.path.clone()
+    fn path(&self) -> Name {
+        name(&self.observation.path)
     }
 
     #[getter]
@@ -89,22 +101,23 @@ impl PyObservation {
 
     #[getter]
     fn field_names(&self, py: Python) -> PyResult<Vec<String>> {
-        let fields = py.detach(|| self.observation.fields.get())?;
+        let fields = away(py, || self.observation.fields.get())?;
         Ok(fields.iter().map(|field| field.name.clone()).collect())
     }
 
-    /// Where the phases are zero: two angles in radians for each field.
+    /// Where the phases are zero: two angles in radians for each field. For something that moves, that is where it was at
+    /// first, or NaN if the file does not say, and the quantity `direction` has it for each row.
     #[getter]
     fn field_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let fields = py.detach(|| self.observation.fields.get())?;
+        let fields = away(py, || self.observation.fields.get())?;
         let angles: Vec<_> = fields.iter().flat_map(|field| field.direction).collect();
         tensor(py, &angles, &[angles.len() / 2, 2], self.library)
     }
 
-    /// What the angles are, such as `ICRS` or `J2000`.
+    /// What the angles are, such as `ICRS` or `J2000`. Empty if the file does not say.
     #[getter]
     fn field_frames(&self, py: Python) -> PyResult<Vec<String>> {
-        let fields = py.detach(|| self.observation.fields.get())?;
+        let fields = away(py, || self.observation.fields.get())?;
         Ok(fields.iter().map(|field| field.frame.clone()).collect())
     }
 
@@ -128,7 +141,7 @@ impl PyObservation {
     }
 
     // Processes that load data get the path, and open the file themselves.
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyAny>, (PathBuf, Option<&'static str>)) {
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
         let this = slf.get();
         let library = match this.library {
             Library::Nobody => None,
@@ -136,7 +149,11 @@ impl PyObservation {
             Library::Jax => Some("jax"),
             Library::NumPy => Some("numpy"),
         };
-        (slf.get_type().into_any(), (this.path(), library))
+        let source = match &this.source {
+            Some(source) => source.clone_ref(slf.py()),
+            None => this.path().into_pyobject(slf.py())?.unbind(),
+        };
+        (slf.get_type(), (source, library)).into_pyobject(slf.py())
     }
 
     fn __repr__(&self) -> String {
@@ -165,8 +182,8 @@ impl PyPart {
     /// Where the file has it. In a Measurement Set v4 that is a folder for this part. `Group` opens it, and has what lies
     /// beside the visibilities, such as pointings and the weather.
     #[getter]
-    fn path(&self) -> PathBuf {
-        self.part.path.clone()
+    fn path(&self) -> Name {
+        name(&self.part.path)
     }
 
     /// For whom the frequencies are right, by the names of casacore, such as `TOPO` or `LSRK`. Empty if the file does not
@@ -254,7 +271,8 @@ impl PyPart {
     ///     rows: a number, a slice, or a list or tensor of numbers or booleans.
     ///     channels: a number or a slice.
     ///     polarizations: a number, a slice, a name or a list of names.
-    ///     quantities: any of vis, flags, weights, uvw, time, integration_time, antenna1, antenna2, field and scan.
+    ///     quantities: any of vis, flags, weights, uvw, time, integration_time, antenna1, antenna2, field, scan and
+    ///         direction.
     ///         Without this it is the first four, or those of them that the file has.
     ///     data: which visibilities, by their name in `data`. Without this it is the first name there.
     ///     dtypes: a type for each quantity that should not have the type of the file, as in {"uvw": "float32"}.
@@ -332,7 +350,7 @@ impl PyPart {
             made.push((quantity, dtype, target));
             givens.push(given);
         }
-        py.detach(|| {
+        away(py, || {
             let mut outputs = Vec::new();
             for (quantity, dtype, target) in &mut made {
                 let bytes = match target {

@@ -107,8 +107,9 @@ def make(path, windows=(1, 1, 1, 1, 2, 2, 2), catalog=True, **others):
             "9/cat_name": np.bytes_("Mars"),
             "9/cat_type": np.bytes_("ephem"),
             "9/cat_frame": np.bytes_("icrs"),
-            "9/cat_lon": np.array([1.5, 1.6]),
-            "9/cat_lat": np.array([0.1, 0.2]),
+            "9/cat_times": header["time_array"],
+            "9/cat_lon": np.linspace(1.5, 1.6, rows),
+            "9/cat_lat": np.linspace(0.1, 0.2, rows),
             "10/cat_name": np.bytes_("up"),
             "10/cat_type": np.bytes_("unprojected"),
             "10/cat_frame": np.bytes_("altaz"),
@@ -137,6 +138,11 @@ def test_windows_and_fields(tmp_path):
         found = part.read(quantities=part.quantities)
         np.testing.assert_array_equal(found["vis"], vis[:, channels].conj())
         assert [{0: 10, 1: 4, 2: 9}[field] for field in found["field"]] == header["phase_center_id_array"].tolist()
+        moves = found["field"] == 2
+        mars = np.transpose([np.linspace(1.5, 1.6, 30), np.linspace(0.1, 0.2, 30)])
+        np.testing.assert_array_equal(found["direction"][moves], mars[moves])
+        still = observation.field_directions[found["field"][~moves]]
+        np.testing.assert_array_equal(found["direction"][~moves], still)
         assert [header["antenna_numbers"][i] for i in found["antenna1"]] == header["ant_1_array"].tolist()
         assert_same_sections(part)
 

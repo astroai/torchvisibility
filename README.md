@@ -20,6 +20,8 @@ part.read(data="CORRECTED_DATA")  # part.data has the names
 ```
 
 Whatever the file is, the numbers mean the same: one sign for the phases, metres, seconds and hertz.
+`quantities=["direction"]` gives where in the sky the phases are zero for each row, also for planets and other things that
+move.
 [docs/conventions.md](docs/conventions.md) has the details, and what is refused. It never guesses.
 
 ## Training
@@ -51,6 +53,23 @@ Batches of a few rows often come from the same compressed chunk of Zarr or HDF5.
 time stays in memory for the next batch, up to 256 MB in each process. `tv.keep_unpacked(bytes)` changes that limit, and
 0 keeps nothing.
 
+## Servers
+
+Measurement Sets of version 4 and files of UVH5 can stay where they are:
+
+```python
+observation = tv.open("s3://bucket/observation.ps.zarr")  # or https://, gs:// and all others that fsspec knows
+observation = tv.open(fsspec.get_mapper("s3://bucket/observation.ps.zarr", profile="mine"))  # with options
+observation = tv.open(upath.UPath("s3://bucket/observation.uvh5"))
+```
+
+`pip install torchvisibility[remote]` adds fsspec, and s3fs or gcsfs are for these clouds. Only the chunks that a read
+needs travel, many at the same time, and ahead of time. An answer that fails is asked for up to four times. A store
+opens quickest if it has a summary of its metadata, which xradio and `zarr.consolidate_metadata` write.
+
+What lies on a server must not change while it is open: nobody could notice. Copy Measurement Sets of version 2 and
+UVFITS to a disk first.
+
 ## Tables and stores
 
 What an observation does not show is a level below:
@@ -61,7 +80,7 @@ table.columns, table.keywords, table.subtables
 table["SIGMA"][:100]
 table.subtable("SPECTRAL_WINDOW")["NAME"].read()  # a list of str
 
-group = tv.Group(part.path)  # a part of a Measurement Set v4, or any other folder of Zarr, version 2 or 3
+group = tv.Group(part.path)  # a part of a Measurement Set v4, or any other store of Zarr, version 2 or 3
 group.groups, group.attributes
 group["weather_xds/TEMPERATURE"][...]
 ```
@@ -74,7 +93,7 @@ group["weather_xds/TEMPERATURE"][...]
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
 | `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
-| `zarray` | arrays of Zarr 2 and 3, also in shards, with Blosc, Zstandard, gzip and zlib |
+| `zarray` | arrays of Zarr 2 and 3, also in shards and on servers, with Blosc, Zstandard, gzip and zlib |
 | `gather` | reads many small pieces of a file with few reads, and asks for them ahead of time where that helps |
 
 ```rust,no_run
@@ -87,6 +106,8 @@ for part in &observation.parts {
 # Ok::<_, bolide_base::Error>(())
 ```
 
+`Observation::open_from` takes anything that has the trait `zarray::far::Store`, such as a client of a server.
+
 It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` (HDF5, and the decoders for Zarr).
 
 ## Work on it
@@ -96,7 +117,7 @@ It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` 
     python tests/variants_ms4.py SET FOLDER  # writes one of these in all ways that the standard allows
     maturin develop --release
     pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
-    python benchmarks/read.py FILE  # speed, next to other libraries
+    python benchmarks/read.py FILE  # speed, next to other libraries; far.py is for stores on a server
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
     python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
 

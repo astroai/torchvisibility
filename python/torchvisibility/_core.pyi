@@ -3,9 +3,11 @@ from collections.abc import Mapping, Sequence
 from types import EllipsisType
 from typing import Any, Literal, SupportsIndex
 
+# A path, an address such as `s3://bucket/name`, or an object of fsspec, Zarr or universal_pathlib that names a place there.
+Source = str | pathlib.Path | Any
 Library = Literal["torch", "jax", "numpy"] | None
 Quantity = Literal[
-    "vis", "flags", "weights", "uvw", "time", "integration_time", "antenna1", "antenna2", "field", "scan"
+    "vis", "flags", "weights", "uvw", "time", "integration_time", "antenna1", "antenna2", "field", "scan", "direction"
 ]
 # A number, a slice, or a list or tensor of numbers or booleans.
 Rows = SupportsIndex | slice | EllipsisType | Sequence[int] | Sequence[bool] | Any
@@ -28,9 +30,9 @@ class Array:
 class Observation:
     """A file with visibilities, or a folder of files, in any format that this library knows."""
 
-    def __new__(cls, path: str | pathlib.Path, library: Library = "torch") -> Observation: ...
+    def __new__(cls, path: Source, library: Library = "torch") -> Observation: ...
     @property
-    def path(self) -> pathlib.Path: ...
+    def path(self) -> pathlib.Path | str: ...
     @property
     def format(self) -> str: ...
     @property
@@ -58,7 +60,7 @@ class Part:
     """Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time."""
 
     @property
-    def path(self) -> pathlib.Path: ...
+    def path(self) -> pathlib.Path | str: ...
     @property
     def shape(self) -> tuple[int, int, int]: ...
     @property
@@ -137,11 +139,11 @@ class Column:
     ) -> Any: ...
 
 class Group:
-    """A folder of Zarr with variables and other groups."""
+    """A folder or store of Zarr with variables and other groups."""
 
-    def __new__(cls, path: str | pathlib.Path) -> Group: ...
+    def __new__(cls, path: Source) -> Group: ...
     @property
-    def path(self) -> pathlib.Path: ...
+    def path(self) -> pathlib.Path | str: ...
     @property
     def attributes(self) -> dict[str, Any]: ...
     @property
@@ -155,7 +157,7 @@ class Variable:
     """An array in a group. `variable[...]` reads from it, as from a tensor."""
 
     @property
-    def path(self) -> pathlib.Path: ...
+    def path(self) -> pathlib.Path | str: ...
     @property
     def dtype(self) -> str: ...
     @property

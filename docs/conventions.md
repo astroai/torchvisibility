@@ -15,7 +15,7 @@ from, and changes nothing else.
 | `flags` | True for what should not be used | UVFITS has weights that are zero or negative |
 | `polarizations` | their names, such as `XX`, `RL` or `I` | codes |
 | positions of antennas | metres from the centre of the Earth | metres from the centre of the array (UVFITS, UVH5) |
-| directions of fields | radians, with the names of casacore for the frames: `ICRS`, `J2000`, `B1950` | degrees (UVFITS) |
+| directions of fields | radians, with the names of casacore for the frames: `ICRS`, `J2000`, `B1950`. A frame is empty if the file does not say it | degrees (UVFITS) |
 
 Visibilities keep the type of the file: `complex64` nearly always, `complex128` where the file has it. Pairs of 32-bit
 integers, as HERA writes them, become `complex128`, because `complex64` cannot hold all of them exactly. Another type is
@@ -28,6 +28,25 @@ A row is one pair of antennas at one time.
 - A Measurement Set has rows in any order, and a part has those with the same `DATA_DESC_ID`, in the order of the file.
 - Version 4 has a grid of times and baselines, and rows go through it with the baselines first. The grid can have places
   that nobody observed. Their numbers are NaN, and **their flags are True here**, although the file does not flag them.
+
+## Directions
+
+The phases of a row are zero in one direction of the sky. `field_directions[field]` is that direction for everything that
+stands still. `quantities=["direction"]` gives it for each row at the time of the row, so it is also right for planets,
+the Sun, satellites, and fields that are at a fixed distance from one of these. For them, `field_directions` has only where
+they were at first.
+
+- **Measurement Set v2** can have an ephemeris for a field, a table with positions at some times. The direction of the
+  field is then an offset from that. As in CASA, the way between two positions is a straight line in space, and the
+  offset is an angle on the sky and not a difference of longitudes. `field_directions` is for the `TIME` of the field.
+  Observations of Venus, Jupiter and the Sun agree with CASA to 1e-12 radians. If a field has rates instead
+  (`NUM_POLY`), they count from the same time.
+- XRADIO adds such an offset to longitude and latitude. So its files of version 4 can be up to half an arcsecond away from
+  that for the outer pointings of a mosaic. `torchvisibility` gives what the file has.
+- **Measurement Set v4** and **UVH5** have a direction for each time. Rows with other times give an error.
+- The ephemeris may not say its frame. CASA takes `APP` then, XRADIO `ICRS`, and `field_frames` is empty.
+- If there is no ephemeris, or it does not reach the time, reading `direction` is an error and `field_directions` is NaN.
+  Everything else can be read.
 
 ## Measurement Set v4
 
@@ -47,7 +66,6 @@ it allows, and compared with XRADIO 1.4.0 for each:
 - If antennas have polarizations of different kinds, `polarizations` are `PP`, `PQ`, `QP` and `QQ`, and
   `mixed_polarizations` has the true ones for each pair of antennas. Everywhere else that is None.
 - `scan` is the number of the scan. If scans have names that are no numbers, it is the place in `observation.scan_names`.
-- Something that moves, such as a planet, has the direction that it had first. All of them are in the group of the field.
 - Weights without polarizations are repeated for each of them.
 
 `tv.Group(part.path)` has what lies beside the visibilities: pointings, the weather, calibrations of the system, and
@@ -72,5 +90,7 @@ These are errors that say what the file has, because the numbers would be wrong 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
 - UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
 - columns that Dysco has compressed, and storage managers that are hardly used: `StManAipsIO`, `MultiFile`, `Adios2`;
-- Zarr with filters of version 2, or with several compressors after another, and stores that are not a folder on a disk;
+- Zarr with filters of version 2, or with several compressors after another;
+- Measurement Sets of version 2 and UVFITS on a server;
+- fields that follow an ephemeris and have rates of their own, because CASA leaves the ephemeris out then;
 - UVH5 with polarizations of their own for each spectral window, or with antennas that are not on the Earth.

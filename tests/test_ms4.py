@@ -138,7 +138,9 @@ def test_same_as_version_2(store):
         fields = np.array([name.rsplit("_", 1)[0] for name in new.field_names])[found["field"][rows]]
         np.testing.assert_array_equal(fields, np.array(old.field_names)[whole["field"][places]])
         frames = [np.array(observation.field_frames) for observation in (new, old)]
-        assert set(frames[0][found["field"][rows]]) == set(frames[1][whole["field"][places]])
+        frames = zip(frames[0][found["field"][rows]], frames[1][whole["field"][places]])
+        # An ephemeris may not say its frame, and xradio writes ICRS then.
+        assert all(a == b or not b for a, b in set(frames))
     assert count == sum(len(part) for part in old.parts)
 
 

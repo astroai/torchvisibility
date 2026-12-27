@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use bolide_base::direct::Direct;
-use bolide_base::{Result, Source, pool};
+use bolide_base::{Result, pool};
 use gather::{Block, Encoding, Origin, each_part, in_order, scatter};
 use serde_json::Value;
 use torchhdf5_codecs::{Buffer, Decoder};
@@ -201,6 +201,7 @@ impl Codecs {
         match self.codec {
             _ if self.has_checksum || self.order.is_some() => true,
             Codec::Nothing => false,
+            _ if chunk.bytes().is_some() => true,
             Codec::Blosc => chunk.size() <= LONG,
             _ => true,
         }
@@ -315,13 +316,12 @@ impl Blocks {
         }
         let mut blocks = blocks;
         blocks.sort_unstable_by_key(|(i, _)| self.ranges[*i].start);
-        let ranges = blocks
-            .iter()
-            .map(|(i, _)| chunk.place(&self.ranges[*i]))
-            .collect::<Vec<_>>();
-        let file = chunk.disk();
+        let inside: Vec<_> = blocks.iter().map(|(i, _)| self.ranges[*i].clone()).collect();
+        let ranges: Vec<_> = inside.iter().map(|range| chunk.place(range)).collect();
         let direct = Direct::new(chunk.place(&(0..chunk.size())));
-        if let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone())) {
+        if let Some(file) = chunk.disk()
+            && let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone()))
+        {
             return file.steady(&mut || {
                 let jobs = blocks.iter_mut().zip(&ranges);
                 let jobs = jobs.map(|((_, out), range)| (&mut **out, vec![range.clone()]));
@@ -335,7 +335,7 @@ impl Blocks {
             blocks,
             self.size,
             threads,
-            |i| file.prepare(ranges[i].clone()),
+            |i| chunk.prepare(inside[i].clone()),
             |(i, out)| {
                 let range = &self.ranges[i];
                 Desk::with(|desk| {
@@ -350,9 +350,12 @@ impl Blocks {
 
 /// Read a whole chunk into `out`.
 pub fn fetch(chunk: &Chunk, out: &mut [u8], threads: usize) -> Result<()> {
-    let (file, end) = (chunk.disk(), out.len() as u64);
+    let end = out.len() as u64;
     let whole = chunk.place(&(0..end));
-    if let Some(way) = Direct::new(whole.clone()).way_into(file.file().file(), &whole) {
+    let direct = Direct::new(whole.clone());
+    if let Some(file) = chunk.disk()
+        && let Some(way) = direct.way_into(file.file().file(), &whole)
+    {
         return file.steady(&mut || way.read_into(whole.start, out, threads, |_| {}));
     }
     let range = |i: usize| (i * PART) as u64..end.min(((i + 1) * PART) as u64);

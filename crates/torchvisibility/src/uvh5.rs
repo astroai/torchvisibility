@@ -9,14 +9,17 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Error, Result, pool};
 use casatable::{Rows, Span};
-use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Options, Request, Values, whole};
+use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Options, Place, Remote, Request, Source, Values, whole};
+use zarray::far::{Far, Part as Bytes};
 
 use crate::error::{damaged, unsupported};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frame};
+use crate::motion::{Directions, Motion};
+use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frame};
 
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
@@ -24,8 +27,61 @@ const DAY: f64 = 86400.0;
 /// So many bytes are the work of one thread at a time.
 const PART: usize = 1 << 20;
 
+/// How every file in HDF5 begins.
+pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
+
 pub fn open(path: &Path) -> Result<Observation> {
-    let file = File::open(path, Options::default())?;
+    read(path, &File::open(path, Options::default())?)
+}
+
+/// Open what a store has, if that is a file in HDF5.
+pub fn open_from(far: Far) -> Result<Option<Observation>> {
+    let start = far.ask(&[far.wanted(far.name(), Bytes::Between(0, START.len() as u64))])?;
+    // Shorter files are something else.
+    let start = start[0].wait().ok().flatten();
+    if start.is_none_or(|start| start.get() != START) {
+        return Ok(None);
+    }
+    let path = far.name().to_owned();
+    let open = || {
+        let size = far.store().size()?;
+        File::new(Place::Far(Arc::new(FarFile { far, size })), None, Options::default())
+    };
+    let file = open().map_err(|error| error.at(path.display()))?;
+    read(&path, &file).map(Some)
+}
+
+/// One file on a server.
+struct FarFile {
+    far: Far,
+    size: u64,
+}
+
+impl Source for FarFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        let bytes = self.read_many(slice::from_ref(&(at..at + out.len() as u64)))?;
+        out.copy_from_slice(&bytes[0]);
+        Ok(())
+    }
+}
+
+impl Remote for FarFile {
+    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
+        let part = |range: &Range<u64>| self.far.wanted(self.far.name(), Bytes::Between(range.start, range.end));
+        let asked = self.far.ask(&ranges.iter().map(part).collect::<Vec<_>>())?;
+        let bytes = asked.iter().map(|asked| match asked.wait()? {
+            Some(bytes) => Ok(bytes.get().to_vec()),
+            None => Err(Error::Missing("the file is not there any more".into())),
+        });
+        bytes.collect()
+    }
+}
+
+fn read(path: &Path, file: &Arc<File>) -> Result<Observation> {
     let open = || match (group(&file.root(), "Header")?, group(&file.root(), "Data")?) {
         (Some(header), Some(data)) => observation(path, &Header(header), &Header(data)),
         _ => Err(unsupported!(
@@ -80,6 +136,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
     let (fields, field_places) = fields(header)?;
     let has_places = header.dataset("phase_center_id_array")?.is_some();
     let common = Arc::new(Common {
+        fields: Arc::new(fields.into()),
         flags: large("flags")?,
         weights: large("nsamples")?,
         vis,
@@ -88,7 +145,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
         integration_time: small("integration_time", &[rows])?,
         antennas: [small("ant_1_array", &[rows])?, small("ant_2_array", &[rows])?],
         antenna_places: numbers.into_iter().zip(0..).collect(),
-        fields: has_places
+        places: has_places
             .then(|| small("phase_center_id_array", &[rows]))
             .transpose()?,
         field_places,
@@ -98,7 +155,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
         format: "UVH5",
         telescope: header.text("telescope_name")?.unwrap_or_default(),
         antennas,
-        fields: fields.into(),
+        fields: common.fields.clone(),
         scan_names: Vec::new(),
         time_scale: header
             .text("timesys")?
@@ -151,6 +208,7 @@ fn parts(
             mixed_polarizations: Vec::new(),
             data: vec!["visdata".to_owned()],
             rows,
+            fields: common.fields.clone(),
             reader: Box::new(Window {
                 common: common.clone(),
                 start: range.start,
@@ -288,11 +346,13 @@ fn fields(header: &Header) -> Result<(Vec<Field>, HashMap<i64, i32>)> {
                 let number = name
                     .parse()
                     .map_err(|_| damaged!("a phase center has the number {name:?}"))?;
-                let first = |name| Ok::<_, Error>(about.number(name)?.unwrap_or(f64::NAN));
                 let kind = about.text("cat_type")?.unwrap_or_default();
+                let all = |name| Ok::<_, Error>(about.numbers::<f64>(name)?.unwrap_or_default());
+                let (times, angles) = (all("cat_times")?, [all("cat_lon")?, all("cat_lat")?]);
                 let field = Field {
                     name: about.text("cat_name")?.unwrap_or_default(),
-                    direction: direction(&kind, [first("cat_lon")?, first("cat_lat")?]),
+                    motion: (kind == "ephem").then(|| motion(&times, &angles)),
+                    direction: direction(&kind, angles.map(|all| all.first().copied().unwrap_or(f64::NAN))),
                     frame: frame(
                         &about.text("cat_frame")?.unwrap_or_default(),
                         about.number("cat_epoch")?,
@@ -306,6 +366,19 @@ fn fields(header: &Header) -> Result<(Vec<Field>, HashMap<i64, i32>)> {
         fields.push(field);
     }
     Ok((fields, places))
+}
+
+/// The directions of something that moves. pyuvdata lays curves of its own through them for the times in between, and
+/// nothing describes these.
+fn motion(times: &[f64], angles: &[Vec<f64>; 2]) -> Motion {
+    let [longitudes, latitudes] = angles;
+    let same = [longitudes, latitudes].iter().all(|all| all.len() == times.len());
+    let all = times.iter().zip(longitudes.iter().zip(latitudes));
+    let all = all.map(|(time, (&longitude, &latitude))| (seconds(*time), [longitude, latitude]));
+    match Directions::new(all.collect()).filter(|_| same) {
+        Some(directions) => Motion::Each(directions),
+        None => Motion::Unknown(damaged!("its times and directions contradict each other")),
+    }
 }
 
 /// Without a direction in the sky, the telescope looks straight up.
@@ -325,12 +398,21 @@ fn older_field(catalog: &Header, name: String) -> Result<(i64, Field)> {
         let value = about.get(key)?;
         value.as_f64().or_else(|| value.as_array()?.first()?.as_f64())
     };
+    let all = |key: &str| {
+        let values = about.get(key).and_then(zarray::Value::as_array);
+        values
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_f64())
+            .collect::<Vec<_>>()
+    };
     let word = |key: &str| about.get(key).and_then(zarray::Value::as_str).unwrap_or_default();
     let angles = ["cat_lon", "cat_lat"].map(|key| number(key).unwrap_or(f64::NAN));
     let field = Field {
         direction: direction(word("cat_type"), angles),
         frame: frame(word("cat_frame"), number("cat_epoch")),
         name: name.clone(),
+        motion: (word("cat_type") == "ephem").then(|| motion(&all("cat_times"), &["cat_lon", "cat_lat"].map(all))),
     };
     Ok((number("cat_id").ok_or_else(wrong)? as i64, field))
 }
@@ -343,6 +425,7 @@ fn only_field(header: &Header) -> Result<Field> {
             name,
             direction: direction("unprojected", [f64::NAN; 2]),
             frame: frame("altaz", None),
+            motion: None,
         });
     }
     let angle = |name| header.number(name)?.ok_or_else(|| damaged!("there is no {name}"));
@@ -353,6 +436,7 @@ fn only_field(header: &Header) -> Result<Field> {
             &header.text("phase_center_frame")?.unwrap_or("icrs".to_owned()),
             header.number("phase_center_epoch")?,
         ),
+        motion: None,
     })
 }
 
@@ -401,7 +485,8 @@ struct Common {
     antennas: [Dataset; 2],
     /// The place of an antenna by its number, and the same for fields.
     antenna_places: HashMap<i64, i32>,
-    fields: Option<Dataset>,
+    places: Option<Dataset>,
+    fields: Arc<Later<Vec<Field>>>,
     field_places: HashMap<i64, i32>,
 }
 
@@ -430,7 +515,7 @@ impl Reader for Window {
                 .weights
                 .as_ref()
                 .map_or(DType::Float32, |weights| weights.dtype),
-            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => DType::Float64,
+            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime | Quantity::Direction => DType::Float64,
             Quantity::Antenna1 | Quantity::Antenna2 | Quantity::Field | Quantity::Scan => DType::Int32,
         }
     }
@@ -517,22 +602,28 @@ impl Window {
                 }
                 Quantity::Time => {
                     small(&common.time, DType::Float64, vec![rows.clone()], out)?;
-                    each(out, |days| (days - JULIAN) * DAY);
+                    each(out, seconds);
                 }
                 Quantity::IntegrationTime => {
                     small(&common.integration_time, DType::Float64, vec![rows.clone()], out)?;
                 }
                 Quantity::Antenna1 => places(&common.antennas[0], &common.antenna_places, "antenna", out)?,
                 Quantity::Antenna2 => places(&common.antennas[1], &common.antenna_places, "antenna", out)?,
-                Quantity::Field => match &common.fields {
+                Quantity::Field => match &common.places {
                     Some(fields) => places(fields, &common.field_places, "phase center", out)?,
                     None => out.fill(0),
                 },
-                Quantity::Scan => {}
+                // `Part` finds the directions.
+                Quantity::Scan | Quantity::Direction => {}
             }
         }
         Ok(())
     }
+}
+
+/// The time of a Julian Date.
+fn seconds(days: f64) -> f64 {
+    (days - JULIAN) * DAY
 }
 
 fn each(bytes: &mut [u8], change: impl Fn(f64) -> f64) {

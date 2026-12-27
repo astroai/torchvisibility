@@ -105,3 +105,21 @@ this reason.
 A folder that answers each question after 20 milliseconds, and as many at once as one likes, gives the 200 MB of
 visibilities of Antennae after 0.28 seconds. That is as long as it takes to ask for all of them at once, and one read
 after the other takes 16 seconds.
+
+## Stores on a server
+
+Measurement Sets of version 4 from a web server on the same machine that takes 30 milliseconds for each answer, as a
+store of a cloud does (`benchmarks/far.py`, the median of 5 turns). Seconds next to xarray 2026.12.0 with zarr-python
+3.5.0:
+
+| question | torchvisibility | xarray |
+| --- | --- | --- |
+| VLASS, 20 partitions: open | 0.35 | 11.2 |
+| all of its 55 MB | 0.79 | 3.4 |
+| VLA, 2 partitions: open | 0.19 | 1.3 |
+| all of its 116 MB | 0.16 | 0.48 |
+| Antennae, 4 partitions: open | 0.09 | 1.8 |
+| all of its 344 MB | 0.37 | 1.1 |
+
+Opening an observation takes a few rounds of questions, no matter how many partitions it has. The network of a real
+cloud is slower than this one, and then it decides how long the numbers themselves take.

@@ -1,14 +1,13 @@
 //! `Group` and `Variable`: any store of Zarr.
 
-use std::path::PathBuf;
-
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, Error, pool};
+use bolide_base::{Array, pool};
 use pyo3::exceptions::{PyIndexError, PyKeyError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 use zarray::{Group, Kind, Value};
 
+use super::far::{Name, Source, away, name};
 use super::select;
 use crate::convert::span;
 
@@ -19,13 +18,18 @@ pub struct PyGroup(Group);
 #[pymethods]
 impl PyGroup {
     #[new]
-    fn new(py: Python<'_>, path: PathBuf) -> PyResult<PyGroup> {
-        Ok(PyGroup(py.detach(|| Group::open(path))?))
+    fn new(path: &Bound<'_, PyAny>) -> PyResult<PyGroup> {
+        let source = Source::of(path)?;
+        let open = || match source {
+            Source::Disk(path) => Group::open(path),
+            Source::Far(store, name) => Group::open_from(store, name),
+        };
+        Ok(PyGroup(away(path.py(), open)?))
     }
 
     #[getter]
-    fn path(&self) -> PathBuf {
-        self.0.path().to_owned()
+    fn path(&self) -> Name {
+        name(self.0.path())
     }
 
     #[getter]
@@ -35,43 +39,54 @@ impl PyGroup {
 
     /// The names of the variables.
     #[getter]
-    fn variables(&self) -> PyResult<Vec<String>> {
-        self.names(false)
+    fn variables(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        away(py, || self.names(false))
     }
 
     /// The names of the groups in this one.
     #[getter]
-    fn groups(&self) -> PyResult<Vec<String>> {
-        self.names(true)
+    fn groups(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        away(py, || self.names(true))
     }
 
     /// A variable or a group by its name, which can have several parts, as in `antenna_xds/ANTENNA_POSITION`.
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-        if !self.0.has(name) {
-            let text = format!("{} has nothing with the name {name}", self.0.path().display());
-            return Err(PyKeyError::new_err(text));
+        enum Found {
+            Group(Group),
+            Array(zarray::Array),
+            Nothing,
         }
-        if self.0.has_group(name) {
-            return Ok(Py::new(py, PyGroup(self.0.group(name)?))?.into_any());
+        let find = || match self.0.has(name) {
+            false => Ok(Found::Nothing),
+            true if self.0.has_group(name) => self.0.group(name).map(Found::Group),
+            true => self.0.array(name).map(Found::Array),
+        };
+        match away(py, find)? {
+            Found::Group(group) => Ok(Py::new(py, PyGroup(group))?.into_any()),
+            Found::Array(array) => Ok(Py::new(py, PyVariable(array))?.into_any()),
+            Found::Nothing => {
+                let text = format!("{} has nothing with the name {name}", self.0.path().display());
+                Err(PyKeyError::new_err(text))
+            }
         }
-        Ok(Py::new(py, PyVariable(self.0.array(name)?))?.into_any())
     }
 
-    fn __contains__(&self, name: &str) -> bool {
-        self.0.has(name)
+    fn __contains__(&self, py: Python<'_>, name: &str) -> bool {
+        py.detach(|| self.0.has(name))
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        let (path, variables) = (self.0.path().display(), self.variables()?.len());
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let (path, variables, groups) = (self.0.path().display(), self.variables(py)?, self.groups(py)?);
         Ok(format!(
-            "Group({path}, {variables} variables, {} groups)",
-            self.groups()?.len()
+            "Group({path}, {} variables, {} groups)",
+            variables.len(),
+            groups.len()
         ))
     }
 }
 
 impl PyGroup {
-    fn names(&self, are_groups: bool) -> PyResult<Vec<String>> {
+    fn names(&self, are_groups: bool) -> bolide_base::Result<Vec<String>> {
         let mut names = self.0.names()?;
         names.retain(|name| self.0.has_group(name) == are_groups);
         Ok(names)
@@ -85,8 +100,8 @@ pub struct PyVariable(zarray::Array);
 #[pymethods]
 impl PyVariable {
     #[getter]
-    fn path(&self) -> PathBuf {
-        self.0.path().to_owned()
+    fn path(&self) -> Name {
+        name(self.0.path())
     }
 
     /// The type of the numbers, or `string`.
@@ -140,7 +155,7 @@ impl PyVariable {
     ) -> PyResult<Py<PyAny>> {
         let array = &self.0;
         let Kind::Number(dtype) = array.kind else {
-            let texts = PyList::new(py, py.detach(|| array.texts())?)?;
+            let texts = PyList::new(py, away(py, || array.texts())?)?;
             let texts = super::nested(texts, &array.shape)?.into_any();
             // Lists know numbers and slices, but nothing of several axes.
             return match section.map(|section| section.iter().collect::<Vec<_>>()).as_deref() {
@@ -161,13 +176,13 @@ impl PyVariable {
             let mut view = View::of(out)?;
             select::check_out(&view, dtype, &shape)?;
             let bytes = view.bytes_mut()?;
-            py.detach(|| array.read(&spans, bytes, threads))?;
+            away(py, || array.read(&spans, bytes, threads))?;
             return Ok(out.clone().unbind());
         }
-        let made = py.detach(|| {
+        let made = away(py, || {
             let mut made = Array::new(dtype, &shape)?;
             array.read(&spans, made.bytes_mut(), threads)?;
-            Ok::<_, Error>(made)
+            Ok(made)
         })?;
         Ok(made.into_python(py, library)?.unbind())
     }

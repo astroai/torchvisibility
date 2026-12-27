@@ -8,10 +8,12 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 
+use bolide_base::Version;
 use bolide_base::memory::Buffer;
 use bolide_base::recent::Recent;
-use bolide_base::{File, Version};
 
+use crate::chunk::Chunk;
+use crate::far::Piece;
 use crate::read::{self, Run};
 
 /// So many bytes can stay before the first of them have to be of use.
@@ -31,6 +33,9 @@ pub struct Kept {
     /// somebody asks for any of them, it goes before it is of use. This counts the bytes that may still stay.
     credit: AtomicIsize,
     tries: AtomicUsize,
+    /// Chunks as a server has sent them, by their numbers. They stay when somebody wants a part of one for the first time,
+    /// because to get them again takes much longer than to unpack them.
+    packed: Recent<usize, Piece>,
 }
 
 impl Default for Kept {
@@ -40,6 +45,7 @@ impl Default for Kept {
             size: AtomicUsize::new(0),
             credit: AtomicIsize::new(CREDIT),
             tries: AtomicUsize::new(0),
+            packed: Recent::default(),
         }
     }
 }
@@ -112,13 +118,33 @@ impl Kept {
     }
 
     /// Keep a block. All others of the chunk have `size` bytes.
-    pub fn keep(&self, file: &File, place: (usize, usize), size: usize, bytes: Buffer) -> (usize, Arc<Block>) {
+    pub fn keep(&self, chunk: &Chunk, place: (usize, usize), size: usize, bytes: Buffer) -> (usize, Arc<Block>) {
         self.size.store(size, Relaxed);
-        let (version, memory) = (file.opened(), bytes.len());
+        let (version, memory) = (chunk.version(), bytes.len());
         self.credit.fetch_sub(memory as isize, Relaxed);
         let block = Arc::new(Block { version, size, bytes });
         self.blocks.keep(place, block.clone(), memory, true);
         (place.1, block)
+    }
+
+    /// Whether there is a block of a chunk, by the numbers of both.
+    pub fn has(&self, place: (usize, usize)) -> bool {
+        self.blocks.memory_of([place]) > 0
+    }
+
+    /// A chunk as a server has sent it.
+    pub fn packed(&self, chunk: usize) -> Option<Piece> {
+        self.packed.get(chunk)
+    }
+
+    /// Keep one of those, unless all of it is here already.
+    pub fn keep_packed(&self, chunk: usize, bytes: Piece, is_one_block: bool) {
+        if is_one_block && self.has((chunk, 0)) {
+            return self.packed.let_go([chunk]);
+        }
+        let bytes = bytes.alone();
+        let memory = bytes.get().len();
+        self.packed.keep(chunk, bytes, memory, true);
     }
 }
 

@@ -5,9 +5,12 @@ use std::sync::{Arc, OnceLock};
 
 use bolide_base::{Array, DType, File, Result, Source};
 use casatable::{Rows, Span};
+use zarray::Group;
+use zarray::far::{Far, Store};
 
 use crate::convert::convert;
-use crate::error::{argument, unsupported};
+use crate::error::{argument, damaged, unsupported};
+use crate::motion::Motion;
 use crate::{ms2, ms4, uvfits, uvh5};
 
 /// A file with visibilities, or a folder of files.
@@ -18,7 +21,7 @@ pub struct Observation {
     pub telescope: String,
     pub antennas: Antennas,
     /// The directions in the sky that the telescope looked at. A survey has many thousands.
-    pub fields: Later<Vec<Field>>,
+    pub fields: Arc<Later<Vec<Field>>>,
     /// If scans have names that are no numbers, all of these, in the order in which the scans are counted.
     pub scan_names: Vec<String>,
     /// How the clock runs that all times are from, such as `UTC` or `TAI`.
@@ -61,6 +64,12 @@ impl<T> From<T> for Later<T> {
     }
 }
 
+impl<T: Default> Default for Later<T> {
+    fn default() -> Later<T> {
+        T::default().into()
+    }
+}
+
 /// The antennas in the order in which `antenna1` and `antenna2` count them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Antennas {
@@ -74,10 +83,25 @@ pub struct Antennas {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub name: String,
-    /// Two angles in radians: where the phases are zero.
+    /// Two angles in radians: where the phases are zero. For something that moves, that is where it was at first, or NaN
+    /// if the file does not say.
     pub direction: [f64; 2],
-    /// What the angles are, such as `ICRS` or `J2000`.
+    /// What the angles are, such as `ICRS` or `J2000`. Empty if the file does not say.
     pub frame: String,
+    pub(crate) motion: Option<Motion>,
+}
+
+impl Field {
+    /// The direction at a time, in seconds since the Modified Julian Date 0 on the clock of the observation.
+    pub fn direction_at(&self, time: f64) -> Result<[f64; 2]> {
+        match &self.motion {
+            None => Ok(self.direction),
+            Some(motion) => {
+                let direction = motion.at(self.direction, time);
+                direction.map_err(|error| error.at(format!("the field {}", self.name)))
+            }
+        }
+    }
 }
 
 /// The name that casacore has for a frame. Others call J2000 the frame FK5 at the epoch 2000.
@@ -127,6 +151,8 @@ pub struct Part {
     /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`. One gets the first without asking for others.
     pub data: Vec<String>,
     pub rows: u64,
+    /// Those of the observation.
+    pub(crate) fields: Arc<Later<Vec<Field>>>,
     pub(crate) reader: Box<dyn Reader>,
 }
 
@@ -150,6 +176,8 @@ pub enum Quantity {
     /// The place in [`Observation::fields`].
     Field,
     Scan,
+    /// Two angles in radians: where the phases are zero at this time, also for something that moves: rows, 2.
+    Direction,
 }
 
 impl Quantity {
@@ -194,8 +222,8 @@ impl Observation {
         if path.join("table.dat").exists() {
             return ms2::open(path);
         }
-        if zarray::Group::is_at(path) {
-            return ms4::open(path);
+        if Group::is_at(path) {
+            return ms4::open(&Group::open(path)?);
         }
         let mut start = [0; 80];
         if !path.is_dir() {
@@ -206,14 +234,35 @@ impl Observation {
         if start.starts_with(b"SIMPLE  =") {
             return uvfits::open(path);
         }
-        if start.starts_with(b"\x89HDF\r\n\x1a\n") {
+        if start.starts_with(uvh5::START) {
             return uvh5::open(path);
         }
-        Err(unsupported!(
-            "{}: this is no format of visibilities that we know",
-            path.display()
-        ))
+        Err(unknown(path))
     }
+
+    /// Open what is not on a disk of this machine: a Measurement Set v4, or a file in UVH5. It has to stay as it is for as
+    /// long as it is open. `name` says where it is.
+    pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Observation> {
+        let name = name.into();
+        let group = Far::open(store.clone(), &name).and_then(|far| Group::of(&far));
+        if let Ok(Some(group)) = &group {
+            return ms4::open(group);
+        }
+        // Some servers say that nobody may read what is not there, so an error can also mean that this is one file.
+        let file = uvh5::open_from(Far::new(store, &name))?;
+        match (file, group) {
+            (Some(observation), _) => Ok(observation),
+            (None, Err(error)) => Err(error),
+            (None, Ok(_)) => Err(unknown(&name)),
+        }
+    }
+}
+
+fn unknown(path: &Path) -> bolide_base::Error {
+    unsupported!(
+        "{}: this is no format of visibilities that we know, or not one that we read from there",
+        path.display()
+    )
 }
 
 impl Part {
@@ -225,12 +274,19 @@ impl Part {
     pub fn has(&self, quantity: Quantity, data: usize) -> bool {
         // Some files have everything but visibilities.
         let is_there = data < self.data.len() || data == 0 && quantity != Quantity::Vis;
-        is_there && self.reader.has(quantity, data)
+        is_there
+            && match quantity {
+                Quantity::Direction => self.reader.has(Quantity::Field, data),
+                _ => self.reader.has(quantity, data),
+            }
     }
 
     /// The type in which this is read, if nobody asks for another one.
     pub fn dtype(&self, quantity: Quantity, data: usize) -> DType {
-        self.reader.dtype(quantity, data)
+        match quantity {
+            Quantity::Direction => DType::Float64,
+            _ => self.reader.dtype(quantity, data),
+        }
     }
 
     /// The shape of what a selection reads.
@@ -240,8 +296,32 @@ impl Part {
             shape.extend([selection.channels.count, selection.polarizations.count]);
         } else if quantity == Quantity::Uvw {
             shape.push(3);
+        } else if quantity == Quantity::Direction {
+            shape.push(2);
         }
         shape
+    }
+
+    /// The direction of each of these fields at its time.
+    fn directions(&self, fields: &[i32], times: &[f64], out: &mut [u8]) -> Result<()> {
+        let (all, mut last) = (self.fields.get()?, None);
+        for ((&number, &time), out) in fields.iter().zip(times).zip(out.as_chunks_mut::<16>().0) {
+            // Rows with the same time mostly follow each other.
+            let key = (number, time.to_bits());
+            let [first, second] = match last {
+                Some((other, direction)) if other == key => direction,
+                _ => {
+                    let field = usize::try_from(number).ok().and_then(|i| all.get(i));
+                    let field = field.ok_or_else(|| damaged!("there is no field {number}"))?;
+                    field.direction_at(time)?
+                }
+            };
+            last = Some((key, [first, second]));
+            let (longitude, latitude) = out.split_at_mut(8);
+            longitude.copy_from_slice(&first.to_ne_bytes());
+            latitude.copy_from_slice(&second.to_ne_bytes());
+        }
+        Ok(())
     }
 
     /// Read everything into tensors, each with the shape that [`Part::shape`] says. Their type can be another one than
@@ -285,8 +365,22 @@ impl Part {
         for (quantity, array, ..) in &mut converted {
             direct.push((*quantity, array.bytes_mut()));
         }
+        // No format has the directions in its rows, but all of them have what tells which one it is.
+        let (directions, mut direct): (Vec<_>, Vec<_>) = direct
+            .into_iter()
+            .partition(|(quantity, _)| *quantity == Quantity::Direction);
+        let count = if directions.is_empty() { 0 } else { selection.rows.len() };
+        let mut time = Array::new(DType::Float64, &[count])?;
+        let mut field = Array::new(DType::Int32, &[count])?;
+        if count > 0 {
+            direct.push((Quantity::Time, time.bytes_mut()));
+            direct.push((Quantity::Field, field.bytes_mut()));
+        }
         if !selection.rows.is_empty() {
             self.reader.read(selection, direct, threads)?;
+        }
+        for (_, out) in directions {
+            self.directions(field.numbers(), time.numbers(), out)?;
         }
         for (_, array, dtype, out) in converted {
             convert(array.bytes(), array.dtype(), out, dtype, threads)?;

@@ -18,7 +18,7 @@ use torchvisibility::{Observation, Quantity, Selection, Span};
 
 /// More than this is not read at once.
 const MOST: usize = 1 << 25;
-const QUANTITIES: [Quantity; 10] = [
+const QUANTITIES: [Quantity; 11] = [
     Quantity::Vis,
     Quantity::Flags,
     Quantity::Weights,
@@ -29,6 +29,7 @@ const QUANTITIES: [Quantity; 10] = [
     Quantity::Antenna2,
     Quantity::Field,
     Quantity::Scan,
+    Quantity::Direction,
 ];
 
 static PANICS: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());

@@ -10,17 +10,21 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 
 use bolide_base::{DType, Result, pool, slow};
 use gather::{meanwhile, repeat};
+use zarray::far::Asked;
 use zarray::{Array, Group, Map, Span, Value};
 
 use crate::convert::{convert, span};
 use crate::error::{damaged, unsupported};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frame, frequency_frame};
+use crate::motion::{Directions, Motion};
+use crate::observation::{
+    Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frame, frequency_frame,
+};
 
 const DAY: f64 = 86400.0;
 
@@ -42,15 +46,14 @@ const SMALL: [&str; 11] = [
 /// Where fields are, by one of these names.
 const CENTERS: [&str; 2] = ["FIELD_PHASE_CENTER_DIRECTION", "FIELD_REFERENCE_CENTER_DIRECTION"];
 
-pub fn open(path: &Path) -> Result<Observation> {
-    let group = Group::open(path)?;
+/// From a processing set, or from one of its parts.
+pub fn open(group: &Group) -> Result<Observation> {
+    let path = group.path();
     // Every partition has some dozens of small files to read.
-    let is_far = slow::may_be_very_slow();
-    let partitions = if is_partition(&group) {
-        if is_far {
-            ask(slice::from_ref(&group));
-        }
-        vec![Partition::open(&group)?]
+    let is_far = group.far().is_some() || slow::may_be_very_slow();
+    let partitions = if is_partition(group) {
+        let _asked = is_far.then(|| ask(slice::from_ref(group)));
+        vec![Partition::open(group)?]
     } else {
         let mut names = group.names()?;
         names.sort_by_cached_key(|name| natural(name));
@@ -62,8 +65,11 @@ pub fn open(path: &Path) -> Result<Observation> {
                 Ok::<_, bolide_base::Error>(())
             })
         };
-        if is_far {
-            meanwhile(|| ask_all(&group, &names), open)?;
+        if group.far().is_some() {
+            let _asked = ask_all(group, &names);
+            open()?;
+        } else if is_far {
+            meanwhile(|| drop(ask_all(group, &names)), open)?;
         } else {
             open()?;
         }
@@ -94,32 +100,35 @@ pub fn open(path: &Path) -> Result<Observation> {
         scans: scan_names.iter().cloned().zip(0..).collect(),
         ..Known::default()
     };
-    let parts: Result<_> = partitions
-        .into_iter()
-        .map(|partition| known.part(partition).map(Arc::new))
-        .collect();
+    let parts: Result<Vec<_>> = partitions.into_iter().map(|partition| known.part(partition)).collect();
+    let parts = parts.map_err(|error| error.at(path.display()))?;
+    let fields = Arc::new(Later::from(known.fields));
+    let parts = parts.into_iter().map(|part| {
+        let fields = fields.clone();
+        Arc::new(Part { fields, ..part })
+    });
     Ok(Observation {
-        parts: parts.map_err(|error: bolide_base::Error| error.at(path.display()))?,
+        parts: parts.collect(),
         path: path.to_owned(),
         format: "Measurement Set v4",
         telescope,
         antennas: known.antennas,
-        fields: known.fields.into(),
+        fields,
         scan_names,
         time_scale,
     })
 }
 
 /// The same as [`ask`] for all partitions of a set.
-fn ask_all(set: &Group, names: &[String]) {
-    for_all(names, |name| set.ask(name));
+fn ask_all(set: &Group, names: &[String]) -> Vec<Asked> {
+    let _asked = for_all(names, |name| set.ask(name));
     let found = for_all(names, |name| set.find_group(name).ok().flatten().filter(is_partition));
-    ask(&found.into_iter().flatten().collect::<Vec<_>>());
+    ask(&found.into_iter().flatten().collect::<Vec<_>>())
 }
 
-/// Ask the system for all that [`Partition::open`] needs from these partitions. What is wrong with one of them shows when
-/// it is read.
-fn ask(partitions: &[Group]) {
+/// Ask the system or the server for all that [`Partition::open`] needs from these partitions. What is wrong with one of
+/// them shows when it is read.
+fn ask(partitions: &[Group]) -> Vec<Asked> {
     // Where something is, and whether its values are needed as well.
     let mut wanted = Vec::new();
     for group in partitions {
@@ -144,13 +153,10 @@ fn ask(partitions: &[Group]) {
             }
         }
     }
-    for_all(&wanted, |(group, name, _)| group.ask(name));
+    let _asked = for_all(&wanted, |(group, name, _)| group.ask(name));
     wanted.retain(|&(.., all)| all);
-    for_all(&wanted, |(group, name, _)| {
-        if let Ok(array) = group.array(name) {
-            array.ask();
-        }
-    });
+    let asked = for_all(&wanted, |(group, name, _)| group.array(name).map(|array| array.ask()));
+    asked.into_iter().flatten().flatten().collect()
 }
 
 /// Calls `ask` with all of these, on more threads for as long as that takes a while.
@@ -313,7 +319,7 @@ impl Partition {
                 fields: None,
             });
             fields.push(match about.get("field_and_source").and_then(Value::as_str) {
-                Some(name) => fields_of(group, &group.group(name)?, times.len())?,
+                Some(name) => fields_of(group, &group.group(name)?, &times)?,
                 None => (Vec::new(), Vec::new()),
             });
         }
@@ -443,7 +449,7 @@ impl Axes {
 }
 
 /// All fields that a data group speaks of, and for each time which of them it is.
-fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, Vec<usize>)> {
+fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>, Vec<usize>)> {
     // A single dish has no phase center.
     let Some(center) = CENTERS.into_iter().find(|name| about.has(name)) else {
         return Ok((Vec::new(), Vec::new()));
@@ -460,7 +466,21 @@ fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, 
         ));
     }
     let frame = frame(text(&center.attributes, "frame").unwrap_or_default(), None);
-    // Something that moves has a direction for each time. As in version 2, the first of them is the one of the field.
+    let angles = directions.as_chunks().0;
+    let mine = group.array("field_name")?.texts()?;
+    if mine.len() != times.len() {
+        let count = mine.len();
+        return Err(damaged!(
+            "there are {} times, and {count} of them have a field",
+            times.len()
+        ));
+    }
+    // Something that moves has a direction for each time.
+    let moves = names.len() == times.len() && center.dimensions.first().is_some_and(|name| name == "time");
+    if moves && names != mine {
+        let path = about.path().display();
+        return Err(damaged!("{path}: the fields are others than in the group around it"));
+    }
     let mut places = HashMap::new();
     for (i, name) in names.iter().enumerate() {
         places.entry(name.as_str()).or_insert(i);
@@ -468,7 +488,7 @@ fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, 
     let mut fields = Vec::new();
     let mut numbers = HashMap::new();
     let mut seen = Vec::new();
-    for name in group.array("field_name")?.texts()? {
+    for name in mine {
         let Some(&place) = places.get(name.as_str()) else {
             return Err(damaged!(
                 "{}: there is nothing about the field {name}",
@@ -476,19 +496,22 @@ fn fields_of(group: &Group, about: &Group, times: usize) -> Result<(Vec<Field>, 
             ));
         };
         seen.push(*numbers.entry(place).or_insert_with(|| {
+            let motion = moves.then(|| {
+                let mine = (0..names.len()).filter(|&i| names[i] == name);
+                let directions = Directions::new(mine.map(|i| (times[i], angles[i])).collect());
+                directions.map_or_else(
+                    || Motion::Unknown(damaged!("it has several directions at the same time")),
+                    Motion::Each,
+                )
+            });
             fields.push(Field {
                 name,
-                direction: [directions[2 * place], directions[2 * place + 1]],
+                direction: angles[place],
                 frame: frame.clone(),
+                motion,
             });
             fields.len() - 1
         }));
-    }
-    if seen.len() != times {
-        return Err(damaged!(
-            "there are {times} times, and {} of them have a field",
-            seen.len()
-        ));
     }
     Ok((fields, seen))
 }
@@ -540,7 +563,8 @@ struct Known {
     antennas: Antennas,
     antenna_places: HashMap<String, usize>,
     fields: Vec<Field>,
-    field_places: HashMap<(String, [u64; 2], String), usize>,
+    /// Those with the same name, first direction and frame.
+    field_places: HashMap<(String, [u64; 2], String), Vec<usize>>,
     /// The numbers of scans, if they have other names.
     scans: HashMap<String, i32>,
 }
@@ -577,6 +601,8 @@ impl Known {
             polarizations: partition.polarizations,
             data: grid.data.iter().map(|data| data.name.clone()).collect(),
             rows: grid.times.len() as u64 * grid.antennas[0].len() as u64,
+            // They are known when all parts are.
+            fields: Arc::default(),
             reader: Box::new(grid),
         })
     }
@@ -611,10 +637,22 @@ impl Known {
             field.direction.map(f64::to_bits),
             field.frame.clone(),
         );
-        *self.field_places.entry(key).or_insert_with(|| {
-            self.fields.push(field);
-            self.fields.len() - 1
-        }) as i32
+        let places = self.field_places.entry(key).or_default();
+        for &place in places.iter() {
+            let known = &mut self.fields[place];
+            // Two parts can have different times of something that moves.
+            let motion = match (&known.motion, &field.motion) {
+                (Some(Motion::Each(mine)), Some(Motion::Each(other))) => mine.and(other).map(Motion::Each).map(Some),
+                (mine, other) => (mine == other).then(|| mine.clone()),
+            };
+            if let Some(motion) = motion {
+                known.motion = motion;
+                return place as i32;
+            }
+        }
+        places.push(self.fields.len());
+        self.fields.push(field);
+        self.fields.len() as i32 - 1
     }
 }
 
@@ -625,7 +663,7 @@ impl Reader for Grid {
             Quantity::Flags => data.flags.is_some(),
             Quantity::Weights => data.weights.is_some(),
             Quantity::Uvw => data.uvw.is_some(),
-            Quantity::Field => data.fields.is_some(),
+            Quantity::Field | Quantity::Direction => data.fields.is_some(),
             Quantity::Scan => self.scans.is_some(),
             Quantity::IntegrationTime => !matches!(self.integration_time, IntegrationTime::Unknown),
             Quantity::Vis | Quantity::Time | Quantity::Antenna1 | Quantity::Antenna2 => true,
@@ -647,7 +685,7 @@ impl Reader for Grid {
             Quantity::Weights => dtype(data.weights.as_ref()),
             Quantity::Flags => Some(DType::Bool),
             Quantity::Antenna1 | Quantity::Antenna2 | Quantity::Field | Quantity::Scan => Some(DType::Int32),
-            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime => Some(DType::Float64),
+            Quantity::Uvw | Quantity::Time | Quantity::IntegrationTime | Quantity::Direction => Some(DType::Float64),
         };
         // `open` has checked that all of them have numbers.
         array.unwrap_or(DType::Float32)
@@ -678,6 +716,8 @@ impl Reader for Grid {
                 _ => None,
             }
         };
+        // What a server sends stays until all of it is read.
+        let mut asked_for = Vec::new();
         let mut later: VecDeque<_> = outputs.iter().map(|(quantity, _)| *quantity).collect();
         for (quantity, out) in outputs {
             later.pop_front();
@@ -692,11 +732,13 @@ impl Reader for Grid {
                 ),
                 None => Ok(()),
             };
-            if slow::is_slow() && !later.is_empty() {
-                let next: Vec<_> = later.drain(..).filter_map(stored).collect();
+            if (data.vis.is_far() || slow::is_slow()) && !later.is_empty() {
+                let has_flags = quantity == Quantity::Flags || later.contains(&Quantity::Flags);
+                let missing = has_flags.then(|| self.missing(data, selection)).flatten();
+                let next: Vec<_> = later.drain(..).filter_map(stored).chain(missing).collect();
                 let ask = || {
-                    next.iter()
-                        .for_each(|(array, section)| array.ask_rows(2, &rows, section))
+                    let asked = next.iter().map(|(array, section)| array.ask_rows(2, &rows, section));
+                    asked.for_each(|some| asked_for.extend(some));
                 };
                 meanwhile(ask, read)?;
             } else {
@@ -706,7 +748,8 @@ impl Reader for Grid {
                 self.flag_missing(data, &rows, selection, out, threads)?;
             }
             match quantity {
-                Quantity::Vis | Quantity::Flags | Quantity::Weights | Quantity::Uvw => {}
+                // `Part` finds the directions.
+                Quantity::Vis | Quantity::Flags | Quantity::Weights | Quantity::Uvw | Quantity::Direction => {}
                 Quantity::Time => each(&rows, out, |row| self.times[time(row)].to_ne_bytes()),
                 Quantity::IntegrationTime => {
                     if let IntegrationTime::Same(seconds) = &self.integration_time {
@@ -730,6 +773,19 @@ impl Reader for Grid {
 }
 
 impl Grid {
+    /// The array that shows which rows are only there to fill the grid, and what to read of it.
+    fn missing<'a>(&'a self, data: &'a Data, selection: &Selection) -> Option<(&'a Array, Vec<Span>)> {
+        // One number of these is enough to know, if there is not one for each flag.
+        match (&self.integration_time, &data.uvw) {
+            (IntegrationTime::Each(array), _) if array.shape.len() == 4 => {
+                Some((array, vec![span(selection.channels), span(selection.polarizations)]))
+            }
+            (IntegrationTime::Each(array), _) => Some((array, vec![])),
+            (_, Some(uvw)) => Some((uvw, vec![Span::first(1)])),
+            _ => None,
+        }
+    }
+
     /// Flag all rows that are only there to fill the grid.
     fn flag_missing(
         &self,
@@ -739,14 +795,8 @@ impl Grid {
         flags: &mut [u8],
         threads: usize,
     ) -> Result<()> {
-        // One number of these is enough to know, if there is not one for each flag.
-        let (array, section) = match (&self.integration_time, &data.uvw) {
-            (IntegrationTime::Each(array), _) if array.shape.len() == 4 => {
-                (&**array, vec![span(selection.channels), span(selection.polarizations)])
-            }
-            (IntegrationTime::Each(array), _) => (&**array, vec![]),
-            (_, Some(uvw)) => (uvw, vec![Span::first(1)]),
-            _ => return Ok(()),
+        let Some((array, section)) = self.missing(data, selection) else {
+            return Ok(());
         };
         let count = rows.len() * section.iter().map(|span| span.count).product::<usize>();
         let mut numbers = bolide_base::Array::new(DType::Float64, &[count])?;

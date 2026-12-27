@@ -4,18 +4,21 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bolide_base::file::Bytes;
 use bolide_base::lock::Lock;
 use bolide_base::recent::Recent;
 use bolide_base::{Error, Result, Source, Version};
-use gather::Disk;
+use gather::{Disk, Origin};
 use serde_json::Value;
 
+use crate::ahead::Ahead;
 use crate::array::list;
 use crate::codec::{Codec, Codecs};
 use crate::error::{damaged, unsupported};
+use crate::far::{Part, Piece};
 
 /// One read keeps at most so many shards open.
 const MOST_OPEN: usize = 64;
@@ -40,22 +43,43 @@ pub struct Table {
     version: Version,
 }
 
-/// The shards that one read has opened.
+/// What one read has open.
 #[derive(Default)]
-pub struct Opened(Lock<HashMap<usize, Option<Arc<Shard>>>>);
+pub struct Opened {
+    /// By the numbers of the shards.
+    shards: Lock<HashMap<usize, Option<Arc<Shard>>>>,
+    /// The chunks that it needs from a server.
+    pub ahead: Option<Ahead>,
+}
 
 pub struct Shard {
-    file: Arc<Disk>,
+    /// None if it is in a store that is not on a disk.
+    file: Option<Arc<Disk>>,
     table: Arc<Table>,
 }
 
 /// The bytes of one chunk.
 pub struct Chunk {
-    file: Arc<Disk>,
+    home: Home,
     range: Range<u64>,
     /// Whether the place comes from a table.
     is_part: bool,
 }
+
+enum Home {
+    Disk(Arc<Disk>),
+    /// It has come from a server, where its file has this path.
+    Memory(Piece, PathBuf),
+}
+
+/// The version of all files on servers, because they do not have any.
+pub const FAR: Version = Version {
+    device: 0,
+    inode: 0,
+    size: 0,
+    modified_ns: 0,
+    changed_ns: 0,
+};
 
 /// The bytes that a table has for each chunk.
 const PLACE: usize = 16;
@@ -124,46 +148,82 @@ impl Shards {
             None => {
                 let table = Arc::new(self.read(&file).map_err(explain)?);
                 if file.file().is_settled() {
-                    self.tables
-                        .keep(number, table.clone(), size_of_val(&*table.chunks), true);
+                    self.keep(number, &table);
                 }
                 table
             }
         };
-        Ok(Some(Shard { file, table }))
+        Ok(Some(Shard {
+            file: Some(file),
+            table,
+        }))
+    }
+
+    fn keep(&self, number: usize, table: &Arc<Table>) {
+        let memory = size_of_val(&*table.chunks);
+        self.tables.keep(number, table.clone(), memory, true);
     }
 
     fn read(&self, file: &Disk) -> Result<Table> {
-        let count: usize = self.counts.iter().product();
-        let size = self.codecs.stored(PLACE * count) as u64;
+        let size = self.table_bytes();
         // The table has to fit before there is any memory for it.
         let Some(start) = file.size().checked_sub(size) else {
+            let count: usize = self.counts.iter().product();
             return Err(damaged!("a file with {count} chunks has only {} bytes", file.size()));
         };
         let start = if self.starts_with_table { 0 } else { start };
-        let bytes = file.read_range(start..start + size)?;
+        self.table(&file.read_range(start..start + size)?, file.file().opened())
+    }
+
+    fn table_bytes(&self) -> u64 {
+        let count: usize = self.counts.iter().product();
+        self.codecs.stored(PLACE * count) as u64
+    }
+
+    fn table(&self, bytes: &[u8], version: Version) -> Result<Table> {
         let number = |bytes| match self.codecs.is_swapped {
             true => u64::from_ne_bytes(bytes).swap_bytes(),
             false => u64::from_ne_bytes(bytes),
         };
-        let numbers = self.codecs.checked(&bytes)?.as_chunks().0.iter().copied().map(number);
+        let numbers = self.codecs.checked(bytes)?.as_chunks().0.iter().copied().map(number);
         let numbers: Vec<_> = numbers.collect();
         Ok(Table {
             chunks: numbers.as_chunks().0.to_vec(),
-            version: file.file().opened(),
+            version,
         })
+    }
+
+    /// Where the table is in the file of a shard.
+    pub fn place_of_table(&self) -> Part {
+        match self.starts_with_table {
+            true => Part::Between(0, self.table_bytes()),
+            false => Part::Last(self.table_bytes()),
+        }
+    }
+
+    /// A shard on a server, if its table is known.
+    pub fn known(&self, number: usize) -> Option<Shard> {
+        let table = self.tables.get(number)?;
+        Some(Shard { file: None, table })
+    }
+
+    /// A shard on a server that has sent its table.
+    pub fn received(&self, number: usize, table: &[u8]) -> Result<Shard> {
+        let table = Arc::new(self.table(table, FAR)?);
+        self.keep(number, &table);
+        Ok(Shard { file: None, table })
     }
 }
 
 impl Opened {
     /// The shard with this number. `open` opens it, if this has not happened yet.
     pub fn shard(&self, number: usize, open: impl FnOnce() -> Result<Option<Shard>>) -> Result<Option<Arc<Shard>>> {
-        if let Some(shard) = self.0.lock().get(&number) {
+        if let Some(shard) = self.shards.lock().get(&number) {
             return Ok(shard.clone());
         }
         // Two threads can do this at the same time. That is better than to let all others wait.
         let shard = open()?.map(Arc::new);
-        let mut shards = self.0.lock();
+        let mut shards = self.shards.lock();
         if shards.len() >= MOST_OPEN {
             shards.clear();
         }
@@ -172,26 +232,39 @@ impl Opened {
     }
 
     pub fn forget(&self, number: usize) {
-        self.0.lock().remove(&number);
+        self.shards.lock().remove(&number);
+    }
+
+    pub fn get(&self, number: usize) -> Option<Option<Arc<Shard>>> {
+        self.shards.lock().get(&number).cloned()
+    }
+
+    /// Keep a shard for as long as this read needs. That is no open file.
+    pub fn insert(&self, number: usize, shard: Option<Arc<Shard>>) {
+        self.shards.lock().insert(number, shard);
     }
 }
 
 impl Shard {
-    pub fn chunk(&self, number: usize) -> Result<Option<Chunk>> {
+    /// The bytes of the file with a chunk, if somebody wrote it.
+    pub fn place(&self, number: usize) -> Result<Option<Range<u64>>> {
         let place @ [start, size] = self.table.chunks[number];
         if place == NOBODY {
             return Ok(None);
         }
-        let range = start
-            .checked_add(size)
-            .filter(|&end| end <= self.file.size())
-            .map(|end| start..end);
-        let range = range.ok_or_else(|| {
-            let path = self.file.file().path().display();
-            damaged!("{path}: {size} bytes from byte {start} on are not in this file")
-        })?;
-        Ok(Some(Chunk {
-            file: self.file.clone(),
+        let most = self.file.as_ref().map_or(u64::MAX, |file| file.size());
+        match start.checked_add(size).filter(|&end| end <= most) {
+            Some(end) => Ok(Some(start..end)),
+            None => Err(damaged!("{size} bytes from byte {start} on are not in this file")),
+        }
+    }
+
+    pub fn chunk(&self, number: usize) -> Result<Option<Chunk>> {
+        let Some(file) = &self.file else { return Ok(None) };
+        let place = self.place(number);
+        let place = place.map_err(|error| error.at(file.file().path().display()))?;
+        Ok(place.map(|range| Chunk {
+            home: Home::Disk(file.clone()),
             range,
             is_part: true,
         }))
@@ -203,14 +276,66 @@ impl Chunk {
     pub fn open(path: &Path) -> Result<Option<Chunk>> {
         let chunk = |file: Arc<Disk>| Chunk {
             range: 0..file.size(),
-            file,
+            home: Home::Disk(file),
             is_part: false,
         };
         Ok(open(path)?.map(chunk))
     }
 
-    pub fn disk(&self) -> &Arc<Disk> {
-        &self.file
+    pub fn from_afar(bytes: Piece, path: PathBuf) -> Chunk {
+        Chunk {
+            range: 0..bytes.get().len() as u64,
+            home: Home::Memory(bytes, path),
+            is_part: false,
+        }
+    }
+
+    /// The file that it is in, if that is on a disk.
+    pub fn disk(&self) -> Option<&Arc<Disk>> {
+        match &self.home {
+            Home::Disk(file) => Some(file),
+            Home::Memory(..) => None,
+        }
+    }
+
+    /// All of it, if it is in memory.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.home {
+            Home::Disk(_) => None,
+            Home::Memory(bytes, _) => Some(bytes.get()),
+        }
+    }
+
+    /// The same as something that one can read from, at the places that [`Chunk::place`] gives.
+    pub fn origin(&self) -> Arc<dyn Origin> {
+        match &self.home {
+            Home::Disk(file) => file.clone(),
+            Home::Memory(bytes, _) => Arc::new(Bytes(Arc::new(bytes.clone()))),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match &self.home {
+            Home::Disk(file) => file.file().path(),
+            Home::Memory(_, path) => path,
+        }
+    }
+
+    pub fn version(&self) -> Version {
+        self.disk().map_or(FAR, |file| file.file().opened())
+    }
+
+    /// Whether no change of its file can go unnoticed. On a server, nobody would notice any.
+    pub fn is_settled(&self) -> bool {
+        self.disk().is_none_or(|file| file.file().is_settled())
+    }
+
+    /// What has come from a server.
+    pub fn piece(self) -> Option<Piece> {
+        match self.home {
+            Home::Disk(_) => None,
+            Home::Memory(bytes, _) => Some(bytes),
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -223,16 +348,26 @@ impl Chunk {
     }
 
     pub fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        self.file.read_at(out, self.range.start + at)
+        match &self.home {
+            Home::Disk(file) => file.read_at(out, self.range.start + at),
+            Home::Memory(bytes, _) => {
+                let from = usize::try_from(at).ok().and_then(|at| bytes.get().get(at..));
+                let from = from.and_then(|rest| rest.get(..out.len()));
+                out.copy_from_slice(from.ok_or_else(|| damaged!("a chunk has only {} bytes", self.size()))?);
+                Ok(())
+            }
+        }
     }
 
     pub fn prepare(&self, range: Range<u64>) {
-        self.file.prepare(self.place(&range));
+        if let Home::Disk(file) = &self.home {
+            file.prepare(self.place(&range));
+        }
     }
 
     /// Whether what was read of it belongs together. What is read at once always does.
     pub fn is_same(&self, is_whole: bool) -> bool {
-        is_whole && !self.is_part || self.file.file().is_unchanged()
+        is_whole && !self.is_part || self.disk().is_none_or(|file| file.file().is_unchanged())
     }
 }
 

@@ -10,6 +10,7 @@ use crate::Map;
 use crate::chunk::{Chunk, Opened, Shards};
 use crate::codec::{Codecs, Desk, Room};
 use crate::error::{damaged, unsupported};
+use crate::far::Far;
 use crate::kept::Kept;
 use crate::kind::Kind;
 use crate::read::Span;
@@ -29,7 +30,7 @@ pub struct Array {
     /// The shape of every chunk. Those at the ends of the axes reach over them.
     pub(crate) chunks: Vec<usize>,
     /// If files have many chunks each.
-    shards: Option<Arc<Shards>>,
+    pub(crate) shards: Option<Arc<Shards>>,
     /// What stands in front of the numbers of a chunk in the name of its file, and between them.
     prefix: &'static str,
     separator: char,
@@ -37,6 +38,8 @@ pub struct Array {
     /// The bytes of one value in chunks that nobody wrote.
     pub(crate) fill: Vec<u8>,
     pub(crate) kept: Arc<Kept>,
+    /// The store that has it, if it is not on a disk.
+    pub(crate) far: Option<Arc<Far>>,
 }
 
 impl Array {
@@ -77,6 +80,7 @@ impl Array {
             codecs,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
             kept: Arc::default(),
+            far: None,
         }
         .checked()
     }
@@ -138,6 +142,7 @@ impl Array {
             codecs,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
             kept: Arc::default(),
+            far: None,
         }
         .checked()
     }
@@ -165,8 +170,20 @@ impl Array {
         Ok(self)
     }
 
+    pub(crate) fn in_store(self, far: Option<&Arc<Far>>) -> Array {
+        Array {
+            far: far.cloned(),
+            ..self
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether it is in a store that is not on a disk.
+    pub fn is_far(&self) -> bool {
+        self.far.is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -196,7 +213,15 @@ impl Array {
         }
     }
 
-    fn path_named(&self, numbers: &[usize]) -> PathBuf {
+    /// The number of a chunk among all of them.
+    pub(crate) fn number(&self, place: &[usize]) -> usize {
+        let counts = self.shape.iter().zip(&self.chunks);
+        let counts = counts.map(|(length, chunk)| length.div_ceil(*chunk));
+        let places = place.iter().zip(counts);
+        places.fold(0, |number, (i, count)| number * count + i)
+    }
+
+    pub(crate) fn path_named(&self, numbers: &[usize]) -> PathBuf {
         let mut name = self.prefix.to_owned();
         for (i, number) in numbers.iter().enumerate() {
             if i > 0 {
@@ -218,24 +243,40 @@ impl Array {
         }
     }
 
-    /// Where the bytes of a chunk are, if somebody wrote it. No chunk that is right has more than `most` bytes. What one
-    /// read has `opened` stays open for its other chunks.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize, opened: &Opened) -> Result<Option<Chunk>> {
-        let chunk = match &self.shards {
-            Some(shards) => {
+    /// Where the bytes of a chunk are, if somebody wrote it. What one read has `opened` stays open for its other chunks.
+    pub(crate) fn chunk(&self, place: &[usize], opened: &Opened) -> Result<Option<Chunk>> {
+        let chunk = match (&self.far, &self.shards) {
+            (Some(far), _) => self.chunk_from_afar(far, place, opened)?,
+            (None, Some(shards)) => {
                 let (shard, chunk) = shards.split(place);
                 let number = shards.number(&shard);
                 let shard = opened.shard(number, || shards.open(number, &self.path_named(&shard)))?;
                 shard.map(|shard| shard.chunk(chunk)).transpose()?.flatten()
             }
-            None => Chunk::open(&self.path_named(place))?,
+            (None, None) => Chunk::open(&self.path_named(place))?,
         };
-        match chunk {
-            Some(chunk) if chunk.size() > most as u64 => {
-                let path = chunk.disk().file().path();
-                Err(damaged!("{}: this chunk is too long", path.display()))
+        if let Some(chunk) = &chunk {
+            self.check_size(chunk.size(), chunk.path())?;
+        }
+        Ok(chunk)
+    }
+
+    /// No chunk that is right has more bytes in its file than this.
+    pub(crate) fn most_bytes(&self) -> usize {
+        match self.kind.size() {
+            // A chunk that does not get shorter is still not much longer than its values.
+            Some(size) => {
+                let bytes = size * self.chunks.iter().product::<usize>();
+                bytes.saturating_add(bytes / 8 + (1 << 16))
             }
-            chunk => Ok(chunk),
+            None => LONGEST_TEXT,
+        }
+    }
+
+    pub(crate) fn check_size(&self, bytes: u64, path: &Path) -> Result<()> {
+        match bytes > self.most_bytes() as u64 {
+            true => Err(damaged!("{}: this chunk is too long", path.display())),
+            false => Ok(()),
         }
     }
 
@@ -310,7 +351,7 @@ impl Array {
 
     fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<String>>> {
         Room::with(|room| {
-            let Some(chunk) = self.chunk(place, LONGEST_TEXT, opened)? else {
+            let Some(chunk) = self.chunk(place, opened)? else {
                 return Ok(None);
             };
             chunk.read_at(room.packed.sized(chunk.size() as usize)?, 0)?;
@@ -358,7 +399,7 @@ fn texts_of_any_length(bytes: &[u8]) -> Result<Vec<String>> {
 
 /// What to say when the bytes of a chunk may not belong together.
 pub fn changed(chunk: &Chunk) -> Error {
-    let path = chunk.disk().file().path().display();
+    let path = chunk.path().display();
     Error::File(format!("{path}: another program changes this file while it is read"))
 }
 
