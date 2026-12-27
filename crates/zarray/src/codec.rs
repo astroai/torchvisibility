@@ -5,9 +5,9 @@ use std::ops::Range;
 
 use bolide_base::direct::Direct;
 use bolide_base::{Result, pool};
-use gather::{Block, Encoding, Origin, each_part, in_order, scatter};
+use gather::{Block, Encoding, each_part, in_order, scatter};
 use serde_json::Value;
-use torchhdf5_codecs::{Buffer, Decoder};
+use torchhdf5_codecs::{Buffer, Decoder, lz4, unshuffle};
 
 use crate::chunk::Chunk;
 use crate::error::{damaged, unsupported};
@@ -19,6 +19,9 @@ pub enum Codec {
     Zstd,
     Gzip,
     Zlib,
+    Bzip2,
+    /// A block of LZ4 as numcodecs writes it: behind the number of its bytes once it is unpacked.
+    Lz4,
 }
 
 /// All that has happened to the values of a chunk before they were written.
@@ -31,6 +34,8 @@ pub struct Codecs {
     pub is_swapped: bool,
     /// Which axis of the array each axis of the chunk is, if they have another order.
     pub order: Option<Vec<usize>>,
+    /// If a filter has sorted the bytes before they were packed, by their places in numbers of so many bytes.
+    pub shuffled: Option<usize>,
 }
 
 /// Bytes of a checksum.
@@ -129,6 +134,8 @@ impl Codec {
             "zstd" => Ok(Codec::Zstd),
             "gzip" => Ok(Codec::Gzip),
             "zlib" => Ok(Codec::Zlib),
+            "bz2" => Ok(Codec::Bzip2),
+            "lz4" => Ok(Codec::Lz4),
             _ => Err(unknown(name)),
         }
     }
@@ -146,13 +153,34 @@ impl Codec {
             Codec::Zstd => decoder.zstd(bytes, out),
             Codec::Gzip => decoder.gzip(bytes, out),
             Codec::Zlib => decoder.zlib(bytes, out),
+            Codec::Bzip2 => decoder.bzip2(bytes, out),
+            Codec::Lz4 => {
+                let (&size, bytes) = bytes
+                    .split_first_chunk()
+                    .ok_or_else(|| damaged!("a chunk is too short for its size"))?;
+                match lz4(bytes, out)? {
+                    found if found == u32::from_le_bytes(size) as usize => Ok(found),
+                    found => Err(damaged!("a chunk has {found} bytes, and not as many as it says")),
+                }
+            }
         }
     }
 }
 
 impl Codecs {
     /// Those of version 2, for a chunk with so many axes.
-    pub fn version_2(compressor: Option<&Value>, axes: usize, is_reversed: bool, is_swapped: bool) -> Result<Codecs> {
+    pub fn version_2(
+        filters: &[Value],
+        compressor: Option<&Value>,
+        axes: usize,
+        is_reversed: bool,
+        is_swapped: bool,
+    ) -> Result<Codecs> {
+        let shuffled = match filters {
+            [] => None,
+            [filter] if filter.get("id").and_then(Value::as_str) == Some("shuffle") => Some(element(filter)?),
+            _ => return Err(unsupported!("chunks are written with the filters {filters:?}")),
+        };
         let codec = match compressor {
             None | Some(Value::Null) => Codec::Nothing,
             Some(compressor) => Codec::named(compressor.get("id").and_then(Value::as_str).unwrap_or_default())?,
@@ -162,11 +190,12 @@ impl Codecs {
             has_checksum: false,
             is_swapped,
             order: (is_reversed && axes > 1).then(|| (0..axes).rev().collect()),
+            shuffled,
         })
     }
 
     pub fn version_3(list: &[Value], axes: usize) -> Result<Codecs> {
-        let mut codecs = Codecs::version_2(None, axes, false, false)?;
+        let mut codecs = Codecs::version_2(&[], None, axes, false, false)?;
         let mut list = list.iter().peekable();
         let mut order: Vec<usize> = (0..axes).collect();
         while let Some(about) = list.next_if(|about| name(about) == "transpose") {
@@ -189,6 +218,9 @@ impl Codecs {
                 }
                 "crc32c" => codecs.has_checksum = true,
                 _ if codecs.codec != Codec::Nothing => return Err(unsupported!("chunks are packed twice")),
+                "numcodecs.shuffle" if codecs.shuffled.is_none() => {
+                    codecs.shuffled = Some(element(about.get("configuration").unwrap_or(&Value::Null))?);
+                }
                 // The library numcodecs writes the same bytes under names of its own.
                 name => codecs.codec = Codec::named(name.strip_prefix("numcodecs.").unwrap_or(name))?,
             }
@@ -199,7 +231,7 @@ impl Codecs {
     /// Whether to read a chunk as a whole, before anybody looks at how it is stored.
     pub fn wants_whole(&self, chunk: &Chunk) -> bool {
         match self.codec {
-            _ if self.has_checksum || self.order.is_some() => true,
+            _ if self.has_checksum || self.order.is_some() || self.shuffled.is_some() => true,
             Codec::Nothing => false,
             _ if chunk.bytes().is_some() => true,
             Codec::Blosc => chunk.size() <= LONG,
@@ -209,10 +241,10 @@ impl Codecs {
 
     /// Look how a chunk of `chunk_bytes` is stored. All of its bytes may be here already.
     pub fn layout(&self, chunk: &Chunk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
-        match self.order {
-            Some(_) => Ok(Layout::Whole),
-            None => self.codec.layout(chunk, bytes, chunk_bytes),
+        if self.order.is_some() || self.shuffled.is_some() {
+            return Ok(Layout::Whole);
         }
+        self.codec.layout(chunk, bytes, chunk_bytes)
     }
 
     /// The bytes without their checksum, if it is right.
@@ -243,10 +275,10 @@ impl Codecs {
         out: &mut [u8],
     ) -> Result<usize> {
         let Some(order) = &self.order else {
-            return self.codec.decode(&mut desk.decoder, bytes, out);
+            return self.sorted(&mut desk.decoder, &mut desk.shuffled, bytes, out);
         };
         let stored = desk.packed.sized(out.len())?;
-        let found = self.codec.decode(&mut desk.decoder, bytes, stored)?;
+        let found = self.sorted(&mut desk.decoder, &mut desk.shuffled, bytes, stored)?;
         // How far the next value along each axis of the array is, as the chunk has them and as they should be.
         let (mut from, mut step) = (vec![0; shape.len()], 1);
         for &axis in order.iter().rev() {
@@ -263,6 +295,23 @@ impl Codecs {
         }
         Ok(found)
     }
+
+    /// The same without the order of the axes.
+    fn sorted(&self, decoder: &mut Decoder, room: &mut Buffer, bytes: &[u8], out: &mut [u8]) -> Result<usize> {
+        let Some(size) = self.shuffled else {
+            return self.codec.decode(decoder, bytes, out);
+        };
+        let shuffled = room.sized(out.len())?;
+        let found = self.codec.decode(decoder, bytes, shuffled)?;
+        unshuffle(size, &shuffled[..found], out)
+    }
+}
+
+/// The size of the numbers whose bytes a filter has sorted.
+fn element(about: &Value) -> Result<usize> {
+    let size = about.get("elementsize").map_or(Some(4), Value::as_u64);
+    let size = size.and_then(|size| usize::try_from(size).ok());
+    size.ok_or_else(|| damaged!("bytes are sorted for numbers of {:?} bytes", about.get("elementsize")))
 }
 
 /// The name of a codec of version 3.
@@ -322,7 +371,7 @@ impl Blocks {
         if let Some(file) = chunk.disk()
             && let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone()))
         {
-            return file.steady(&mut || {
+            return file.steady(&mut blocks, |blocks| {
                 let jobs = blocks.iter_mut().zip(&ranges);
                 let jobs = jobs.map(|((_, out), range)| (&mut **out, vec![range.clone()]));
                 way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
@@ -356,7 +405,7 @@ pub fn fetch(chunk: &Chunk, out: &mut [u8], threads: usize) -> Result<()> {
     if let Some(file) = chunk.disk()
         && let Some(way) = direct.way_into(file.file().file(), &whole)
     {
-        return file.steady(&mut || way.read_into(whole.start, out, threads, |_| {}));
+        return file.steady(out, |out| way.read_into(whole.start, out, threads, |_| {}));
     }
     let range = |i: usize| (i * PART) as u64..end.min(((i + 1) * PART) as u64);
     each_part(
@@ -374,6 +423,8 @@ pub struct Desk {
     pub decoder: Decoder,
     /// The bytes of one as its file has them.
     pub packed: Buffer,
+    /// The same, unpacked, if a filter has sorted them.
+    shuffled: Buffer,
 }
 
 /// The same for a chunk whose blocks may be done by others: its file, and what was in it.
@@ -396,6 +447,7 @@ impl Desk {
             let result = work(desk);
             desk.decoder.shrink(MOST_KEPT);
             desk.packed.shrink(MOST_KEPT);
+            desk.shuffled.shrink(MOST_KEPT);
             result
         })
     }

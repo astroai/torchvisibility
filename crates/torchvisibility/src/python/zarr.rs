@@ -8,6 +8,7 @@ use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 use zarray::{Group, Kind, Value};
 
 use super::far::{Name, Source, away, name};
+use super::goal::Goal;
 use super::select;
 use crate::convert::span;
 
@@ -134,7 +135,7 @@ impl PyVariable {
             Ok(tuple) => tuple.clone(),
             Err(_) => PyTuple::new(py, [key])?,
         };
-        self.read(py, Some(&key), None, Library::PyTorch, None)
+        self.read(py, Some(&key), None, Library::PyTorch, None, None)
     }
 
     /// Read a part of the array, or all of it. Text comes as a list, or as lists in lists.
@@ -143,16 +144,19 @@ impl PyVariable {
     ///     section: numbers and slices for the axes.
     ///     out: a tensor of any library for the result, in the memory of the CPU.
     ///     library: torch, jax or numpy, or None for an array that any of them takes over.
+    ///     device: where tensors of PyTorch go, such as "cuda", if it is not the memory of the CPU.
     ///     threads: at most so many.
-    #[pyo3(signature = (section=None, *, out=None, library=Library::PyTorch, threads=None))]
-    fn read(
+    #[pyo3(signature = (section=None, *, out=None, library=Library::PyTorch, device=None, threads=None))]
+    fn read<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         section: Option<&Bound<'_, PyTuple>>,
         out: Option<&Bound<'_, PyAny>>,
         library: Library,
+        device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
+        let goal = Goal::new(py, library, device)?;
         let array = &self.0;
         let Kind::Number(dtype) = array.kind else {
             let texts = PyList::new(py, away(py, || array.texts())?)?;
@@ -184,7 +188,7 @@ impl PyVariable {
             array.read(&spans, made.bytes_mut(), threads)?;
             Ok(made)
         })?;
-        Ok(made.into_python(py, library)?.unbind())
+        Ok(goal.give(made)?.unbind())
     }
 
     fn __len__(&self) -> usize {

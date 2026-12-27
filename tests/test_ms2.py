@@ -137,6 +137,23 @@ def test_refusals(observation):
 
 
 @pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
+@pytest.mark.parametrize("device", ["cpu", "meta", "cuda"])
+def test_devices(observation, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("there is no GPU")
+    part, column = tv.open(observation).parts[0], tv.Table(observation)["DATA"]
+    found, expected = part.read(device=torch.device(device)), part.read()
+    found["column"], expected["column"] = column.read(device=device), column.read()
+    for name, values in expected.items():
+        assert (found[name].device.type, found[name].dtype, found[name].shape) == (device, values.dtype, values.shape)
+        assert device == "meta" or torch.equal(found[name].cpu(), values)
+    for wrong in [dict(device="a computer"), dict(device=device, library="jax")]:
+        for read in (part.read, column.read):
+            with pytest.raises((RuntimeError, TypeError), match="device"):
+                read(**wrong)
+
+
+@pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
 def test_jax(observation):
     """JAX makes 32 bits of 64 without a word, which would move the antennas."""
     jax = pytest.importorskip("jax")

@@ -24,6 +24,8 @@ COMPRESSORS_2 = {
     "zstd": numcodecs.Zstd(3),
     "gzip": numcodecs.GZip(3),
     "zlib": numcodecs.Zlib(3),
+    "bz2": numcodecs.BZ2(3),
+    "lz4": numcodecs.LZ4(1),
 }
 COMPRESSORS_3 = {
     "nothing": None,
@@ -31,6 +33,8 @@ COMPRESSORS_3 = {
     "blosc zstd": zarr.codecs.BloscCodec(cname="zstd", shuffle="bitshuffle"),
     "zstd": zarr.codecs.ZstdCodec(level=3),
     "gzip": zarr.codecs.GzipCodec(level=3),
+    "bz2": zarr.codecs.numcodecs.BZ2(level=3),
+    "lz4": zarr.codecs.numcodecs.LZ4(acceleration=1),
 }
 CASES = [(2, name) for name in COMPRESSORS_2] + [(3, name) for name in COMPRESSORS_3]
 TYPES = ["|b1", "|i1", "|u1", "<i2", ">i2", "<u2", "<i4", ">i4", "<i8", "<u8", "<f4", ">f4", "<f8", ">f8", "<c8"]
@@ -154,6 +158,30 @@ def test_shards_checksums_and_other_orders(tmp_path, has_shards):
         for threads in (1, 4) * 5:
             key = section(shape)
             same(variable.read(key, threads=threads), array[key])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_sorted_bytes(tmp_path, version):
+    """The filter shuffle of numcodecs, for numbers of the right size and of others, before a codec or alone."""
+    for i in range(60):
+        shape = tuple(int(length) for length in rng.integers(1, 40, 1 + i % 3))
+        chunks = tuple(int(rng.integers(1, length + 6)) for length in shape)
+        dtype = np.dtype(TYPES[i % len(TYPES)]).newbyteorder("<")
+        size = [dtype.itemsize, 1, dtype.itemsize * int(np.prod(chunks))][rng.integers(3)]
+        names = list(COMPRESSORS_2 if version == 2 else COMPRESSORS_3)
+        compressor = (COMPRESSORS_2 if version == 2 else COMPRESSORS_3)[names[i % len(names)]]
+        if version == 2:
+            options = {"filters": [numcodecs.Shuffle(size)], "compressors": compressor, "order": "CF"[i % 2]}
+        else:
+            shuffle = zarr.codecs.numcodecs.Shuffle(elementsize=size)
+            options = {"compressors": [shuffle, *([compressor] if compressor else [])]}
+        group = zarr.open_group(tmp_path / f"{i}.zarr", mode="w", zarr_format=version)
+        array = group.create_array("values", shape=shape, dtype=dtype, chunks=chunks, **options)
+        array[...] = numbers(dtype, shape)
+        variable = tv.Group(tmp_path / f"{i}.zarr")["values"]
+        same(variable[...], array[...])
+        key = section(shape)
+        same(variable.read(key), array[key])
 
 
 def test_other_order_of_version_2(tmp_path):
@@ -295,6 +323,7 @@ def test_out_and_libraries(tmp_path):
     assert variable.read((slice(1, 3),), out=out) is out
     same(out, array[1:3])
     np.testing.assert_array_equal(np.asarray(variable.read(library="jax")), array[...])
+    assert variable.read(device="meta").device.type == "meta"
     with pytest.raises(ValueError, match="out is a tensor of"):
         variable.read(out=out)
     with pytest.raises(IndexError):

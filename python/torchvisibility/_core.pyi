@@ -90,6 +90,7 @@ class Part:
         dtypes: Mapping[str, Any] | None = None,
         out: Mapping[str, Any] | None = None,
         library: Library = ...,
+        device: Any | None = None,
         threads: int | None = None,
     ) -> dict[str, Any]: ...
 
@@ -135,6 +136,7 @@ class Column:
         *,
         out: Any | None = None,
         library: Library = "torch",
+        device: Any | None = None,
         threads: int | None = None,
     ) -> Any: ...
 
@@ -174,6 +176,7 @@ class Variable:
         *,
         out: Any | None = None,
         library: Library = "torch",
+        device: Any | None = None,
         threads: int | None = None,
     ) -> Any: ...
 

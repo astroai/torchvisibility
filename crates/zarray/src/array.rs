@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bolide_base::steady::steady;
 use bolide_base::{DType, Error, Result};
 use serde_json::Value;
 
@@ -54,15 +55,14 @@ impl Array {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let is_text = |filter: &Value| filter.get("id").and_then(Value::as_str) == Some("vlen-utf8");
-        match (kind, filters) {
-            (Kind::Text, [filter]) if is_text(filter) => {}
+        let filters = match (kind, filters) {
+            (Kind::Text, [filter]) if is_text(filter) => &[],
             (Kind::Text, _) => return Err(unsupported!("the array holds objects of Python")),
-            (_, []) => {}
-            _ => return Err(unsupported!("chunks are written with the filters {filters:?}")),
-        }
+            _ => filters,
+        };
         let shape = lengths(about.get("shape"))?;
         let is_reversed = about.get("order").and_then(Value::as_str) == Some("F");
-        let codecs = Codecs::version_2(about.get("compressor"), shape.len(), is_reversed, is_swapped)?;
+        let codecs = Codecs::version_2(filters, about.get("compressor"), shape.len(), is_reversed, is_swapped)?;
         let dimensions = attributes.get("_ARRAY_DIMENSIONS").and_then(Value::as_array);
         Array {
             path: path.to_owned(),
@@ -112,8 +112,10 @@ impl Array {
             (chunks, codecs) = (inner, list(about.get("codecs")));
         }
         let codecs = Codecs::version_3(codecs, shape.len())?;
-        if kind == Kind::Text && codecs.order.is_some() {
-            return Err(unsupported!("text of any length has its axes in another order"));
+        if kind == Kind::Text && (codecs.order.is_some() || codecs.shuffled.is_some()) {
+            return Err(unsupported!(
+                "text of any length has its axes or bytes in another order"
+            ));
         }
         let keys = about.get("chunk_key_encoding");
         let separator = keys.and_then(|keys| keys.pointer("/configuration/separator")?.as_str());
@@ -236,7 +238,7 @@ impl Array {
         self.path.join(name)
     }
 
-    /// Let go of what is open of the file with this chunk, because it has changed.
+    /// Let go of what is open of the file with this chunk, because it may have changed.
     pub(crate) fn forget(&self, place: &[usize], opened: &Opened) {
         if let Some(shards) = &self.shards {
             opened.forget(shards.number(&shards.split(place).0));
@@ -350,20 +352,26 @@ impl Array {
     }
 
     fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<String>>> {
-        Room::with(|room| {
+        let mut tries = 0;
+        let read = |room: &mut Room| {
+            if tries > 0 {
+                self.forget(place, opened);
+            }
+            tries += 1;
             let Some(chunk) = self.chunk(place, opened)? else {
                 return Ok(None);
             };
-            chunk.read_at(room.packed.sized(chunk.size() as usize)?, 0)?;
-            if !chunk.is_same(true) {
-                return Err(changed(&chunk));
-            }
+            let result = chunk.read_at(room.packed.sized(chunk.size() as usize)?, 0);
+            chunk.check()?;
+            result?;
             let packed = self.codecs.checked(room.packed.bytes())?;
             // Nobody knows before how long it will be. Memory that stays empty costs nothing.
             let unpacked = room.chunk.sized(LONGEST_TEXT)?;
             let size = Desk::with(|desk| self.codecs.codec.decode(&mut desk.decoder, packed, unpacked))?;
             texts_of_any_length(&unpacked[..size]).map(Some)
-        })
+        };
+        let mut read = read;
+        steady(|| Room::with(&mut read))
     }
 }
 
@@ -395,12 +403,6 @@ fn texts_of_any_length(bytes: &[u8]) -> Result<Vec<String>> {
         rest = after;
     }
     Ok(texts)
-}
-
-/// What to say when the bytes of a chunk may not belong together.
-pub fn changed(chunk: &Chunk) -> Error {
-    let path = chunk.path().display();
-    Error::File(format!("{path}: another program changes this file while it is read"))
 }
 
 pub fn list(value: Option<&Value>) -> &[Value] {

@@ -9,6 +9,7 @@ use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyEllipsis, PyList, PyTuple};
 
+use super::goal::Goal;
 use super::select;
 
 /// A table of casacore, such as a Measurement Set, one of its subtables, a calibration table or an image of CASA.
@@ -146,7 +147,7 @@ impl PyColumn {
             Some(first) if !first.is_instance_of::<PyEllipsis>() => (Some(first), key.get_slice(1, key.len())),
             _ => (None, key),
         };
-        self.read(py, rows.as_ref(), Some(&section), None, Library::PyTorch, None)
+        self.read(py, rows.as_ref(), Some(&section), None, Library::PyTorch, None, None)
     }
 
     /// Read some rows, or all of them.
@@ -156,17 +157,21 @@ impl PyColumn {
     ///     section: which part of every cell, as a tuple of numbers and slices.
     ///     out: a tensor of any library for the result, in the memory of the CPU.
     ///     library: torch, jax or numpy, or None for an array that any of them takes over.
+    ///     device: where tensors of PyTorch go, such as "cuda", if it is not the memory of the CPU.
     ///     threads: at most so many.
-    #[pyo3(signature = (rows=None, section=None, *, out=None, library=Library::PyTorch, threads=None))]
-    fn read(
+    #[pyo3(signature = (rows=None, section=None, *, out=None, library=Library::PyTorch, device=None, threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn read<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         rows: Option<&Bound<'_, PyAny>>,
         section: Option<&Bound<'_, PyTuple>>,
         out: Option<&Bound<'_, PyAny>>,
         library: Library,
+        device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
+        let goal = Goal::new(py, library, device)?;
         let (rows, is_single) = select::rows(rows, self.rows)?;
         if self.is_text() {
             return self.read_text(py, &rows, is_single);
@@ -190,7 +195,7 @@ impl PyColumn {
             self.column.read(&rows, &section, array.bytes_mut(), threads)?;
             Ok::<_, Error>(array)
         })?;
-        Ok(array.into_python(py, library)?.unbind())
+        Ok(goal.give(array)?.unbind())
     }
 
     fn __repr__(&self) -> String {

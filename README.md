@@ -16,6 +16,7 @@ part[:1000]  # a dict of tensors: vis, flags, weights and uvw
 part[[7, 3, 900], 10:20, "XX"]  # rows in any order, ten channels, one polarization
 part.read(slice(0, 512), quantities=["vis", "uvw", "time", "antenna1", "antenna2"], dtypes={"uvw": "float32"})
 part.read(slice(512, 1024), out=batch)  # into tensors that are there already
+part.read(slice(512, 1024), device="cuda")  # to a GPU
 part.read(data="CORRECTED_DATA")  # part.data has the names
 ```
 
@@ -47,7 +48,8 @@ A read uses all processors, or as many as `threads=` says. On a disk or a networ
 for what comes next before it needs it.
 
 If another program writes to a file during a read, it is read again, and there is an error if the changes do not stop.
-What is missing in a file is an error too, and never zeros.
+Only writes to a mapping of the file, and those past the memory of the system (`O_DIRECT`), can go unnoticed. What is
+missing in a file is an error too, and never zeros.
 
 Batches of a few rows often come from the same compressed chunk of Zarr or HDF5. What is unpacked for the second
 time stays in memory for the next batch, up to 256 MB in each process. `tv.keep_unpacked(bytes)` changes that limit, and
@@ -93,7 +95,7 @@ group["weather_xds/TEMPERATURE"][...]
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
 | `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
-| `zarray` | arrays of Zarr 2 and 3, also in shards and on servers, with Blosc, Zstandard, gzip and zlib |
+| `zarray` | arrays of Zarr 2 and 3, also in shards and on servers, with Blosc, Zstandard, LZ4, gzip, zlib and bzip2 |
 | `gather` | reads many small pieces of a file with few reads, and asks for them ahead of time where that helps |
 
 ```rust,no_run
@@ -137,6 +139,6 @@ torchhdf5-codecs = { path = "torchhdf5/codecs" }
 
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
 
-[docs/speed.md](docs/speed.md) says how fast it is: about 5 times casacore and 3 times arcae on average, 20 to 30 times
-pyuvdata and 20 to 230 times xradio. [docs/tiled.md](docs/tiled.md) describes the tiled columns of casacore, which no
-other document does.
+[docs/speed.md](docs/speed.md) says how fast it is: on average about 7 times as fast as casacore, 4.5 times as fast
+as arcae and 9 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) describes
+the tiled columns of casacore, which no other document does.

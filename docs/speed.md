@@ -23,14 +23,19 @@ milliseconds a read of vis, flags, weights and uvw takes. One thread, unless the
 
 | question | torchvisibility | other |
 | --- | --- | --- |
-| ALMA in version 4, one of 92 partitions, from opening on | 34 | xradio 2,710 |
-| the same with 4 threads | 14 | xradio 3,160 |
+| ALMA in version 4, one of 92 partitions, from opening on | 36 | xradio 2,360 |
+| the same with 4 threads | 14 | xradio 2,800 |
+| SKA-Mid in version 4, all of 179,645 rows × 3 channels × 4, from opening on | 9.5 | xradio 53 |
+| the same with 4 threads | 4.8 | xradio 47 |
+| VLA in version 4, 1024 random rows, from opening on | 1.6 | xradio 101 |
 | UVFITS of the VLA, everything | 1.0 | pyuvdata 27 |
 | UVFITS of MWA, everything | 1.1 | pyuvdata 22 |
 | UVH5 of HERA, everything | 0.4 | pyuvdata 12 |
 
 Over 29 questions about Measurement Sets, the geometric mean is 7.0 times as fast as casacore. Over the 25 that arcae
-can answer, it is 4.5 times as fast as arcae. Such averages differ by a quarter between machines of the same kind.
+can answer, it is 4.5 times as fast as arcae. Over 25 questions about version 4, also from disks and servers, it is 9.3
+times as fast as xradio, and never less than 2.2 times. Such averages differ by a quarter between machines of the same
+kind.
 
 It is less than twice as fast as casacore for files that are not in memory (1.3 to 1.5), because then the disk decides.
 All of ALMA takes 298 ms from the disk, and 284 ms if one only reads the files with its tiles and does nothing with

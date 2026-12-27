@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bolide_base::Result;
+use bolide_base::steady::steady;
 use gather::{Disk, Origin};
 
 /// The files of one table, and the way to other tables.
@@ -17,8 +18,13 @@ pub trait Folder: Send + Sync {
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>>;
 
     fn read(&self, name: &str) -> Result<Vec<u8>> {
-        let file = self.open(name)?;
-        file.read_range(0..file.size())
+        steady(|| {
+            let file = self.open(name)?;
+            let bytes = file.read_range(0..file.size());
+            // It may be longer by now.
+            file.disk().map_or(Ok(()), |disk| disk.file().check())?;
+            bytes
+        })
     }
 }
 

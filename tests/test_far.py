@@ -10,6 +10,8 @@ import pickle
 import random
 import shutil
 import signal
+import subprocess
+import sys
 import threading
 import time
 
@@ -265,6 +267,50 @@ def test_a_data_loader(server, way):
 
 def first(found):
     return found[0]["vis"]
+
+
+# A program of its own, because it can wait for ever.
+FORKS = """
+import gc, os, sys
+import torch, torchvisibility as tv
+
+address, near, goes_on = sys.argv[1], tv.open(sys.argv[2]).parts[0].read(), sys.argv[3] == "True"
+# After a fork, PyTorch waits for ever with more.
+torch.set_num_threads(1)
+
+def is_right(observation):
+    return all(torch.equal(value, near[name]) for name, value in observation.parts[0].read().items())
+
+observation = tv.open(address)
+assert is_right(observation)
+for _ in range(4):
+    if not goes_on:
+        # Only fsspec knows the connections now. It forgets them in a new process, and then they could be closed.
+        observation = None
+    if child := os.fork():
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    else:
+        code = 1
+        try:
+            found = is_right(observation or tv.open(address))
+            observation = None
+            gc.collect()
+            code = 0 if found else 2
+        finally:
+            os._exit(code)
+    # The connections of this process are still what it waits for.
+    assert is_right(observation or tv.open(address))
+print("done")
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+@pytest.mark.parametrize("goes_on", [True, False])
+def test_after_a_fork(server, goes_on):
+    """A child must not close what its parent waits for."""
+    command = [sys.executable, "-c", FORKS, link(server, SMALL), SMALL, str(goes_on)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    assert done.stdout == "done\n", done.stderr[-2000:]
 
 
 async def inside_of_a_loop(path, folder):

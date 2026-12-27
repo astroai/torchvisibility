@@ -12,7 +12,7 @@ use std::thread;
 use bolide_base::file::check;
 use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
 use bolide_base::{Error, Result, Source, pool, stores};
-pub use disk::{Disk, Goal, Origin, Plan, in_order, past_the_cache};
+pub use disk::{Disk, Goal, Origin, Plan, in_order, past_the_cache, steady};
 use smallvec::{SmallVec, smallvec};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
@@ -262,7 +262,9 @@ impl<'a> Gather<'a> {
             }
         };
         let (source, encoding, scratch) = (self.source, self.encoding, &mut self.scratch);
-        source.steady(&mut || read(&**source, encoding, &blocks, out, is_past, scratch))?;
+        steady(&**source, out, |out| {
+            read(&**source, encoding, &blocks, out, is_past, scratch)
+        })?;
         blocks.clear();
         self.blocks = blocks;
         Ok(())
@@ -758,7 +760,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("gather-{}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let disk: Arc<dyn Origin> = Arc::new(Disk::open(&path).unwrap());
-        std::fs::remove_file(&path).unwrap();
         assert!(disk.look(0..disk.size()).is_some());
         let encodings = [
             Encoding::Bits,
@@ -855,5 +856,6 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_file(&path).unwrap();
     }
 }

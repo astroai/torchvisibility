@@ -90,7 +90,7 @@ These are errors that say what the file has, because the numbers would be wrong 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
 - UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
 - columns that Dysco has compressed, and storage managers that are hardly used: `StManAipsIO`, `MultiFile`, `Adios2`;
-- Zarr with filters of version 2, or with several compressors after another;
+- Zarr with other filters than `shuffle`, or with several compressors after another;
 - Measurement Sets of version 2 and UVFITS on a server;
 - fields that follow an ephemeris and have rates of their own, because CASA leaves the ephemeris out then;
 - UVH5 with polarizations of their own for each spectral window, or with antennas that are not on the Earth.

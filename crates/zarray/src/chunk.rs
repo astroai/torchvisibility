@@ -10,6 +10,7 @@ use std::sync::Arc;
 use bolide_base::file::Bytes;
 use bolide_base::lock::Lock;
 use bolide_base::recent::Recent;
+use bolide_base::steady::{print, steady_by};
 use bolide_base::{Error, Result, Source, Version};
 use gather::{Disk, Origin};
 use serde_json::Value;
@@ -62,8 +63,6 @@ pub struct Shard {
 pub struct Chunk {
     home: Home,
     range: Range<u64>,
-    /// Whether the place comes from a table.
-    is_part: bool,
 }
 
 enum Home {
@@ -106,7 +105,7 @@ impl Shards {
             return Err(damaged!("no shard has {counts:?} chunks"));
         }
         let codecs = Codecs::version_3(list(about.get("index_codecs")), 1)?;
-        if codecs.codec != Codec::Nothing {
+        if codecs.codec != Codec::Nothing || codecs.shuffled.is_some() {
             return Err(unsupported!("the tables of shards are compressed"));
         }
         let starts_with_table = match about.get("index_location").and_then(Value::as_str) {
@@ -137,8 +136,17 @@ impl Shards {
 
     /// Open the shard with this number, if there is such a file.
     pub fn open(&self, number: usize, path: &Path) -> Result<Option<Shard>> {
-        let Some(file) = open(path)? else { return Ok(None) };
-        let explain = |error: Error| error.at(path.display());
+        let once = || {
+            let Some(file) = open(path)? else { return Ok(None) };
+            let shard = self.with_table(number, file.clone());
+            // If the table is at the end, it is somewhere else when the file gets longer.
+            file.file().check()?;
+            shard.map(Some)
+        };
+        steady_by(once, |shard| print(&shard.as_ref().map(|shard| &shard.table.chunks)))
+    }
+
+    fn with_table(&self, number: usize, file: Arc<Disk>) -> Result<Shard> {
         let known = self
             .tables
             .get(number)
@@ -146,17 +154,20 @@ impl Shards {
         let table = match known {
             Some(table) => table,
             None => {
-                let table = Arc::new(self.read(&file).map_err(explain)?);
+                let table = self
+                    .read(&file)
+                    .map_err(|error| error.at(file.file().path().display()))?;
+                let table = Arc::new(table);
                 if file.file().is_settled() {
                     self.keep(number, &table);
                 }
                 table
             }
         };
-        Ok(Some(Shard {
+        Ok(Shard {
             file: Some(file),
             table,
-        }))
+        })
     }
 
     fn keep(&self, number: usize, table: &Arc<Table>) {
@@ -266,7 +277,6 @@ impl Shard {
         Ok(place.map(|range| Chunk {
             home: Home::Disk(file.clone()),
             range,
-            is_part: true,
         }))
     }
 }
@@ -277,7 +287,6 @@ impl Chunk {
         let chunk = |file: Arc<Disk>| Chunk {
             range: 0..file.size(),
             home: Home::Disk(file),
-            is_part: false,
         };
         Ok(open(path)?.map(chunk))
     }
@@ -286,7 +295,6 @@ impl Chunk {
         Chunk {
             range: 0..bytes.get().len() as u64,
             home: Home::Memory(bytes, path),
-            is_part: false,
         }
     }
 
@@ -365,9 +373,9 @@ impl Chunk {
         }
     }
 
-    /// Whether what was read of it belongs together. What is read at once always does.
-    pub fn is_same(&self, is_whole: bool) -> bool {
-        is_whole && !self.is_part || self.disk().is_none_or(|file| file.file().is_unchanged())
+    /// See whether what was read of it belongs together, and tell [`steady_by`] if not.
+    pub fn check(&self) -> Result<()> {
+        self.disk().map_or(Ok(()), |file| file.file().check())
     }
 }
 

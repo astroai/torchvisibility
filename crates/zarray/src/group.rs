@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use bolide_base::slow::{Timed, is_slow};
+use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source};
 use gather::Disk;
 use serde_json::Value;
@@ -208,15 +209,20 @@ fn read(path: &Path, far: Option<&Arc<Far>>) -> Result<Option<Vec<u8>>> {
     if let Some(far) = far {
         return far.description(path);
     }
-    let file = match Disk::open(path) {
-        Ok(file) => file,
-        Err(Error::Missing(_)) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if file.size() > LONGEST {
-        return Err(damaged!("{}: this file is too long", path.display()));
-    }
-    file.read_range(0..file.size()).map(Some)
+    steady(|| {
+        let file = match Disk::open(path) {
+            Ok(file) => file,
+            Err(Error::Missing(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if file.size() > LONGEST {
+            return Err(damaged!("{}: this file is too long", path.display()));
+        }
+        let bytes = file.read_range(0..file.size());
+        // It may be longer by now.
+        file.file().check()?;
+        bytes.map(Some)
+    })
 }
 
 fn map(value: Option<Value>) -> Map {

@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use super::far::{Name, Source, away, name};
+use super::goal::Goal;
 use super::select;
 use crate::{Observation, Part, Quantity, Selection, Span};
 
@@ -262,7 +263,19 @@ impl PyPart {
         }
         let mut keys = keys.iter();
         let (rows, channels, polarizations) = (keys.next(), keys.next(), keys.next());
-        self.read(py, rows, channels, polarizations, None, None, None, None, None, None)
+        self.read(
+            py,
+            rows,
+            channels,
+            polarizations,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Read some rows, or all of them, as a dictionary of tensors.
@@ -278,9 +291,10 @@ impl PyPart {
     ///     dtypes: a type for each quantity that should not have the type of the file, as in {"uvw": "float32"}.
     ///     out: a dictionary of tensors of any library for the results, in the memory of the CPU.
     ///     library: torch, jax or numpy, if it is not the one that the observation was opened with.
+    ///     device: where tensors of PyTorch go, such as "cuda", if it is not the memory of the CPU.
     ///     threads: at most so many.
     #[pyo3(signature = (rows=None, channels=None, polarizations=None, *, quantities=None, data=None, dtypes=None,
-                        out=None, library=None, threads=None))]
+                        out=None, library=None, device=None, threads=None))]
     #[allow(clippy::too_many_arguments)]
     fn read<'py>(
         &self,
@@ -293,8 +307,10 @@ impl PyPart {
         dtypes: Option<&Bound<'py, PyDict>>,
         out: Option<&Bound<'py, PyDict>>,
         library: Option<Library>,
+        device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let goal = Goal::new(py, library.unwrap_or(self.library), device)?;
         let part = &*self.part;
         let (rows, is_single) = select::rows(rows, part.rows)?;
         let (channels, keeps_channels) = select::axis(channels, part.channels())?;
@@ -364,9 +380,7 @@ impl PyPart {
         let result = PyDict::new(py);
         for ((name, given), (.., target)) in names.iter().zip(givens).zip(made) {
             match target {
-                Target::Own(array) => {
-                    result.set_item(name, array.into_python(py, library.unwrap_or(self.library))?)?;
-                }
+                Target::Own(array) => result.set_item(name, goal.give(array)?)?,
                 Target::Given(_) => result.set_item(name, given)?,
             }
         }

@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 
 # So often does a server get the same question, if it has no answer that is worth something.
@@ -10,6 +11,19 @@ TRIES = 4
 CONNECTIONS = 64
 
 NOBODY = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+
+# The file systems of this process, and those of the processes that it was forked from. A child has the connections of
+# its parent as well. If such a file system lost its last user there, it would close them, and take them out of the list
+# of what the parent waits for, which both share. Then the parent would wait for its server for ever.
+OURS, INHERITED = weakref.WeakValueDictionary(), []
+
+if hasattr(os, "register_at_fork"):
+    # They get another user before the fork, because fsspec forgets them right after it.
+    os.register_at_fork(
+        before=lambda: INHERITED.append([system() for system in OURS.valuerefs()]),
+        after_in_parent=INHERITED.pop,
+        after_in_child=OURS.clear,
+    )
 
 
 class Store:
@@ -33,6 +47,7 @@ class Store:
             self.name = self.system.unstrip_protocol(path).rstrip("/")
         self.path = path.rstrip("/")
         self.process = None
+        OURS[id(self.system)] = self.system
 
     def begin(self):
         """Get ready in this process. A child process can use nothing that has threads of its parent."""
@@ -44,6 +59,7 @@ class Store:
         if self.process is not None or is_foreign or getattr(old, "_pid", os.getpid()) != os.getpid():
             changes = {"asynchronous": False} if is_foreign else {}
             self.system = type(old)(*old.storage_args, **{**old.storage_options, **changes})
+            OURS[id(self.system)] = self.system
         # Nobody knows which of the others can do several things at the same time.
         self.worker = None if self.system.async_impl else ThreadPoolExecutor(1)
         self.process = os.getpid()

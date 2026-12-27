@@ -372,7 +372,7 @@ impl Groups {
     /// The rows in which a parameter has this value.
     fn rows_where(&self, name: &str, wanted: f64) -> Result<Rows<'static>> {
         let mut rows = Vec::new();
-        self.file.steady(&mut || {
+        self.file.steady(&mut rows, |rows| {
             rows.clear();
             self.visit(
                 &Rows::Range(0..self.count),
@@ -499,7 +499,7 @@ impl Reader for Band {
             });
             let ranges: Vec<Vec<_>> = ranges.collect();
             if let Some(way) = groups.file.way(&gather::in_order(ranges.concat())) {
-                return groups.file.steady(&mut || {
+                return groups.file.steady(&mut parts, |parts| {
                     let jobs = parts.iter_mut().zip(ranges.iter().cloned());
                     way.read_each(jobs.collect(), threads, |(part, outs), loaded| {
                         self.read_part(&rows.part(part.clone()), &places, outs, &loaded)
@@ -516,7 +516,7 @@ impl Reader for Band {
                 let rows = rows.part(part);
                 groups
                     .file
-                    .steady(&mut || self.read_part(&rows, &places, &mut outs, &[]))
+                    .steady(&mut outs, |outs| self.read_part(&rows, &places, outs, &[]))
             },
         )
     }

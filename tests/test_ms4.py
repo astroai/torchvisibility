@@ -217,6 +217,51 @@ def test_what_is_left_out(small):
     assert found["integration_time"].unique().tolist() == [group["time"].attrs["integration_time"]["data"]]
 
 
+@pytest.mark.filterwarnings("ignore:invalid value")
+@pytest.mark.parametrize("seed", range(12))
+def test_any_rows_of_any_chunks(small, seed):
+    """Rows can be alone or next to each other, there more than once, and spread over chunks in every way."""
+    path, group = small
+    rng = np.random.default_rng(seed)
+    names = ["VISIBILITY", "FLAG", "WEIGHT", "UVW", "EFFECTIVE_INTEGRATION_TIME"]
+    expected = {}
+    for name in names:
+        old = group[name]
+        attributes, axes, old = old.attrs.asdict(), old.metadata.dimension_names, old[...]
+        values = np.frombuffer(rng.bytes(old.nbytes), old.dtype).reshape(old.shape) if name != "FLAG" else old
+        codec = [None, zarr.codecs.BloscCodec(cname="lz4"), zarr.codecs.ZstdCodec()][rng.integers(3)]
+        # Some chunks are longer than their axis.
+        chunks = [int(rng.integers(1, n + n // 2 + 2)) if rng.random() < 0.7 else n for n in values.shape]
+        array = group.create_array(
+            name,
+            shape=values.shape,
+            dtype=values.dtype,
+            chunks=chunks,
+            compressors=codec,
+            attributes=attributes,
+            dimension_names=axes,
+            overwrite=True,
+        )
+        array[...] = values
+        expected[name] = values.reshape(-1, *values.shape[2:])
+    vis, flags, weights, uvw, seconds = expected.values()
+    expected = {"vis": vis, "flags": (flags != 0) | np.isnan(seconds)[:, None, None], "weights": weights}
+    expected |= {"uvw": uvw, "integration_time": seconds}
+    part = tv.open(path, library="numpy").parts[0]
+    count = len(part)
+    for _ in range(12):
+        starts = rng.integers(0, count, rng.integers(1, 30))
+        most = [1, 3, count][rng.integers(3)]
+        rows = np.concatenate([np.arange(start, min(count, start + rng.integers(1, most + 1))) for start in starts])
+        rows = [rows, rows[::-1], np.unique(rows), np.arange(count)][rng.integers(4)]
+        spans = [slice(None), slice(*np.sort(rng.integers(0, part.shape[1] + 1, 2)), rng.integers(1, 4)), slice(0, 1)]
+        channels = spans[rng.integers(3)]
+        found = part.read(rows, channels, quantities=list(expected), threads=int(rng.integers(1, 4)))
+        for name, values in expected.items():
+            values = values[rows][:, channels] if values.ndim == 3 else values[rows]
+            np.testing.assert_array_equal(found[name], values, err_msg=name, strict=True)
+
+
 def test_no_measurement_set(tmp_path):
     zarr.open_group(tmp_path, mode="w").create_group("something")
     with pytest.raises(NotImplementedError, match="`Group` reads it"):

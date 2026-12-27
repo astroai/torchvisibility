@@ -1,6 +1,7 @@
 //! The module `torchvisibility._core`.
 
 mod far;
+mod goal;
 mod observation;
 mod select;
 mod table;
