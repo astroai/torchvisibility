@@ -44,6 +44,36 @@ them.
 xradio opens all partitions with their coordinates before it reads one, and that takes most of its time.
 `torchvisibility` opens the partitions of a processing set with all processors, also when a read may use one thread.
 
+## With 16 threads
+
+A node of CANFAR with 16 cores of an Intel Xeon Platinum 8568Y+ to itself, files in memory, and the same questions of
+`io-harness`. casacore always reads with one thread. xradio takes longer with 16 than with one. Milliseconds:
+
+| question | 1 thread | 16 threads | other, 1 thread | other, 16 threads |
+| --- | --- | --- | --- | --- |
+| ALMA, everything | 83 | 16 | casacore 255 | 257 |
+| VLA, everything | 15 | 3.6 | casacore 51 | 55 |
+| VLASS, a part whose rows alternate with others | 16 | 12 | casacore 65 | 60 |
+| SKA-Mid, everything | 9.0 | 4.4 | casacore 23 | 26 |
+| HL Tau, 2.9 GB, everything | 684 | 424 | casacore 3,600 | 3,640 |
+| ALMA in version 4, one of 92 partitions, from opening on | 66 | 17 | xradio 4,670 | 8,790 |
+| VLA in version 4, from opening on | 28 | 18 | xradio 258 | 427 |
+| SKA-Mid in version 4, from opening on | 14 | 6.6 | xradio 93 | 132 |
+
+The geometric mean over all questions there is 7.3 times as fast as casacore (37 questions) and 10.3 times as fast as
+xradio (33 questions).
+
+Stores with shards have many small chunks, and often one for each polarization, so their values alternate in the result
+every few bytes. Several chunks are unpacked first, and then their values go to the result together, as many at a time as
+fit into the cache. Milliseconds for one partition on the same node, from opening on:
+
+| store | 1 thread | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- |
+| VLA with shards, chunks of 1525 times × 1 baseline × 11 channels × 1 polarization | 75 | 35 | 30 | 27 |
+| SKA-Mid with shards, chunks of 16 × 316 × 1 × 1 | 34 | 14 | 12 | 11 |
+
+An array of 184 MB in 16 chunks that Zstandard has compressed takes 173 milliseconds with 4 threads and 50 with 16.
+
 ## Small batches
 
 Whoever trains a network reads a few rows after the other. Of a compressed store, that is a small part of a block that

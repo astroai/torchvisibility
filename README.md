@@ -142,5 +142,5 @@ torchhdf5-codecs = { path = "torchhdf5/codecs" }
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
 
 [docs/speed.md](docs/speed.md) says how fast it is: on average about 7 times as fast as casacore, 4.5 times as fast
-as arcae and 9 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) describes
+as arcae and 10 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) describes
 the tiled columns of casacore, which no other document does.

@@ -23,6 +23,7 @@ pub mod far;
 mod group;
 mod kept;
 mod kind;
+mod part;
 mod read;
 
 pub use array::Array;

@@ -115,6 +115,22 @@ def test_large_chunks(tmp_path, version, compressor):
             same(variable.read(section, threads=threads), array[key])
 
 
+@pytest.mark.parametrize("compressor", ["nothing", "blosc lz4", "zstd"])
+@pytest.mark.parametrize("chunks", [(2, 900, 7, 1), (6, 900, 40, 1)], ids=["small", "large"])
+def test_values_from_several_chunks(tmp_path, chunks, compressor):
+    """Every polarization has its own chunks, so what is next to each other in the result comes from several of them."""
+    values = numbers("<c8", (6, 900, 40, 5))
+    # Nobody writes chunks without a value.
+    values[:, :, 7:14, 1] = values[:2, :, :, 2:4] = values[..., 4] = 0
+    write(tmp_path / "a.zarr", 3, values, chunks, compressor)
+    variable = tv.Group(tmp_path / "a.zarr")["values"]
+    for threads in (1, 4, 100):
+        same(variable.read(threads=threads), values)
+        for _ in range(6):
+            key = section(values.shape)
+            same(variable.read(key, threads=threads), values[key])
+
+
 def random_codecs(shape):
     """Any order of the axes, any compressor, and maybe a checksum."""
     order = tuple(int(axis) for axis in rng.permutation(len(shape)))
@@ -262,6 +278,17 @@ def test_chunks_that_nobody_wrote(tmp_path, version, fill):
         array = group.create_array("values", shape=(9, 9), dtype=dtype, chunks=(2, 4), fill_value=fill, **serializer)
         array[3:5, 2:7] = 3
         same(tv.Group(path)["values"][...], array[...])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("chunks", [(2, 1 << 40), (1 << 40, 1), (1 << 20, 1 << 20)])
+def test_chunks_that_are_larger_than_the_array(tmp_path, version, chunks):
+    """Memory is only for what the array has, and a chunk that is not there takes none."""
+    group = zarr.open_group(tmp_path / "a.zarr", mode="w", zarr_format=version)
+    group.create_array("values", shape=(6, 40), dtype="<f8", chunks=chunks, fill_value=3.5)
+    values = tv.Group(tmp_path / "a.zarr")["values"]
+    same(values.read(), np.full((6, 40), 3.5))
+    same(values.read((slice(1, 5), slice(3, 30, 4))), np.full((4, 7), 3.5))
 
 
 @pytest.mark.parametrize("version", [2, 3])

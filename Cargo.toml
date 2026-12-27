@@ -10,9 +10,9 @@ license = "MIT"
 
 [workspace.dependencies]
 # Both are repositories of their own. torchhdf5 has to name the same commit of bolide, or its arrays are of another type.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "3967e7bf3726be9273acf7864ec7d09db444219e" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "6c8b8c64d37fb97aad15d33d786c965d18853a21" }
-torchhdf5-codecs = { git = "https://github.com/astroai/torchhdf5", rev = "6c8b8c64d37fb97aad15d33d786c965d18853a21" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "4ffbf4bf875023d455b65fad13d4ecc3591ae677" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "b17c4f036c23b455058e4524d5ccb4a12903098d" }
+torchhdf5-codecs = { git = "https://github.com/astroai/torchhdf5", rev = "b17c4f036c23b455058e4524d5ccb4a12903098d" }
 gather = { path = "crates/gather" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }

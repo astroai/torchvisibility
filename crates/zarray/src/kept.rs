@@ -14,7 +14,7 @@ use bolide_base::recent::Recent;
 
 use crate::chunk::Chunk;
 use crate::far::Piece;
-use crate::read::{self, Run};
+use crate::part::{self, Run};
 
 /// So many bytes can stay before the first of them have to be of use.
 const CREDIT: isize = 256 << 20;
@@ -149,6 +149,11 @@ impl Kept {
 }
 
 impl Found {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
     pub fn is_all(&self) -> bool {
         self.is_all
     }
@@ -181,13 +186,16 @@ impl Found {
     /// Copy parts of a row, which are in the blocks that are here, or else in `chunk`.
     pub fn copy(&self, chunk: &[u8], row: Range<usize>, out: &mut [u8], runs: &[Run]) {
         if self.blocks.is_empty() {
-            return read::copy(&chunk[row], out, runs);
+            return part::copy([&chunk[row.clone()]], row.len(), out, out.len(), runs);
         }
         let (first, last) = (row.start / self.size, (row.end - 1) / self.size);
         if first == last {
             return match self.block(first) {
-                Some(block) => read::copy(&block[row.start - first * self.size..], out, runs),
-                None => read::copy(&chunk[row], out, runs),
+                Some(block) => {
+                    let row = row.start - first * self.size..row.end - first * self.size;
+                    part::copy([&block[row.clone()]], row.len(), out, out.len(), runs);
+                }
+                None => part::copy([&chunk[row.clone()]], row.len(), out, out.len(), runs),
             };
         }
         for run in runs {

@@ -87,14 +87,11 @@ pub fn open(group: &Group) -> Result<Observation> {
     let mut scan_names = Vec::new();
     // Most telescopes count their scans.
     let is_number = |scan: &String| scan.parse::<i32>().is_ok_and(|number| number.to_string() == *scan);
-    let scans = || partitions.iter().flat_map(|partition| each_once(&partition.scans));
+    let scans = || partitions.iter().flat_map(|partition| &partition.scans);
     if !scans().all(|(scan, _)| is_number(scan)) {
         let mut seen = HashSet::new();
-        scan_names.extend(
-            scans()
-                .filter(|(scan, _)| seen.insert(*scan))
-                .map(|(scan, _)| scan.clone()),
-        );
+        let names = scans().map(|(scan, _)| scan);
+        scan_names.extend(names.filter(|scan| seen.insert(*scan)).cloned());
     }
     let mut known = Known {
         scans: scan_names.iter().cloned().zip(0..).collect(),
@@ -183,6 +180,9 @@ fn natural(name: &str) -> Vec<(String, u64)> {
     parts
 }
 
+/// Values that mostly come many times in a row, such as the scan of each time: every one once, and how often it comes.
+type Runs<T> = Vec<(T, usize)>;
+
 /// What the file says about one part.
 struct Partition {
     path: PathBuf,
@@ -197,10 +197,10 @@ struct Partition {
     polarizations: Vec<String>,
     /// For every baseline, if they differ.
     mixed_polarizations: Vec<Vec<String>>,
-    /// For every time, or nothing if the file does not say.
-    scans: Vec<String>,
-    /// The fields that belong to each group of data: all of them, and for every time which it is.
-    fields: Vec<(Vec<Field>, Vec<usize>)>,
+    /// Of all times, or nothing if the file does not say.
+    scans: Runs<String>,
+    /// The fields that belong to each group of data: all of them, and which one it was at each time.
+    fields: Vec<(Vec<Field>, Runs<usize>)>,
     grid: Grid,
 }
 
@@ -340,15 +340,15 @@ impl Partition {
             constant(&time.attributes, "integration_time").map_or(IntegrationTime::Unknown, IntegrationTime::Same)
         };
         let scans = if group.has("scan_name") {
-            group.array("scan_name")?.texts()?
+            group.array("scan_name")?.runs_of_text()?
         } else {
             Vec::new()
         };
-        if !scans.is_empty() && scans.len() != times.len() {
+        let count = length(&scans);
+        if count > 0 && count != times.len() {
             return Err(damaged!(
-                "there are {} times, and {} of them have a scan",
-                times.len(),
-                scans.len()
+                "there are {} times, and {count} of them have a scan",
+                times.len()
             ));
         }
         let width = constant(&frequency.attributes, "channel_width");
@@ -448,8 +448,8 @@ impl Axes {
     }
 }
 
-/// All fields that a data group speaks of, and for each time which of them it is.
-fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>, Vec<usize>)> {
+/// All fields that a data group speaks of, and which of them it is at each time.
+fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>, Runs<usize>)> {
     // A single dish has no phase center.
     let Some(center) = CENTERS.into_iter().find(|name| about.has(name)) else {
         return Ok((Vec::new(), Vec::new()));
@@ -467,9 +467,9 @@ fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>,
     }
     let frame = frame(text(&center.attributes, "frame").unwrap_or_default(), None);
     let angles = directions.as_chunks().0;
-    let mine = group.array("field_name")?.texts()?;
-    if mine.len() != times.len() {
-        let count = mine.len();
+    let mine = group.array("field_name")?.runs_of_text()?;
+    let count = length(&mine);
+    if count != times.len() {
         return Err(damaged!(
             "there are {} times, and {count} of them have a field",
             times.len()
@@ -477,7 +477,7 @@ fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>,
     }
     // Something that moves has a direction for each time.
     let moves = names.len() == times.len() && center.dimensions.first().is_some_and(|name| name == "time");
-    if moves && names != mine {
+    if moves && !mine.iter().flat_map(|(name, n)| iter::repeat_n(name, *n)).eq(&names) {
         let path = about.path().display();
         return Err(damaged!("{path}: the fields are others than in the group around it"));
     }
@@ -488,14 +488,14 @@ fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>,
     let mut fields = Vec::new();
     let mut numbers = HashMap::new();
     let mut seen = Vec::new();
-    for name in mine {
+    for (name, count) in mine {
         let Some(&place) = places.get(name.as_str()) else {
             return Err(damaged!(
                 "{}: there is nothing about the field {name}",
                 about.path().display()
             ));
         };
-        seen.push(*numbers.entry(place).or_insert_with(|| {
+        let number = *numbers.entry(place).or_insert_with(|| {
             let motion = moves.then(|| {
                 let mine = (0..names.len()).filter(|&i| names[i] == name);
                 let directions = Directions::new(mine.map(|i| (times[i], angles[i])).collect());
@@ -511,7 +511,8 @@ fn fields_of(group: &Group, about: &Group, times: &[f64]) -> Result<(Vec<Field>,
                 motion,
             });
             fields.len() - 1
-        }));
+        });
+        seen.push((number, count));
     }
     Ok((fields, seen))
 }
@@ -580,13 +581,17 @@ impl Known {
         }
         for (data, (fields, seen)) in grid.data.iter_mut().zip(partition.fields) {
             let places: Vec<_> = fields.into_iter().map(|field| self.add_field(field)).collect();
-            data.fields = (!places.is_empty()).then(|| seen.iter().map(|&field| places[field]).collect());
+            let seen = seen
+                .iter()
+                .flat_map(|&(field, count)| iter::repeat_n(places[field], count));
+            data.fields = (!places.is_empty()).then(|| seen.collect());
         }
         let number = |scan: &String| match self.scans.is_empty() {
             true => scan.parse().ok(),
             false => self.scans.get(scan).copied(),
         };
-        let scans = each_once(&partition.scans).map(|(scan, times)| Some(iter::repeat_n(number(scan)?, times)));
+        let scans = partition.scans.iter();
+        let scans = scans.map(|(scan, times)| Some(iter::repeat_n(number(scan)?, *times)));
         let scans: Option<Vec<_>> = scans.collect();
         grid.scans = scans.map(|scans| scans.into_iter().flatten().collect());
         grid.scans = grid.scans.filter(|scans| !scans.is_empty());
@@ -841,9 +846,8 @@ fn read_as(array: &Array, rows: &[u64], section: &[Span], dtype: DType, out: &mu
     Ok(())
 }
 
-/// Every name, and how often it follows itself.
-fn each_once(names: &[String]) -> impl Iterator<Item = (&String, usize)> {
-    names.chunk_by(|a, b| a == b).map(|same| (&same[0], same.len()))
+fn length<T>(runs: &Runs<T>) -> usize {
+    runs.iter().map(|(_, count)| count).sum()
 }
 
 /// Write one number for each row.

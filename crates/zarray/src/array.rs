@@ -1,5 +1,6 @@
 //! Descriptions of arrays: shapes, chunks, types and names of the axes.
 
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -284,14 +285,25 @@ impl Array {
 
     /// All text of a small array.
     pub fn texts(&self) -> Result<Vec<String>> {
+        let runs = self.runs_of_text()?.into_iter();
+        Ok(runs.flat_map(|(text, count)| iter::repeat_n(text, count)).collect())
+    }
+
+    /// The same for text that mostly comes many times in a row, such as the scan of each time: every text once, and how
+    /// often it comes.
+    pub fn runs_of_text(&self) -> Result<Vec<(String, usize)>> {
         self.read_texts().map_err(|error| error.at(self.path.display()))
     }
 
-    fn read_texts(&self) -> Result<Vec<String>> {
+    fn read_texts(&self) -> Result<Vec<(String, usize)>> {
         let size = match self.kind {
             Kind::Letters(letters) => 4 * letters,
             Kind::Bytes(size) => size,
-            Kind::Text => return self.read_texts_of_any_length(),
+            Kind::Text => {
+                let texts = self.read_texts_of_any_length()?;
+                let runs = texts.chunk_by(|a, b| a == b);
+                return Ok(runs.map(|same| (same[0].clone(), same.len())).collect());
+            }
             Kind::Number(dtype) => return Err(unsupported!("these are numbers of the type {}", dtype.name())),
         };
         if self.len() > LONGEST_TEXT / size {
@@ -312,7 +324,15 @@ impl Array {
                 String::from_utf8_lossy(&bytes[..end]).into_owned()
             }
         };
-        Ok(bytes.chunks_exact(size).map(text).collect())
+        let (mut runs, mut last): (Vec<(String, usize)>, &[u8]) = (Vec::new(), &[]);
+        for bytes in bytes.chunks_exact(size) {
+            match runs.last_mut() {
+                Some(run) if bytes == last => run.1 += 1,
+                _ => runs.push((text(bytes), 1)),
+            }
+            last = bytes;
+        }
+        Ok(runs)
     }
 
     fn read_texts_of_any_length(&self) -> Result<Vec<String>> {
@@ -353,7 +373,7 @@ impl Array {
 
     fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<String>>> {
         let mut tries = 0;
-        let read = |room: &mut Room| {
+        let read = |rooms: &mut [Room]| {
             if tries > 0 {
                 self.forget(place, opened);
             }
@@ -361,17 +381,18 @@ impl Array {
             let Some(chunk) = self.chunk(place, opened)? else {
                 return Ok(None);
             };
-            let result = chunk.read_at(room.packed.sized(chunk.size() as usize)?, 0);
+            let Room { packed, unpacked } = &mut rooms[0];
+            let result = chunk.read_at(packed.sized(chunk.size() as usize)?, 0);
             chunk.check()?;
             result?;
-            let packed = self.codecs.checked(room.packed.bytes())?;
+            let packed = self.codecs.checked(packed.bytes())?;
             // Nobody knows before how long it will be. Memory that stays empty costs nothing.
-            let unpacked = room.chunk.sized(LONGEST_TEXT)?;
+            let unpacked = unpacked.sized(LONGEST_TEXT)?;
             let size = Desk::with(|desk| self.codecs.codec.decode(&mut desk.decoder, packed, unpacked))?;
             texts_of_any_length(&unpacked[..size]).map(Some)
         };
         let mut read = read;
-        steady(|| Room::with(&mut read))
+        steady(|| Room::with(1, &mut read))
     }
 }
 

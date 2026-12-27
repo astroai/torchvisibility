@@ -239,6 +239,16 @@ impl Codecs {
         }
     }
 
+    /// The bytes of a chunk that are work for one thread, about, if several can work on the same chunk.
+    pub fn part_bytes(&self) -> Option<usize> {
+        match self.codec {
+            _ if self.order.is_some() || self.shuffled.is_some() => None,
+            Codec::Nothing if !self.has_checksum => Some(PART),
+            Codec::Blosc => Some(FOR_THREADS),
+            _ => None,
+        }
+    }
+
     /// Look how a chunk of `chunk_bytes` is stored. All of its bytes may be here already.
     pub fn layout(&self, chunk: &Chunk, bytes: Option<&[u8]>, chunk_bytes: usize) -> Result<Layout> {
         if self.order.is_some() || self.shuffled.is_some() {
@@ -429,11 +439,11 @@ pub struct Desk {
 #[derive(Default)]
 pub struct Room {
     pub packed: Buffer,
-    pub chunk: Buffer,
+    pub unpacked: Buffer,
 }
 
 /// More memory than this goes back when a thread is done.
-const MOST_KEPT: usize = 1 << 26;
+pub const MOST_KEPT: usize = 1 << 26;
 
 impl Desk {
     /// Do something with the desk of this thread.
@@ -452,15 +462,24 @@ impl Desk {
 }
 
 impl Room {
-    /// Do something with the room of this thread.
-    pub fn with<T>(work: impl FnOnce(&mut Room) -> T) -> T {
+    /// Do something with so many rooms of this thread.
+    pub fn with<T>(count: usize, work: impl FnOnce(&mut [Room]) -> T) -> T {
         thread_local! {
-            static ROOM: RefCell<Room> = RefCell::default();
+            static ROOMS: RefCell<Vec<Room>> = RefCell::default();
         }
-        ROOM.with_borrow_mut(|room| {
-            let result = work(room);
-            room.packed.shrink(MOST_KEPT);
-            room.chunk.shrink(MOST_KEPT);
+        ROOMS.with_borrow_mut(|rooms| {
+            if rooms.len() < count {
+                rooms.resize_with(count, Room::default);
+            }
+            let result = work(&mut rooms[..count]);
+            // All rooms together keep no more than that of each kind.
+            let mut left = [MOST_KEPT; 2];
+            for Room { packed, unpacked } in rooms {
+                for (memory, left) in [packed, unpacked].into_iter().zip(&mut left) {
+                    memory.shrink(*left);
+                    *left -= memory.capacity();
+                }
+            }
             result
         })
     }
