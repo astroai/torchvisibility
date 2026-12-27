@@ -57,23 +57,26 @@ pub fn open(group: &Group) -> Result<Observation> {
     } else {
         let mut names = group.names()?;
         names.sort_by_cached_key(|name| natural(name));
-        let mut found: Vec<_> = names.iter().map(|name| (name, None)).collect();
-        let mut open = || {
-            pool::run_each(found.iter_mut().collect(), pool::available(), |(name, partition)| {
-                let inner = group.find_group(name)?.filter(is_partition);
-                *partition = inner.as_ref().map(Partition::open).transpose()?;
-                Ok::<_, bolide_base::Error>(())
-            })
+        let open = |name: &String| {
+            let inner = group.find_group(name)?.filter(is_partition);
+            inner.as_ref().map(Partition::open).transpose()
         };
-        if group.far().is_some() {
+        let open_all = || match pool::available() {
+            // Threads that wait for files need no processors, and a job may have only one of them.
+            threads if threads < names.len() && (threads == 1 || slow::is_slow()) => {
+                slow::wait_for_all(names.len(), |i| open(&names[i]))
+            }
+            threads => pool::map_each(names.iter().collect(), threads, open),
+        };
+        let found = if group.far().is_some() {
             let _asked = ask_all(group, &names);
-            open()?;
+            open_all()?
         } else if is_far {
-            meanwhile(|| drop(ask_all(group, &names)), open)?;
+            meanwhile(|| drop(ask_all(group, &names)), open_all)?
         } else {
-            open()?;
-        }
-        found.into_iter().filter_map(|(_, partition)| partition).collect()
+            open_all()?
+        };
+        found.into_iter().flatten().collect()
     };
     if partitions.is_empty() {
         let text = "this is a store of Zarr, but no Measurement Set. `Group` reads it";

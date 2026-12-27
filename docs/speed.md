@@ -51,16 +51,17 @@ A node of CANFAR with 16 cores of an Intel Xeon Platinum 8568Y+ to itself, files
 
 | question | 1 thread | 16 threads | other, 1 thread | other, 16 threads |
 | --- | --- | --- | --- | --- |
-| ALMA, everything | 83 | 16 | casacore 255 | 257 |
-| VLA, everything | 15 | 3.6 | casacore 51 | 55 |
-| VLASS, a part whose rows alternate with others | 16 | 12 | casacore 65 | 60 |
-| SKA-Mid, everything | 9.0 | 4.4 | casacore 23 | 26 |
-| HL Tau, 2.9 GB, everything | 684 | 424 | casacore 3,600 | 3,640 |
-| ALMA in version 4, one of 92 partitions, from opening on | 66 | 17 | xradio 4,670 | 8,790 |
-| VLA in version 4, from opening on | 28 | 18 | xradio 258 | 427 |
-| SKA-Mid in version 4, from opening on | 14 | 6.6 | xradio 93 | 132 |
+| ALMA, everything | 68 | 15 | casacore 256 | 261 |
+| VLA, everything | 16 | 5.0 | casacore 52 | 62 |
+| VLASS, a part whose rows alternate with others | 14 | 13 | casacore 53 | 60 |
+| SKA-Mid, everything | 11 | 4.7 | casacore 28 | 31 |
+| HL Tau, 2.9 GB, everything | 596 | 316 | casacore 3,180 | 3,200 |
+| ALMA in version 4, one of 92 partitions, from opening on | 82 | 21 | xradio 4,420 | 9,560 |
+| VLA in version 4, from opening on | 21 | 14 | xradio 269 | 535 |
+| the same with shards | 54 | 29 | xradio 537 | 1,370 |
+| SKA-Mid in version 4, from opening on | 15 | 7.6 | xradio 90 | 192 |
 
-The geometric mean over all questions there is 7.3 times as fast as casacore (37 questions) and 10.3 times as fast as
+The geometric mean over all questions there is 6.9 times as fast as casacore (37 questions) and 11.4 times as fast as
 xradio (33 questions).
 
 Stores with shards have many small chunks, and often one for each polarization, so their values alternate in the result
@@ -151,10 +152,11 @@ store of a cloud does (`benchmarks/far.py`, the median of 5 turns). Seconds next
 | --- | --- | --- |
 | VLASS, 20 partitions: open | 0.35 | 11.2 |
 | all of its 55 MB | 0.79 | 3.4 |
-| VLA, 2 partitions: open | 0.19 | 1.3 |
-| all of its 116 MB | 0.16 | 0.48 |
+| VLA, 2 partitions: open | 0.09 | 1.3 |
+| all of its 116 MB | 0.14 | 0.45 |
 | Antennae, 4 partitions: open | 0.09 | 1.8 |
 | all of its 344 MB | 0.37 | 1.1 |
 
-Opening an observation takes a few rounds of questions, no matter how many partitions it has. The network of a real
-cloud is slower than this one, and then it decides how long the numbers themselves take.
+Opening an observation takes a few rounds of questions, no matter how many partitions it has, and also with one
+processor. The network of a real cloud is slower than this one, and then it decides how long the numbers themselves
+take.

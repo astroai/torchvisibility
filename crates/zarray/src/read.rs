@@ -181,17 +181,22 @@ impl Array {
 }
 
 impl Array {
-    /// Ask for the first chunk, which is all of a small array: the server, or the system if reads are slow at the moment.
+    /// Ask for the first chunks, which are all of a small array: the server, or the system if reads are slow at the moment.
     /// What comes from a server is only there for as long as somebody has the answer.
     pub fn ask(&self) -> Vec<Asked> {
-        let place = vec![0; self.shape.len()];
+        // Nobody knows how long text is, but chunks of it are short.
+        let bytes = self
+            .size()
+            .map_or(0, |size| size * self.chunks.iter().product::<usize>());
+        let (places, opened) = (self.places().take(ahead::window(bytes)), Opened::default());
         if let Some(far) = &self.far {
-            let asked = self.ask_for(far, &[place], &Opened::default());
+            let asked = self.ask_for(far, &places.collect::<Vec<_>>(), &opened);
             return asked.unwrap_or_default().into_iter().flatten().collect();
         }
-        let first = || self.chunk(&place, &Opened::default());
-        if let (true, Ok(Some(chunk))) = (is_slow(), first()) {
-            chunk.prepare(0..chunk.size().min(WINDOW));
+        if is_slow() {
+            for chunk in places.map_while(|place| self.chunk(&place, &opened).ok()).flatten() {
+                chunk.prepare(0..chunk.size().min(WINDOW));
+            }
         }
         Vec::new()
     }

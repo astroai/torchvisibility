@@ -216,12 +216,29 @@ impl Array {
         }
     }
 
+    /// How many chunks there are along each axis.
+    fn grid(&self) -> impl Iterator<Item = usize> {
+        let axes = self.shape.iter().zip(&self.chunks);
+        axes.map(|(length, chunk)| length.div_ceil(*chunk))
+    }
+
     /// The number of a chunk among all of them.
     pub(crate) fn number(&self, place: &[usize]) -> usize {
-        let counts = self.shape.iter().zip(&self.chunks);
-        let counts = counts.map(|(length, chunk)| length.div_ceil(*chunk));
-        let places = place.iter().zip(counts);
+        let places = place.iter().zip(self.grid());
         places.fold(0, |number, (i, count)| number * count + i)
+    }
+
+    /// The places of all chunks, in the order of their numbers.
+    pub(crate) fn places(&self) -> impl Iterator<Item = Vec<usize>> {
+        let grid: Vec<_> = self.grid().collect();
+        let count = grid.iter().product::<usize>();
+        let first = (count > 0).then(|| vec![0; grid.len()]);
+        let following = move |place: &Vec<usize>| {
+            let mut place = place.clone();
+            next(&mut place, &grid);
+            Some(place)
+        };
+        iter::successors(first, following).take(count)
     }
 
     pub(crate) fn path_named(&self, numbers: &[usize]) -> PathBuf {
@@ -339,15 +356,8 @@ impl Array {
         if self.len() > MOST_TEXTS {
             return Err(unsupported!("there are {} pieces of text", self.len()));
         }
-        let mut texts = vec![String::new(); self.len()];
-        let grid = self
-            .shape
-            .iter()
-            .zip(&self.chunks)
-            .map(|(length, chunk)| length.div_ceil(*chunk));
-        let (grid, opened): (Vec<_>, _) = (grid.collect(), Opened::default());
-        let mut place = vec![0; self.shape.len()];
-        for _ in 0..grid.iter().product::<usize>() {
+        let (mut texts, opened) = (vec![String::new(); self.len()], Opened::default());
+        for place in self.places() {
             if let Some(found) = self.read_chunk_of_text(&place, &opened)? {
                 // Chunks reach over the ends of the axes.
                 let rest = place.iter().zip(&self.chunks).zip(&self.shape);
@@ -366,7 +376,6 @@ impl Array {
                     return Err(damaged!("a chunk of text is too short"));
                 }
             }
-            next(&mut place, &grid);
         }
         Ok(texts)
     }

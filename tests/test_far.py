@@ -166,6 +166,33 @@ def test_few_round_trips(server):
     assert server.take() == []
 
 
+@pytest.mark.parametrize("cores", ["one core", "all cores"])
+def test_few_round_trips_for_many_chunks(server, tmp_path, cores):
+    if not SMALL.exists():
+        pytest.skip(f"{SMALL} is not here")
+    shutil.copytree(SMALL, tmp_path / "a.ps.zarr")
+    store = zarr.open_group(tmp_path / "a.ps.zarr", use_consolidated=False)
+    for _, part in store.groups():
+        for name in ("time", "scan_name", "field_name"):
+            old = part[name]
+            about = {"attributes": dict(old.attrs), "dimension_names": old.metadata.dimension_names, "overwrite": True}
+            part.create_array(name, data=old[:], chunks=(16,), **about)
+    zarr.consolidate_metadata(tmp_path / "a.ps.zarr")
+    address, before = server / "a.ps.zarr", os.sched_getaffinity(0)
+    fsspec.filesystem("http")
+    if cores == "one core":
+        os.sched_setaffinity(0, {min(before)})
+    try:
+        server.delay = 0.3
+        begin = time.perf_counter()
+        observation = tv.open(address)
+        assert time.perf_counter() - begin < 3 * server.delay
+    finally:
+        os.sched_setaffinity(0, before)
+    assert len(observation.parts) == 3
+    assert max(collections.Counter(server.take()).values()) == 1
+
+
 def test_no_question_twice(server):
     observation = tv.open(link(server, SMALL))
     server.take()
