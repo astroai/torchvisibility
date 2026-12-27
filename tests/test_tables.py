@@ -233,3 +233,26 @@ def test_tables_of_tables(selected, tmp_path):
     together = np.concatenate([values[name], values[name][rows], values[name]])
     chosen = RANDOM.integers(0, len(together), 200)
     np.testing.assert_array_equal(tv.Table(tmp_path / "all")[name][chosen].numpy(), together[chosen])
+
+
+@pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan"])
+def test_another_program_writes_while_a_table_is_open(tmp_path, manager):
+    """casacore moves the values of IncrementalStMan to other buckets when it needs more room."""
+    path, rows = str(tmp_path / "t"), 20_000
+    columns = [describe("NUMBER", "int", (), manager), describe("TEXT", "string", (), manager)]
+    number, text = np.arange(rows) // 50, [f"the text of row {i // 50}" for i in range(rows)]
+    with make(path, columns, rows) as table:
+        table.putcol("NUMBER", number.astype("i4"))
+        table.putcol("TEXT", text)
+    ours = tv.Table(path)
+
+    def check():
+        np.testing.assert_array_equal(ours["NUMBER"].read(library="numpy"), number)
+        assert ours["TEXT"].read() == text
+
+    check()
+    number, text = RANDOM.integers(0, 1 << 30, rows), text[::-1]
+    with open_table(path, readonly=False, ack=False) as table:
+        table.putcol("NUMBER", number.astype("i4"))
+        table.putcol("TEXT", text)
+    check()

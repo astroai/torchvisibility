@@ -1,10 +1,12 @@
 //! The files of a table.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
-use bolide_base::Result;
 use bolide_base::steady::steady;
+use bolide_base::{Error, Result};
 use gather::{Disk, Origin};
 
 /// The files of one table, and the way to other tables.
@@ -12,6 +14,7 @@ pub trait Folder: Send + Sync {
     /// What messages call it.
     fn path(&self) -> &Path;
 
+    /// Open a file. Many small pieces of it may be needed.
     fn open(&self, name: &str) -> Result<Arc<dyn Origin>>;
 
     /// The folder of another table, by the name that this table gives it.
@@ -22,32 +25,60 @@ pub trait Folder: Send + Sync {
             let file = self.open(name)?;
             let bytes = file.read_range(0..file.size());
             // It may be longer by now.
-            file.disk().map_or(Ok(()), |disk| disk.file().check())?;
+            file.check()?;
             bytes
         })
     }
 }
 
 /// A folder on a disk.
-pub struct Directory(PathBuf);
+pub struct Directory {
+    path: PathBuf,
+    /// Which folder it was when the first file was opened.
+    first: OnceLock<Identity>,
+}
+
+/// The numbers of a folder, which its path leads to, and when somebody made it. Not every system knows that.
+type Identity = (u64, u64, Option<SystemTime>);
 
 impl Directory {
     pub fn new(path: impl Into<PathBuf>) -> Directory {
-        Directory(path.into())
+        Directory {
+            path: path.into(),
+            first: OnceLock::new(),
+        }
+    }
+
+    /// Files are opened when somebody needs them. If there is another table in this place by then, its numbers have
+    /// nothing to do with what is known about this one.
+    fn check(&self) -> Result<()> {
+        // Without a folder, there is no file either, and that error says more.
+        let Ok(about) = std::fs::metadata(&self.path) else {
+            return Ok(());
+        };
+        let now = (about.dev(), about.ino(), about.created().ok());
+        if *self.first.get_or_init(|| now) == now {
+            return Ok(());
+        }
+        Err(Error::File(format!(
+            "{}: another table has taken the place of this one since it was opened. Open it again",
+            self.path.display()
+        )))
     }
 }
 
 impl Folder for Directory {
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     fn open(&self, name: &str) -> Result<Arc<dyn Origin>> {
-        Ok(Arc::new(Disk::open(self.0.join(name))?))
+        self.check()?;
+        Ok(Arc::new(Disk::open(self.path.join(name))?.with_bytes()?))
     }
 
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {
-        Ok(Arc::new(Directory(relative(name, &self.0))))
+        Ok(Arc::new(Directory::new(relative(name, &self.path))))
     }
 }
 

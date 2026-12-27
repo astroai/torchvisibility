@@ -191,7 +191,7 @@ impl Tiled {
         if let Some(file) = &files[number] {
             return Ok(file.clone());
         }
-        let file = self.context.folder.open(&self.context.file(&format!("_TSM{number}")))?;
+        let file = self.context.open(&format!("_TSM{number}"))?;
         files[number] = Some(file.clone());
         Ok(file)
     }

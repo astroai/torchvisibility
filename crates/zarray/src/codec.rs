@@ -371,12 +371,10 @@ impl Blocks {
         if let Some(file) = chunk.disk()
             && let Some(way) = direct.way(file.file().file(), &in_order(ranges.clone()))
         {
-            return file.steady(&mut blocks, |blocks| {
-                let jobs = blocks.iter_mut().zip(&ranges);
-                let jobs = jobs.map(|((_, out), range)| (&mut **out, vec![range.clone()]));
-                way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
-                    Desk::with(|desk| desk.decoder.blosc_block(&self.head, loaded[0].bytes(), out))
-                })
+            let jobs = blocks.into_iter().zip(&ranges);
+            let jobs = jobs.map(|((_, out), range)| (out, vec![range.clone()]));
+            return way.read_each(jobs.collect(), threads, |out: &mut [u8], loaded| {
+                Desk::with(|desk| desk.decoder.blosc_block(&self.head, loaded[0].bytes(), out))
             });
         }
         // What a thread reads is in its cache when it unpacks it.
@@ -405,7 +403,7 @@ pub fn fetch(chunk: &Chunk, out: &mut [u8], threads: usize) -> Result<()> {
     if let Some(file) = chunk.disk()
         && let Some(way) = direct.way_into(file.file().file(), &whole)
     {
-        return file.steady(out, |out| way.read_into(whole.start, out, threads, |_| {}));
+        return way.read_into(whole.start, out, threads, |_| {});
     }
     let range = |i: usize| (i * PART) as u64..end.min(((i + 1) * PART) as u64);
     each_part(

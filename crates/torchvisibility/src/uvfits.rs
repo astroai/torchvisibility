@@ -10,13 +10,15 @@ use std::slice;
 use std::sync::Arc;
 
 use bolide_base::direct::{LEAST, Loaded};
-use bolide_base::{DType, Error, Result, Source};
+use bolide_base::{DType, Error, Result, Source, Version, steady};
 use casatable::Rows;
-use gather::{Disk, Origin};
+use gather::{Disk, Kept, Origin};
 
 use crate::error::{damaged, unsupported};
 use crate::fits::{Hdu, Table};
-use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frequency_frame};
+use crate::observation::{
+    Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame,
+};
 
 const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
@@ -31,11 +33,12 @@ const GAP: usize = 1 << 14;
 const PART: usize = 1 << 21;
 
 pub fn open(path: &Path) -> Result<Observation> {
-    let file = Disk::open(path)?;
-    read(path, file).map_err(|error| error.at(path.display()))
+    let once = || read(path, Disk::open(path)?).map_err(|error| error.at(path.display()));
+    Ok(steady::steady_by(once, |(_, print)| *print)?.0)
 }
 
-fn read(path: &Path, file: Disk) -> Result<Observation> {
+/// Read everything but the visibilities, and make a number of it for [`steady`](steady::steady_by).
+fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
     let mut hdus = Hdu::all(&file)?.into_iter();
     let main = hdus.next().filter(|main| main.is_groups().unwrap_or(false));
     let main = main.ok_or_else(|| unsupported!("this FITS file has no random groups, so it is no UVFITS"))?;
@@ -59,6 +62,8 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
     let numbers = table.expect("NOSTA", 1)?;
     let fields = fields(&main, sources.as_ref())?;
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
+    let tables = [Some(table), frequencies.as_ref(), sources.as_ref()];
+    let print = steady::print(&(groups.header, tables.map(|table| table.map(Table::bytes))));
     let common = Arc::new(Common {
         antennas: places(&numbers),
         sources: match &sources {
@@ -70,7 +75,7 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
         frequency_frame: frequency_frame(main.text("SPECSYS").unwrap_or_default()),
         groups,
     });
-    Ok(Observation {
+    let observation = Observation {
         path: path.to_owned(),
         format: "UVFITS",
         telescope: main
@@ -95,7 +100,8 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
         }
         .to_owned(),
         parts: parts(frequencies.as_ref(), &common)?,
-    })
+    };
+    Ok((observation, print))
 }
 
 /// Metres from the centre of the Earth.
@@ -270,7 +276,10 @@ struct Parameter {
 }
 
 struct Groups {
-    file: Disk,
+    file: Kept,
+    /// The version of the file in which everything here was found, and a number for its first header.
+    version: Version,
+    header: u64,
     start: u64,
     count: u64,
     /// Bytes of a group.
@@ -336,6 +345,8 @@ impl Groups {
             width: 1.0,
         };
         Ok(Groups {
+            version: file.file().opened(),
+            header: steady::print(&file.read_range(0..main.data.start)?),
             start: main.data.start,
             count: main.count("GCOUNT", None)? as u64,
             size: parameters.len() * NUMBER + step,
@@ -343,8 +354,18 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
-            file,
+            file: Kept::new(file),
         })
+    }
+
+    /// Whether the groups of a later version of the file are what they were.
+    fn check(&self, file: &Disk) -> Result<()> {
+        if file.file().opened() == self.version || steady::print(&file.read_range(0..self.start)?) == self.header {
+            return Ok(());
+        }
+        Err(Error::File(
+            "another program has written other things to the file since it was opened. Open it again".into(),
+        ))
     }
 
     /// The place of a parameter. Some names have an ending that names a projection.
@@ -371,12 +392,12 @@ impl Groups {
 
     /// The rows in which a parameter has this value.
     fn rows_where(&self, name: &str, wanted: f64) -> Result<Rows<'static>> {
-        let mut rows = Vec::new();
-        self.file.steady(&mut rows, |rows| {
-            rows.clear();
-            self.visit(
+        let rows = self.file.steady(|file| {
+            let (mut rows, bytes) = (Vec::new(), 0..self.parameters.len() * NUMBER);
+            let read = self.visit(
+                file,
                 &Rows::Range(0..self.count),
-                0..self.parameters.len() * NUMBER,
+                bytes,
                 &mut [].iter(),
                 |row, group| {
                     if self.value(group, name) == wanted {
@@ -384,16 +405,18 @@ impl Groups {
                     }
                     Ok(())
                 },
-            )
+            );
+            file.check()?;
+            read.map(|()| rows)
         })?;
         Ok(Rows::List(rows.into()))
     }
 
     /// Ask the system for the groups of these rows.
-    fn ask(&self, rows: &Rows) {
+    fn ask(&self, file: &Disk, rows: &Rows) {
         for (first, n) in rows.runs() {
             let start = self.start + first * self.size as u64;
-            self.file.prepare(start..start + (n * self.size) as u64);
+            file.prepare(start..start + (n * self.size) as u64);
         }
     }
 
@@ -415,9 +438,10 @@ impl Groups {
     }
 
     /// Call `work` for every row, with its place in `rows` and with these bytes of its group. They come from the first
-    /// ones that are `loaded`, or else from the file, which has to be [`steady`](Origin::steady).
+    /// ones that are `loaded`, or else from the file, which somebody has to [`check`](Origin::check) then.
     fn visit(
         &self,
+        file: &Disk,
         rows: &Rows,
         bytes: Range<usize>,
         loaded: &mut slice::Iter<Loaded>,
@@ -429,7 +453,7 @@ impl Groups {
                 Some(loaded) => loaded.bytes(),
                 None => {
                     buffer.resize((range.end - range.start) as usize, 0);
-                    self.file.read_once(&mut buffer, range.start)?;
+                    file.read_once(&mut buffer, range.start)?;
                     &buffer
                 }
             };
@@ -471,7 +495,25 @@ impl Reader for Band {
         }
     }
 
-    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+    fn read(&self, selection: &Selection, mut outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let once = |file: &Disk| {
+            self.common.groups.check(file)?;
+            let all = outputs.iter_mut().map(|(quantity, out)| (*quantity, &mut **out));
+            self.read_once(file, selection, all, threads)?;
+            Ok(filled(&outputs))
+        };
+        self.common.groups.file.steady(once).map(drop)
+    }
+}
+
+impl Band {
+    fn read_once<'a>(
+        &self,
+        file: &Disk,
+        selection: &Selection,
+        outputs: impl Iterator<Item = (Quantity, &'a mut [u8])>,
+        threads: usize,
+    ) -> Result<()> {
         let groups = &self.common.groups;
         let rows = selection.rows.among(&self.rows);
         let places = Places::new(groups, self.start, selection);
@@ -498,25 +540,24 @@ impl Reader for Band {
                 reads.flat_map(|bytes| groups.reads(&rows, bytes.clone())).collect()
             });
             let ranges: Vec<Vec<_>> = ranges.collect();
-            if let Some(way) = groups.file.way(&gather::in_order(ranges.concat())) {
-                return groups.file.steady(&mut parts, |parts| {
-                    let jobs = parts.iter_mut().zip(ranges.iter().cloned());
-                    way.read_each(jobs.collect(), threads, |(part, outs), loaded| {
-                        self.read_part(&rows.part(part.clone()), &places, outs, &loaded)
-                    })
+            if let Some(way) = file.way(&gather::in_order(ranges.concat())) {
+                let jobs = parts.into_iter().zip(ranges).collect();
+                let read = way.read_each(jobs, threads, |(part, mut outs), loaded| {
+                    self.read_part(file, &rows.part(part), &places, &mut outs, &loaded)
                 });
+                file.check()?;
+                return read;
             }
         }
         gather::each_part(
             parts,
             step * groups.size,
             threads,
-            |i| groups.ask(&rows.part(numbers[i].clone())),
+            |i| groups.ask(file, &rows.part(numbers[i].clone())),
             |(part, mut outs)| {
-                let rows = rows.part(part);
-                groups
-                    .file
-                    .steady(&mut outs, |outs| self.read_part(&rows, &places, outs, &[]))
+                let read = self.read_part(file, &rows.part(part), &places, &mut outs, &[]);
+                file.check()?;
+                read
             },
         )
     }
@@ -591,13 +632,20 @@ impl Band {
     }
 
     /// Read some rows, whose bytes may be `loaded` already.
-    fn read_part(&self, rows: &Rows, places: &Places, outs: &mut [Output], loaded: &[Loaded]) -> Result<()> {
+    fn read_part(
+        &self,
+        file: &Disk,
+        rows: &Rows,
+        places: &Places,
+        outs: &mut [Output],
+        loaded: &[Loaded],
+    ) -> Result<()> {
         let (parameters, visibilities) = self.wanted(outs, places);
         let (mut spectral, mut others): (Vec<_>, Vec<_>) = outs.iter_mut().partition(|out| is_spectral(out));
         let (groups, mut loaded) = (&self.common.groups, loaded.iter());
         if !parameters.is_empty() {
             let has_both = parameters.end > places.start;
-            groups.visit(rows, parameters, &mut loaded, |row, group| {
+            groups.visit(file, rows, parameters, &mut loaded, |row, group| {
                 self.parameters(row, group, &mut others)?;
                 if has_both {
                     visibilities_of(row, &group[places.start..], places, &mut spectral);
@@ -606,7 +654,7 @@ impl Band {
             })?;
         }
         if !visibilities.is_empty() {
-            groups.visit(rows, visibilities, &mut loaded, |row, group| {
+            groups.visit(file, rows, visibilities, &mut loaded, |row, group| {
                 visibilities_of(row, group, places, &mut spectral);
                 Ok(())
             })?;

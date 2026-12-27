@@ -147,6 +147,65 @@ def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
     assert (wrong, answers() == right) == (0, True)
 
 
+def test_a_write_in_the_middle_of_a_read(tmp_path):
+    """Several threads read this file, and each part of it is right on its own. All of them have to be of one version."""
+    path = shutil.copy(OBSERVATIONS["uvfits"], tmp_path)
+    part = tv.open(path, library="numpy").parts[0]
+    one = pathlib.Path(path).read_bytes()
+    # What is behind the headers and the parameters of the first groups are numbers in any case.
+    start = len(one) // 10
+    other = one[:start] + bytes(byte ^ 1 for byte in one[start:])
+    chance, right = random.Random(1), []
+    with open(path, "r+b", buffering=0) as opened:
+
+        def write(content, delay=0.0):
+            time.sleep(delay)
+            opened.seek(start)
+            opened.write(content[start:])
+
+        for content in (other, one):
+            write(content)
+            right.append(part.read()["vis"].tobytes())
+        begin = time.perf_counter()
+        part.read()
+        took = time.perf_counter() - begin
+        for i in range(100):
+            thread = threading.Thread(target=write, args=([other, one][i % 2], chance.uniform(0, took)))
+            thread.start()
+            found = part.read()["vis"].tobytes()
+            thread.join()
+            is_right = found in right
+            assert is_right, f"after {i} reads"
+
+
+@pytest.mark.parametrize("copy", ["uvfits"], indirect=True)
+def test_another_header_is_an_error(copy):
+    """The new numbers would be read as if they had the old shape."""
+    part, content = tv.open(copy, library=None).parts[0], copy.read_bytes()
+    part.read()
+    copy.write_bytes(content.replace(b"CRVAL4  =", b"CRVAL9  =", 1))
+    with pytest.raises(OSError, match="Open it again"):
+        part.read()
+    copy.write_bytes(content)
+    right = part.read()["vis"]
+    # Whoever has the file open can still read it when it has no name any more.
+    copy.unlink()
+    assert bytes(memoryview(part.read()["vis"])) == bytes(memoryview(right))
+
+
+@pytest.mark.parametrize("copy", ["table"], indirect=True)
+def test_a_table_that_was_replaced_is_an_error(copy):
+    """Its files are opened when somebody needs them, and then they can be those of another table."""
+    part = tv.open(copy, library=None).parts[0]
+    part.read(quantities=["vis"])
+    copy.rename(copy.with_name("older"))
+    shutil.copytree(OBSERVATIONS["table"], copy)
+    # These files are still open.
+    part.read(quantities=["vis"])
+    with pytest.raises(OSError, match="Open it again"):
+        part.read(quantities=["flags"])
+
+
 def test_a_shard_whose_chunks_change_places(tmp_path):
     """Its table can be from before the change, and the chunks from after it. Nothing in them tells."""
     count = 4000

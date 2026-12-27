@@ -232,6 +232,11 @@ impl Table {
         Ok((0..self.rows).map(text).collect())
     }
 
+    /// All rows as they are in the file.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn cell(&self, row: usize, column: Column, size: usize) -> &[u8] {
         &self.bytes[row * self.row_size + column.start..][..column.count * size]
     }

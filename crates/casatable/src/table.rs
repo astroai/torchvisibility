@@ -1,9 +1,11 @@
 //! Tables: their columns, keywords and rows, whether they are written as such, or are parts of other tables.
 
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use bolide_base::{Array, DType, Element, Error, Result, pool, slow, stores};
+use bolide_base::{Array, DType, Element, Error, Result, pool, slow, steady, stores};
 use gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
@@ -34,6 +36,8 @@ struct Inner {
     keywords: Record,
     columns: Vec<Arc<ColumnDescription>>,
     content: Content,
+    /// How often its files were opened again, because another program had changed them.
+    renewals: AtomicU64,
 }
 
 enum Content {
@@ -124,6 +128,7 @@ impl Table {
                     keywords,
                     columns,
                     content,
+                    renewals: AtomicU64::new(0),
                 }
             }
             TableFile::Concatenated(names, subtables) => {
@@ -144,6 +149,7 @@ impl Table {
                     keywords,
                     columns,
                     content: Content::Concatenated { tables, subtables },
+                    renewals: AtomicU64::new(0),
                 }
             }
         };
@@ -179,6 +185,7 @@ impl Table {
             rows,
             content,
             folder: folder.clone(),
+            renewals: AtomicU64::new(0),
         })
     }
 
@@ -241,8 +248,60 @@ impl Table {
                     keywords,
                     columns,
                     content,
+                    renewals: AtomicU64::new(0),
                 })))
             }
+        }
+    }
+
+    /// Make something of the values, and make it again if another program changes a file of this table meanwhile.
+    /// [`steady`](steady::steady) says when it is right. The files are opened again for that, because what storage managers
+    /// know about their files may have changed as well. Everything inside comes from methods that end with `_once`.
+    pub fn steady<T: Hash>(&self, work: impl FnMut() -> Result<T>) -> Result<T> {
+        self.steady_by(work, steady::print)
+    }
+
+    fn steady_by<T>(&self, mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        let mut last = None;
+        let once = || {
+            if let Some(last) = last {
+                self.renew(last);
+            }
+            let before = self.renewals();
+            let made = work();
+            // Another thread may have opened the files again meanwhile, and then the parts may come from two versions. An
+            // error can come from what was known about an older version, so it has to come twice.
+            if self.renewals() != before || made.is_err() && last.is_none() {
+                steady::note();
+            }
+            last = Some(before);
+            made
+        };
+        steady::steady_by(once, print)
+    }
+
+    fn renewals(&self) -> u64 {
+        let mut sum = 0;
+        self.each_with_files(&mut |table, _| sum += table.renewals.load(SeqCst));
+        sum
+    }
+
+    /// Let everybody open the files again, unless another thread has done this since the count was `last`.
+    fn renew(&self, last: u64) {
+        if self.renewals() == last {
+            self.each_with_files(&mut |table, managers| {
+                table.renewals.fetch_add(1, SeqCst);
+                managers.iter().for_each(|manager| manager.open.forget());
+            });
+        }
+    }
+
+    /// The tables that really have the values.
+    fn each_with_files(&self, work: &mut dyn FnMut(&Inner, &[Bound])) {
+        match &self.0.content {
+            Content::Plain(managers) => work(&self.0, managers),
+            Content::Reference { parent, .. } => parent.each_with_files(work),
+            Content::Concatenated { tables, .. } => tables.iter().for_each(|(_, table)| table.each_with_files(work)),
         }
     }
 
@@ -314,6 +373,11 @@ impl Column {
     /// The shape of the cell in a row, with the slowest axis first. A scalar has no axes. Without a shape, nobody wrote
     /// the cell.
     pub fn shape(&self, row: u64) -> Result<Option<Vec<usize>>> {
+        self.table.steady(|| self.shape_once(row))
+    }
+
+    /// The same for [`Table::steady`].
+    pub fn shape_once(&self, row: u64) -> Result<Option<Vec<usize>>> {
         if !self.description().is_array {
             return Ok(Some(Vec::new()));
         }
@@ -346,6 +410,15 @@ impl Column {
     /// Read a section of the cell in each of these rows into `out`, which has room for exactly that. The rows come
     /// first, and then the axes of the section.
     pub fn read(&self, rows: &Rows, section: &Section, out: &mut [u8], threads: usize) -> Result<()> {
+        let once = || {
+            self.read_once(rows, section, out, threads)?;
+            Ok(steady::filled(out))
+        };
+        self.table.steady(once).map(drop)
+    }
+
+    /// The same for [`Table::steady`].
+    pub fn read_once(&self, rows: &Rows, section: &Section, out: &mut [u8], threads: usize) -> Result<()> {
         rows.check(self.table.rows()).map_err(|error| self.explain(error))?;
         let size = self.dtype()?.size();
         let row_bytes = section.len().saturating_mul(size);
@@ -416,13 +489,16 @@ impl Column {
             return Array::new(dtype, &[0]);
         }
         let row = rows.get(0);
-        let shape = self
-            .shape(row)?
-            .ok_or_else(|| self.explain(damaged!("nobody has written the cell in row {row}")))?;
-        let section = Section::all(&shape);
-        let mut array = Array::new(dtype, &[rows.len(), section.len()])?;
-        self.read(rows, &section, array.bytes_mut(), 1)?;
-        Ok(array)
+        let once = || {
+            let shape = self
+                .shape_once(row)?
+                .ok_or_else(|| self.explain(damaged!("nobody has written the cell in row {row}")))?;
+            let section = Section::all(&shape);
+            let mut array = Array::new(dtype, &[rows.len(), section.len()])?;
+            self.read_once(rows, &section, array.bytes_mut(), 1)?;
+            Ok(array)
+        };
+        self.table.steady_by(once, |array| steady::print(array.bytes()))
     }
 
     fn rows_together(&self) -> Result<u64> {
@@ -499,6 +575,10 @@ impl Column {
         if rows.len() > MOST_STRINGS {
             return Err(self.explain(argument!("{} rows of strings are too many at once", rows.len())));
         }
+        self.table.steady(|| self.strings_once(rows))
+    }
+
+    fn strings_once(&self, rows: &Rows) -> Result<Vec<Vec<String>>> {
         if let Content::Plain(_) = &self.table.0.content {
             let read = || {
                 let (manager, place) = self.bound()?;
@@ -509,7 +589,7 @@ impl Column {
         let parts = self
             .behind(rows)?
             .into_iter()
-            .map(|(column, rows)| column.strings(&rows));
+            .map(|(column, rows)| column.strings_once(&rows));
         Ok(parts.collect::<Result<Vec<_>>>()?.concat())
     }
 }

@@ -12,7 +12,7 @@ use std::thread;
 use bolide_base::file::check;
 use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
 use bolide_base::{Error, Result, Source, pool, stores};
-pub use disk::{Disk, Goal, Origin, Plan, in_order, past_the_cache, steady};
+pub use disk::{Disk, Goal, Kept, Origin, Plan, in_order, past_the_cache};
 use smallvec::{SmallVec, smallvec};
 
 /// The most bytes that are read at once. What happens to them next should find them in the processor's cache.
@@ -262,9 +262,9 @@ impl<'a> Gather<'a> {
             }
         };
         let (source, encoding, scratch) = (self.source, self.encoding, &mut self.scratch);
-        steady(&**source, out, |out| {
-            read(&**source, encoding, &blocks, out, is_past, scratch)
-        })?;
+        let read = read(&**source, encoding, &blocks, out, is_past, scratch);
+        source.check()?;
+        read?;
         blocks.clear();
         self.blocks = blocks;
         Ok(())

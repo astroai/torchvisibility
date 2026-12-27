@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a5855715ebfefa1521027347b6e7cf006732fe5f#a5855715ebfefa1521027347b6e7cf006732fe5f"
+source = "git+https://github.com/astroai/bolide?rev=3967e7bf3726be9273acf7864ec7d09db444219e#3967e7bf3726be9273acf7864ec7d09db444219e"
 dependencies = [
  "bolide-map",
  "libc",
@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a5855715ebfefa1521027347b6e7cf006732fe5f#a5855715ebfefa1521027347b6e7cf006732fe5f"
+source = "git+https://github.com/astroai/bolide?rev=3967e7bf3726be9273acf7864ec7d09db444219e#3967e7bf3726be9273acf7864ec7d09db444219e"
 dependencies = [
  "libc",
 ]
@@ -23,7 +23,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=a5855715ebfefa1521027347b6e7cf006732fe5f#a5855715ebfefa1521027347b6e7cf006732fe5f"
+source = "git+https://github.com/astroai/bolide?rev=3967e7bf3726be9273acf7864ec7d09db444219e#3967e7bf3726be9273acf7864ec7d09db444219e"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -391,7 +391,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=aa8fce75a99190edbf360d8db973310a3d3380e9#aa8fce75a99190edbf360d8db973310a3d3380e9"
+source = "git+https://github.com/astroai/torchhdf5?rev=6c8b8c64d37fb97aad15d33d786c965d18853a21#6c8b8c64d37fb97aad15d33d786c965d18853a21"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -401,7 +401,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=aa8fce75a99190edbf360d8db973310a3d3380e9#aa8fce75a99190edbf360d8db973310a3d3380e9"
+source = "git+https://github.com/astroai/torchhdf5?rev=6c8b8c64d37fb97aad15d33d786c965d18853a21#6c8b8c64d37fb97aad15d33d786c965d18853a21"
 dependencies = [
  "bolide-base",
  "bolide-pack",

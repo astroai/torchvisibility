@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use bolide_base::{Array, DType, File, Result, Source};
+use bolide_base::{Array, DType, File, Result, Source, steady};
 use casatable::{Rows, Span};
 use zarray::Group;
 use zarray::far::{Far, Store};
@@ -213,6 +213,11 @@ pub(crate) trait Reader: Send + Sync {
     /// Fill each of these with the selected numbers, in the type that `dtype` says. Everything is asked at once,
     /// because in some formats visibilities, flags and weights are in the same place.
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()>;
+}
+
+/// What a try of [`steady`](bolide_base::steady) returns that has filled these.
+pub(crate) fn filled(outputs: &[(Quantity, &mut [u8])]) -> Option<Vec<u64>> {
+    outputs.iter().map(|(_, out)| steady::filled(out)).collect()
 }
 
 impl Observation {

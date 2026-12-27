@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use bolide_base::file::Bytes;
 use bolide_base::{Error, Result};
 use gather::{Encoding, Goal, Origin};
 
@@ -12,6 +11,9 @@ use crate::folder::Folder;
 use crate::record::DataType;
 
 /// Reads the columns of one storage manager. Columns are counted within it.
+///
+/// What it knows from its files is right for as long as nobody changes these. [`Table`](crate::Table) makes another one
+/// after that.
 pub(crate) trait StorageManager: Send + Sync {
     /// The shape of the cell in a row, or nothing where nobody wrote one. Only columns of arrays are asked.
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
@@ -41,15 +43,8 @@ impl Context {
         format!("table.f{}{suffix}", self.number)
     }
 
-    /// Open a file from which many small pieces are needed. If it is short, all of it is read at once, which takes less
-    /// time.
     pub fn open(&self, suffix: &str) -> Result<Arc<dyn Origin>> {
-        const SHORT: u64 = 1 << 15;
-        let file = self.folder.open(&self.file(suffix))?;
-        Ok(match file.size() {
-            ..=SHORT => Arc::new(Bytes(Arc::new(file.read_range(0..file.size())?))),
-            _ => file,
-        })
+        self.folder.open(&self.file(suffix))
     }
 }
 
@@ -88,5 +83,10 @@ impl<T> Lazy<T> {
             return Ok(value.clone());
         }
         Ok(value.insert(Arc::new(make()?)).clone())
+    }
+
+    /// The next one who asks makes it again.
+    pub fn forget(&self) {
+        *self.0.lock().unwrap() = None;
     }
 }

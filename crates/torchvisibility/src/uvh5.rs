@@ -7,19 +7,20 @@
 //! We return all formats in the way of the Measurement Set.
 
 use std::collections::HashMap;
+use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Element, Error, Result, pool};
+use bolide_base::{Array, DType, Element, Error, Result, pool, steady};
 use casatable::{Rows, Span};
 use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Options, Place, Remote, Request, Source, Values, whole};
 use zarray::far::{Far, Part as Bytes};
 
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
-use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frame};
+use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frame};
 
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
@@ -31,7 +32,8 @@ const PART: usize = 1 << 20;
 pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
 
 pub fn open(path: &Path) -> Result<Observation> {
-    read(path, &File::open(path, Options::default())?)
+    let disk = fs::File::open(path).map_err(|error| Error::io(path, &error))?;
+    read(path, &File::open(path, Options::default())?, Some(disk))
 }
 
 /// Open what a store has, if that is a file in HDF5.
@@ -48,7 +50,7 @@ pub fn open_from(far: Far) -> Result<Option<Observation>> {
         File::new(Place::Far(Arc::new(FarFile { far, size })), None, Options::default())
     };
     let file = open().map_err(|error| error.at(path.display()))?;
-    read(&path, &file).map(Some)
+    read(&path, &file, None).map(Some)
 }
 
 /// One file on a server.
@@ -81,9 +83,9 @@ impl Remote for FarFile {
     }
 }
 
-fn read(path: &Path, file: &Arc<File>) -> Result<Observation> {
+fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>) -> Result<Observation> {
     let open = || match (group(&file.root(), "Header")?, group(&file.root(), "Data")?) {
-        (Some(header), Some(data)) => observation(path, &Header(header), &Header(data)),
+        (Some(header), Some(data)) => observation(path, &Header(header), &Header(data), disk),
         _ => Err(unsupported!(
             "this is a file in HDF5, but it has no visibilities as in UVH5. torchhdf5 reads it"
         )),
@@ -98,7 +100,7 @@ fn group(parent: &Group, name: &str) -> Result<Option<Group>> {
     })
 }
 
-fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observation> {
+fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::File>) -> Result<Observation> {
     if header.dataset("flex_spw_polarization_array")?.is_some() {
         return Err(unsupported!("every spectral window has polarizations of its own"));
     }
@@ -136,6 +138,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
     let (fields, field_places) = fields(header)?;
     let has_places = header.dataset("phase_center_id_array")?.is_some();
     let common = Arc::new(Common {
+        disk,
         fields: Arc::new(fields.into()),
         flags: large("flags")?,
         weights: large("nsamples")?,
@@ -476,6 +479,8 @@ impl Large {
 
 /// What all parts read from.
 struct Common {
+    /// The file, if another program can change it.
+    disk: Option<fs::File>,
     vis: Large,
     flags: Option<Large>,
     weights: Option<Large>,
@@ -520,12 +525,19 @@ impl Reader for Window {
         }
     }
 
-    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        let read = self.read_all(selection, outputs, threads);
-        read.map_err(|error| match self.common.vis.dataset.file.path() {
+    fn read(&self, selection: &Selection, mut outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        // Each dataset is from one version of the file anyway, and with this all of them are from the same one.
+        let once = || {
+            let all = outputs.iter_mut().map(|(quantity, out)| (*quantity, &mut **out));
+            let read = || self.read_all(selection, all.collect(), threads);
+            steady::watch(self.common.disk.as_ref().as_slice(), read)?;
+            Ok(filled(&outputs))
+        };
+        steady::steady(once).map_err(|error| match self.common.vis.dataset.file.path() {
             Some(path) => error.at(path.display()),
             None => error,
-        })
+        })?;
+        Ok(())
     }
 }
 
