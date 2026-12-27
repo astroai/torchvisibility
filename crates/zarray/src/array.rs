@@ -3,19 +3,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bolide_base::{DType, Error, Result, Source};
-use gather::Disk;
+use bolide_base::{DType, Error, Result};
 use serde_json::Value;
 
 use crate::Map;
-use crate::codec::{Codec, Desk, Room};
+use crate::chunk::{Chunk, Opened, Shards};
+use crate::codec::{Codecs, Desk, Room};
 use crate::error::{damaged, unsupported};
 use crate::kept::Kept;
 use crate::kind::Kind;
 use crate::read::Span;
 
-/// Neither more bytes nor more pieces of text than this are the names of something.
+/// Neither more bytes nor more pieces of text than these are the names of something.
 const LONGEST_TEXT: usize = 1 << 26;
+const MOST_TEXTS: usize = 1 << 23;
 
 #[derive(Clone, Debug)]
 pub struct Array {
@@ -27,11 +28,12 @@ pub struct Array {
     pub attributes: Map,
     /// The shape of every chunk. Those at the ends of the axes reach over them.
     pub(crate) chunks: Vec<usize>,
+    /// If files have many chunks each.
+    shards: Option<Arc<Shards>>,
     /// What stands in front of the numbers of a chunk in the name of its file, and between them.
     prefix: &'static str,
     separator: char,
-    pub(crate) codec: Codec,
-    pub(crate) is_swapped: bool,
+    pub(crate) codecs: Codecs,
     /// The bytes of one value in chunks that nobody wrote.
     pub(crate) fill: Vec<u8>,
     pub(crate) kept: Arc<Kept>,
@@ -55,28 +57,24 @@ impl Array {
             (_, []) => {}
             _ => return Err(unsupported!("chunks are written with the filters {filters:?}")),
         }
-        if about.get("order").and_then(Value::as_str) == Some("F") {
-            return Err(unsupported!("the first axis is the fastest one"));
-        }
-        let codec = match about.get("compressor") {
-            None | Some(Value::Null) => Codec::Nothing,
-            Some(compressor) => Codec::named(compressor.get("id").and_then(Value::as_str).unwrap_or_default())?,
-        };
+        let shape = lengths(about.get("shape"))?;
+        let is_reversed = about.get("order").and_then(Value::as_str) == Some("F");
+        let codecs = Codecs::version_2(about.get("compressor"), shape.len(), is_reversed, is_swapped)?;
         let dimensions = attributes.get("_ARRAY_DIMENSIONS").and_then(Value::as_array);
         Array {
             path: path.to_owned(),
-            shape: lengths(about.get("shape"))?,
+            shape,
             kind,
             dimensions: dimensions.map(|names| texts(names)).unwrap_or_default(),
             attributes,
             chunks: lengths(about.get("chunks"))?,
+            shards: None,
             prefix: "",
             separator: match about.get("dimension_separator").and_then(Value::as_str) {
                 Some("/") => '/',
                 _ => '.',
             },
-            codec,
-            is_swapped,
+            codecs,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
             kept: Arc::default(),
         }
@@ -97,12 +95,22 @@ impl Array {
             return Err(unsupported!("chunks are stored in a way of their own"));
         }
         let kind = Kind::version_3(about.get("data_type").unwrap_or(&Value::Null))?;
-        let codecs = about
-            .get("codecs")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let (codec, is_swapped) = Codec::version_3(codecs)?;
+        let shape = lengths(about.get("shape"))?;
+        let mut chunks = lengths(about.pointer("/chunk_grid/configuration/chunk_shape"))?;
+        let mut codecs = list(about.get("codecs"));
+        let mut shards = None;
+        if let [shard] = codecs
+            && shard.get("name").and_then(Value::as_str) == Some("sharding_indexed")
+        {
+            let about = shard.get("configuration").unwrap_or(&Value::Null);
+            let inner = lengths(about.get("chunk_shape"))?;
+            shards = Some(Arc::new(Shards::new(about, &shape, &chunks, &inner)?));
+            (chunks, codecs) = (inner, list(about.get("codecs")));
+        }
+        let codecs = Codecs::version_3(codecs, shape.len())?;
+        if kind == Kind::Text && codecs.order.is_some() {
+            return Err(unsupported!("text of any length has its axes in another order"));
+        }
         let keys = about.get("chunk_key_encoding");
         let separator = keys.and_then(|keys| keys.pointer("/configuration/separator")?.as_str());
         let (prefix, separator) = match (keys.and_then(|keys| keys.get("name")?.as_str()), separator) {
@@ -115,7 +123,7 @@ impl Array {
         let names = about.get("dimension_names").and_then(Value::as_array);
         Array {
             path: path.to_owned(),
-            shape: lengths(about.get("shape"))?,
+            shape,
             kind,
             dimensions: names.map(|names| texts(names)).unwrap_or_default(),
             attributes: about
@@ -123,11 +131,11 @@ impl Array {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default(),
-            chunks: lengths(about.pointer("/chunk_grid/configuration/chunk_shape"))?,
+            chunks,
+            shards,
             prefix,
             separator,
-            codec,
-            is_swapped,
+            codecs,
             fill: kind.fill(about.get("fill_value").unwrap_or(&Value::Null))?,
             kept: Arc::default(),
         }
@@ -151,7 +159,7 @@ impl Array {
                 self.chunks
             ));
         }
-        if self.is_swapped {
+        if self.codecs.is_swapped {
             self.fill.chunks_mut(self.kind.unit()).for_each(<[u8]>::reverse);
         }
         Ok(self)
@@ -180,35 +188,58 @@ impl Array {
         size.ok_or_else(|| unsupported!("{}: the values have no fixed size", self.path.display()))
     }
 
-    /// Where the file of a chunk is, if somebody wrote it.
+    /// Where the file with a chunk is, if somebody wrote it.
     pub(crate) fn path_of(&self, place: &[usize]) -> PathBuf {
+        match &self.shards {
+            Some(shards) => self.path_named(&shards.split(place).0),
+            None => self.path_named(place),
+        }
+    }
+
+    fn path_named(&self, numbers: &[usize]) -> PathBuf {
         let mut name = self.prefix.to_owned();
-        for (i, number) in place.iter().enumerate() {
+        for (i, number) in numbers.iter().enumerate() {
             if i > 0 {
                 name.push(self.separator);
             }
             name.push_str(&number.to_string());
         }
-        if place.is_empty() {
+        if numbers.is_empty() {
             // An array without axes has one chunk.
             name = if self.prefix.is_empty() { "0".into() } else { "c".into() };
         }
         self.path.join(name)
     }
 
-    /// The file of a chunk, if somebody wrote it. No chunk that is right has more than `most` bytes.
-    pub(crate) fn chunk(&self, place: &[usize], most: usize) -> Result<Option<Disk>> {
-        match Disk::open(self.path_of(place)) {
-            Ok(file) if file.size() > most as u64 => {
-                Err(damaged!("{}: this chunk is too long", file.file().path().display()))
-            }
-            Ok(file) => Ok(Some(file)),
-            Err(Error::Missing(_)) => Ok(None),
-            Err(error) => Err(error),
+    /// Let go of what is open of the file with this chunk, because it has changed.
+    pub(crate) fn forget(&self, place: &[usize], opened: &Opened) {
+        if let Some(shards) = &self.shards {
+            opened.forget(shards.number(&shards.split(place).0));
         }
     }
 
-    /// All text of a small array. Text of any length can only have one axis.
+    /// Where the bytes of a chunk are, if somebody wrote it. No chunk that is right has more than `most` bytes. What one
+    /// read has `opened` stays open for its other chunks.
+    pub(crate) fn chunk(&self, place: &[usize], most: usize, opened: &Opened) -> Result<Option<Chunk>> {
+        let chunk = match &self.shards {
+            Some(shards) => {
+                let (shard, chunk) = shards.split(place);
+                let number = shards.number(&shard);
+                let shard = opened.shard(number, || shards.open(number, &self.path_named(&shard)))?;
+                shard.map(|shard| shard.chunk(chunk)).transpose()?.flatten()
+            }
+            None => Chunk::open(&self.path_named(place))?,
+        };
+        match chunk {
+            Some(chunk) if chunk.size() > most as u64 => {
+                let path = chunk.disk().file().path();
+                Err(damaged!("{}: this chunk is too long", path.display()))
+            }
+            chunk => Ok(chunk),
+        }
+    }
+
+    /// All text of a small array.
     pub fn texts(&self) -> Result<Vec<String>> {
         self.read_texts().map_err(|error| error.at(self.path.display()))
     }
@@ -242,32 +273,67 @@ impl Array {
     }
 
     fn read_texts_of_any_length(&self) -> Result<Vec<String>> {
-        let (&[length], &[chunk]) = (&*self.shape, &*self.chunks) else {
-            return Err(unsupported!("text of any length has the shape {:?}", self.shape));
-        };
-        if length > LONGEST_TEXT {
-            return Err(unsupported!("there are {length} pieces of text"));
+        if self.len() > MOST_TEXTS {
+            return Err(unsupported!("there are {} pieces of text", self.len()));
         }
-        let mut texts = Vec::new();
-        for i in 0..length.div_ceil(chunk) {
-            let n = chunk.min(length - texts.len());
-            let end = texts.len() + n;
-            let chunk = Room::with(|room| {
-                let Some(file) = self.chunk(&[i], LONGEST_TEXT)? else {
-                    return Ok(vec![String::new(); n]);
-                };
-                file.read_at(room.packed.sized(file.size() as usize)?, 0)?;
-                // Nobody knows before how long it will be. Memory that stays empty costs nothing.
-                let chunk = room.chunk.sized(LONGEST_TEXT)?;
-                let size = Desk::with(|desk| self.codec.decode(&mut desk.decoder, room.packed.bytes(), chunk))?;
-                texts_of_any_length(&chunk[..size])
-            })?;
-            texts.extend(chunk.into_iter().take(n));
-            if texts.len() != end {
-                return Err(damaged!("a chunk of text is too short"));
+        let mut texts = vec![String::new(); self.len()];
+        let grid = self
+            .shape
+            .iter()
+            .zip(&self.chunks)
+            .map(|(length, chunk)| length.div_ceil(*chunk));
+        let (grid, opened): (Vec<_>, _) = (grid.collect(), Opened::default());
+        let mut place = vec![0; self.shape.len()];
+        for _ in 0..grid.iter().product::<usize>() {
+            if let Some(found) = self.read_chunk_of_text(&place, &opened)? {
+                // Chunks reach over the ends of the axes.
+                let rest = place.iter().zip(&self.chunks).zip(&self.shape);
+                let wanted = rest.map(|((place, chunk), length)| (length - place * chunk).min(*chunk));
+                let (mut wanted, mut inside) = (wanted.product::<usize>(), vec![0; self.shape.len()]);
+                for text in found {
+                    let axes = || place.iter().zip(&self.chunks).zip(&inside).zip(&self.shape);
+                    let places = axes().map(|(((place, chunk), inside), length)| (place * chunk + inside, *length));
+                    if places.clone().all(|(place, length)| place < length) {
+                        texts[places.fold(0, |all, (place, length)| all * length + place)] = text;
+                        wanted = wanted.saturating_sub(1);
+                    }
+                    next(&mut inside, &self.chunks);
+                }
+                if wanted > 0 {
+                    return Err(damaged!("a chunk of text is too short"));
+                }
             }
+            next(&mut place, &grid);
         }
         Ok(texts)
+    }
+
+    fn read_chunk_of_text(&self, place: &[usize], opened: &Opened) -> Result<Option<Vec<String>>> {
+        Room::with(|room| {
+            let Some(chunk) = self.chunk(place, LONGEST_TEXT, opened)? else {
+                return Ok(None);
+            };
+            chunk.read_at(room.packed.sized(chunk.size() as usize)?, 0)?;
+            if !chunk.is_same(true) {
+                return Err(changed(&chunk));
+            }
+            let packed = self.codecs.checked(room.packed.bytes())?;
+            // Nobody knows before how long it will be. Memory that stays empty costs nothing.
+            let unpacked = room.chunk.sized(LONGEST_TEXT)?;
+            let size = Desk::with(|desk| self.codecs.codec.decode(&mut desk.decoder, packed, unpacked))?;
+            texts_of_any_length(&unpacked[..size]).map(Some)
+        })
+    }
+}
+
+/// Go on to the next place of a grid, along the last axis first.
+fn next(place: &mut [usize], counts: &[usize]) {
+    for (place, count) in place.iter_mut().zip(counts).rev() {
+        *place += 1;
+        if *place < *count {
+            return;
+        }
+        *place = 0;
     }
 }
 
@@ -290,7 +356,17 @@ fn texts_of_any_length(bytes: &[u8]) -> Result<Vec<String>> {
     Ok(texts)
 }
 
-fn lengths(value: Option<&Value>) -> Result<Vec<usize>> {
+/// What to say when the bytes of a chunk may not belong together.
+pub fn changed(chunk: &Chunk) -> Error {
+    let path = chunk.disk().file().path().display();
+    Error::File(format!("{path}: another program changes this file while it is read"))
+}
+
+pub fn list(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn lengths(value: Option<&Value>) -> Result<Vec<usize>> {
     let number = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
     let lengths = value
         .and_then(Value::as_array)

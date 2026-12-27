@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use gather::{Disk, Origin};
 
 use crate::error::{damaged, unsupported};
 use crate::fits::{Hdu, Table};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frequency_frame};
 
 const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
@@ -65,6 +65,8 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
             Some(table) => places(&table.expect("ID. NO.", 1)?),
             None => HashMap::new(),
         },
+        path: path.to_owned(),
+        frequency_frame: frequency_frame(main.text("SPECSYS").unwrap_or_default()),
         groups,
     });
     Ok(Observation {
@@ -84,6 +86,7 @@ fn read(path: &Path, file: Disk) -> Result<Observation> {
                 .unwrap_or_default(),
         },
         fields: fields.into(),
+        scan_names: Vec::new(),
         time_scale: match time_scale {
             Some("IAT" | "TAI") => "TAI",
             Some(scale) => scale,
@@ -152,9 +155,12 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
     let polarizations = stokes.collect::<Result<Vec<_>>>()?;
     let part = |rows, band: usize, offset, width| {
         Arc::new(Part {
+            path: common.path.clone(),
+            frequency_frame: common.frequency_frame.clone(),
             frequencies: (0..channels.length).map(|i| channels.at(i, width) + offset).collect(),
             channel_widths: vec![width; channels.length],
             polarizations: polarizations.clone(),
+            mixed_polarizations: Vec::new(),
             data: vec!["DATA".to_owned()],
             rows: Rows::len(&rows) as u64,
             reader: Box::new(Band {
@@ -222,7 +228,9 @@ pub fn polarization(code: f64) -> Result<String> {
 
 /// What all parts of a file share.
 struct Common {
+    path: PathBuf,
     groups: Groups,
+    frequency_frame: String,
     /// The places of the antennas and the sources in our lists, by the numbers that they have in the file.
     antennas: HashMap<i64, i32>,
     sources: HashMap<i64, i32>,

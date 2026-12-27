@@ -15,6 +15,12 @@ pub fn convert(from: &[u8], from_type: DType, to: &mut [u8], to_type: DType, thr
         (Float32, Float64) | (Complex64, Complex128) => {
             &each::<4, 8>(|x| f64::from(f32::from_ne_bytes(x)).to_ne_bytes())
         }
+        (Float16, Float32) => &each::<2, 4>(|x| from_half(x).to_ne_bytes()),
+        (Float16, Float64) => &each::<2, 8>(|x| f64::from(from_half(x)).to_ne_bytes()),
+        (Int8 | UInt8, Bool) => &each::<1, 1>(is_any),
+        (UInt16, Bool) => &each::<2, 1>(is_any),
+        (UInt32, Bool) => &each::<4, 1>(is_any),
+        (UInt64, Bool) => &each::<8, 1>(is_any),
         (Int32, Int64) => &each::<4, 8>(|x| i64::from(i32::from_ne_bytes(x)).to_ne_bytes()),
         _ => return Err(unsupported!("{} cannot become {}", from_type.name(), to_type.name())),
     };
@@ -35,11 +41,50 @@ fn each<const A: usize, const B: usize>(one: impl Fn([u8; A]) -> [u8; B] + Sync)
     }
 }
 
+fn is_any<const N: usize>(number: [u8; N]) -> [u8; 1] {
+    [u8::from(number != [0; N])]
+}
+
+/// A number of 16 bits. Its exponent counts from another one, so its bits are those of a number that is 2^112 times too
+/// small, with zeros behind them.
+fn from_half(number: [u8; 2]) -> f32 {
+    let bits = u32::from(u16::from_ne_bytes(number));
+    let (sign, rest) = (bits >> 15 << 31, (bits & 0x7fff) << 13);
+    let size = f32::from_bits(rest) * f32::from_bits((127 + 112) << 23);
+    // The largest exponent is that of infinity and of what is no number.
+    let special = if bits & 0x7c00 == 0x7c00 { 0x7f80_0000 } else { 0 };
+    f32::from_bits(size.to_bits() | sign | special)
+}
+
 /// The same part of an axis, for arrays of Zarr.
 pub fn span(span: casatable::Span) -> zarray::Span {
     zarray::Span {
         start: span.start,
         count: span.count,
         step: span.step,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_of_16_bits() {
+        for bits in 0..=u16::MAX {
+            let (exponent, digits) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
+            let size = match exponent {
+                0 => digits * 2_f32.powi(-24),
+                31 if digits == 0.0 => f32::INFINITY,
+                31 => f32::NAN,
+                _ => (1024.0 + digits) * 2_f32.powi(exponent - 25),
+            };
+            let (found, sign) = (from_half(bits.to_ne_bytes()), if bits >> 15 == 1 { -1.0 } else { 1.0 });
+            assert!(
+                found == sign * size || found.is_nan() && size.is_nan(),
+                "{bits:x} is {found}"
+            );
+            assert_eq!(found.is_sign_negative(), bits >> 15 == 1);
+        }
     }
 }

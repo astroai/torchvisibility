@@ -1,33 +1,35 @@
 //! Version 4 of the Measurement Set: a folder of Zarr with a group for each part of the observation.
 //!
-//! <https://xradio.readthedocs.io/en/latest/measurement_set/schema_and_api/measurement_set_schema.html> describes it.
+//! <https://xradio.readthedocs.io/en/latest/measurement_set/schema.html> describes it. This was written for its version
+//! 4.0.2.
 //!
 //! A part is a grid of times and baselines. A row here is one place of this grid, and the baseline changes fastest. Where
 //! the telescope has nothing for a baseline at some time, all its numbers are NaN. The files do not flag these rows, but
 //! we do.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
 
 use bolide_base::{DType, Result, pool, slow};
-use gather::meanwhile;
+use gather::{meanwhile, repeat};
 use zarray::{Array, Group, Map, Span, Value};
 
-use crate::convert::span;
+use crate::convert::{convert, span};
 use crate::error::{damaged, unsupported};
-use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frame};
+use crate::observation::{Antennas, Field, Observation, Part, Quantity, Reader, Selection, frame, frequency_frame};
 
-/// Seconds from the Modified Julian Date 0 to the beginning of 1970.
-const UNIX: f64 = 40587.0 * 86400.0;
+const DAY: f64 = 86400.0;
 
 /// Small arrays that most partitions have, and all values of them are needed to open it.
-const SMALL: [&str; 10] = [
+const SMALL: [&str; 11] = [
     "time",
     "frequency",
     "polarization",
+    "polarization_mixed",
     "baseline_antenna1_name",
     "baseline_antenna2_name",
     "scan_name",
@@ -76,7 +78,22 @@ pub fn open(path: &Path) -> Result<Observation> {
         let text = format!("the times are in {time_scale} and in {}", other.time_scale);
         return Err(unsupported!("{}: {text}", path.display()));
     }
-    let mut known = Known::default();
+    let mut scan_names = Vec::new();
+    // Most telescopes count their scans.
+    let is_number = |scan: &String| scan.parse::<i32>().is_ok_and(|number| number.to_string() == *scan);
+    let scans = || partitions.iter().flat_map(|partition| each_once(&partition.scans));
+    if !scans().all(|(scan, _)| is_number(scan)) {
+        let mut seen = HashSet::new();
+        scan_names.extend(
+            scans()
+                .filter(|(scan, _)| seen.insert(*scan))
+                .map(|(scan, _)| scan.clone()),
+        );
+    }
+    let mut known = Known {
+        scans: scan_names.iter().cloned().zip(0..).collect(),
+        ..Known::default()
+    };
     let parts: Result<_> = partitions
         .into_iter()
         .map(|partition| known.part(partition).map(Arc::new))
@@ -88,6 +105,7 @@ pub fn open(path: &Path) -> Result<Observation> {
         telescope,
         antennas: known.antennas,
         fields: known.fields.into(),
+        scan_names,
         time_scale,
     })
 }
@@ -161,6 +179,7 @@ fn natural(name: &str) -> Vec<(String, u64)> {
 
 /// What the file says about one part.
 struct Partition {
+    path: PathBuf,
     telescope: String,
     antennas: Antennas,
     time_scale: String,
@@ -168,7 +187,12 @@ struct Partition {
     baselines: [Vec<String>; 2],
     frequencies: Vec<f64>,
     channel_widths: Vec<f64>,
+    frequency_frame: String,
     polarizations: Vec<String>,
+    /// For every baseline, if they differ.
+    mixed_polarizations: Vec<Vec<String>>,
+    /// For every time, or nothing if the file does not say.
+    scans: Vec<String>,
     /// The fields that belong to each group of data: all of them, and for every time which it is.
     fields: Vec<(Vec<Field>, Vec<usize>)>,
     grid: Grid,
@@ -186,7 +210,7 @@ struct Grid {
 }
 
 enum IntegrationTime {
-    /// For every time and baseline.
+    /// For every time and baseline, and maybe for every channel and polarization.
     Each(Box<Array>),
     Same(f64),
     Unknown,
@@ -212,12 +236,9 @@ impl Partition {
     fn read(group: &Group) -> Result<Partition> {
         let time = group.array("time")?;
         check_unit(&time, "s")?;
-        match text(&time.attributes, "format") {
-            Some(format) if format.eq_ignore_ascii_case("unix") => {}
-            format => return Err(unsupported!("the format of times is {format:?}, and has to be unix")),
-        }
-        let times: Vec<_> = time.values::<f64>()?.iter().map(|time| time + UNIX).collect();
-        let time_scale = text(&time.attributes, "scale").unwrap_or("utc").to_uppercase();
+        let scale = text(&time.attributes, "scale").unwrap_or("utc").to_uppercase();
+        let (epoch, time_scale) = epoch(text(&time.attributes, "format"), scale)?;
+        let times: Vec<_> = time.values::<f64>()?.iter().map(|time| time + epoch).collect();
         let frequency = group.array("frequency")?;
         check_unit(&frequency, "Hz")?;
         let frequencies = frequency.values::<f64>()?;
@@ -241,29 +262,53 @@ impl Partition {
             names: ["time", axis, "frequency", "polarization"],
             lengths,
         };
-        // Older files have small numbers instead of booleans.
-        let vis_types = [DType::Complex64, DType::Complex128, DType::Float32, DType::Float64];
-        let (flag_types, weight_types) = (
-            [DType::Bool, DType::Int8, DType::UInt8],
-            [DType::Float32, DType::Float64],
-        );
+        let floats = [DType::Float16, DType::Float32, DType::Float64];
+        let vis_types = [&[DType::Complex64, DType::Complex128][..], &floats].concat();
+        // Every bit can be a reason of its own. Older files have small numbers instead of booleans.
+        let flag_types = [
+            DType::Bool,
+            DType::Int8,
+            DType::UInt8,
+            DType::UInt16,
+            DType::UInt32,
+            DType::UInt64,
+        ];
+        let mixed_polarizations = if group.has("polarization_mixed") {
+            let names = axes
+                .with_polarizations_only()
+                .check(group.array("polarization_mixed")?, None)?;
+            names
+                .texts()?
+                .chunks(polarizations.len().max(1))
+                .map(<[_]>::to_vec)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let about = group.group("antenna_xds")?;
+        let without_polarizations = axes.without_polarizations();
         let (mut data, mut fields) = (Vec::new(), Vec::new());
         for (name, about) in map(group.attributes(), "data_groups")? {
             let Some(vis) = about.get("correlated_data").and_then(Value::as_str) else {
                 return Err(damaged!("the data group {name} has no visibilities"));
             };
-            let array = |key: &str, axes: &Axes, types: &[DType]| match about.get(key).and_then(Value::as_str) {
-                Some(name) => axes.check(group.array(name)?, types).map(Some),
-                None => Ok(None),
+            let array = |key: &str, axes: &Axes, types: &[DType]| {
+                let Some(name) = about.get(key).and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                let array = group.array(name)?;
+                // Some programs that make images write weights for all polarizations together.
+                let is_short = key == "weight" && array.shape.len() == 3;
+                let axes = if is_short { &without_polarizations } else { axes };
+                axes.check(array, Some(types)).map(Some)
             };
-            let uvw = array("uvw", &axes.with_uvw(), &[DType::Float64])?;
+            let uvw = array("uvw", &axes.with_uvw(), &floats)?;
             uvw.iter().try_for_each(|uvw| check_unit(uvw, "m"))?;
             data.push(Data {
                 name: name.clone(),
-                vis: axes.check(group.array(vis)?, &vis_types)?,
+                vis: axes.check(group.array(vis)?, Some(&vis_types))?,
                 flags: array("flag", &axes, &flag_types)?,
-                weights: array("weight", &axes, &weight_types)?,
+                weights: array("weight", &axes, &floats)?,
                 uvw,
                 fields: None,
             });
@@ -280,7 +325,9 @@ impl Partition {
         let constant = |attributes: &Map, name| attributes.get(name)?.get("data")?.as_f64();
         let integration_time = if group.has("EFFECTIVE_INTEGRATION_TIME") {
             let array = group.array("EFFECTIVE_INTEGRATION_TIME")?;
-            let array = axes.with_rows_only().check(array, &[DType::Float64])?;
+            let of_rows = axes.with_rows_only();
+            let axes = if array.shape.len() == 4 { &axes } else { &of_rows };
+            let array = axes.check(array, Some(&floats))?;
             check_unit(&array, "s")?;
             IntegrationTime::Each(Box::new(array))
         } else {
@@ -291,9 +338,17 @@ impl Partition {
         } else {
             Vec::new()
         };
-        let scans: Option<Vec<i32>> = scans.iter().map(|scan| scan.parse().ok()).collect();
+        if !scans.is_empty() && scans.len() != times.len() {
+            return Err(damaged!(
+                "there are {} times, and {} of them have a scan",
+                times.len(),
+                scans.len()
+            ));
+        }
         let width = constant(&frequency.attributes, "channel_width");
         Ok(Partition {
+            path: group.path().to_owned(),
+            frequency_frame: frequency_frame(text(&frequency.attributes, "observer").unwrap_or_default()),
             telescope: telescope(&about)?,
             antennas: antennas(group, &about)?,
             time_scale,
@@ -301,15 +356,33 @@ impl Partition {
             channel_widths: width.map(|width| vec![width; frequencies.len()]).unwrap_or_default(),
             frequencies,
             polarizations,
+            mixed_polarizations,
+            scans,
             fields,
             grid: Grid {
-                scans: scans.filter(|scans| scans.len() == times.len()),
+                scans: None,
                 times,
                 integration_time,
                 antennas: Default::default(),
                 data,
             },
         })
+    }
+}
+
+/// The seconds from the Modified Julian Date 0 to that of times in some format, and the clock that they are from then on.
+/// Astropy defines the formats. Those that count from a time on another clock run with that one, whatever `scale` says.
+fn epoch(format: Option<&str>, scale: String) -> Result<(f64, String)> {
+    match format.map(str::to_lowercase).as_deref() {
+        Some("unix") => Ok((40587.0 * DAY, scale)),
+        Some("mjd") => Ok((0.0, scale)),
+        Some("unix_tai") => Ok((40587.0 * DAY, "TAI".to_owned())),
+        // From the 6th of January 1980 on, when TAI was 19 seconds ahead of UTC.
+        Some("gps") => Ok((44244.0 * DAY + 19.0, "TAI".to_owned())),
+        Some("cxcsec") => Ok((50814.0 * DAY, "TT".to_owned())),
+        format => Err(unsupported!(
+            "the format of times is {format:?}, which nobody has defined"
+        )),
     }
 }
 
@@ -334,10 +407,27 @@ impl Axes {
         }
     }
 
-    fn check(&self, array: Array, types: &[DType]) -> Result<Array> {
-        let dtype = array.dtype()?;
-        if !types.contains(&dtype) {
-            return Err(unsupported!("{}: its type is {}", array.path().display(), dtype.name()));
+    fn without_polarizations(&self) -> Axes {
+        Axes {
+            names: [self.names[0], self.names[1], self.names[2], ""],
+            lengths: [self.lengths[0], self.lengths[1], self.lengths[2], 0],
+        }
+    }
+
+    fn with_polarizations_only(&self) -> Axes {
+        Axes {
+            names: [self.names[1], self.names[3], "", ""],
+            lengths: [self.lengths[1], self.lengths[3], 0, 0],
+        }
+    }
+
+    /// An array that should have these axes and one of these types. Without types, it is text.
+    fn check(&self, array: Array, types: Option<&[DType]>) -> Result<Array> {
+        if let Some(types) = types {
+            let dtype = array.dtype()?;
+            if !types.contains(&dtype) {
+                return Err(unsupported!("{}: its type is {}", array.path().display(), dtype.name()));
+            }
         }
         let n = self.names.iter().take_while(|name| !name.is_empty()).count();
         let (names, lengths) = (&self.names[..n], &self.lengths[..n]);
@@ -451,6 +541,8 @@ struct Known {
     antenna_places: HashMap<String, usize>,
     fields: Vec<Field>,
     field_places: HashMap<(String, [u64; 2], String), usize>,
+    /// The numbers of scans, if they have other names.
+    scans: HashMap<String, i32>,
 }
 
 impl Known {
@@ -466,7 +558,20 @@ impl Known {
             let places: Vec<_> = fields.into_iter().map(|field| self.add_field(field)).collect();
             data.fields = (!places.is_empty()).then(|| seen.iter().map(|&field| places[field]).collect());
         }
+        let number = |scan: &String| match self.scans.is_empty() {
+            true => scan.parse().ok(),
+            false => self.scans.get(scan).copied(),
+        };
+        let scans = each_once(&partition.scans).map(|(scan, times)| Some(iter::repeat_n(number(scan)?, times)));
+        let scans: Option<Vec<_>> = scans.collect();
+        grid.scans = scans.map(|scans| scans.into_iter().flatten().collect());
+        grid.scans = grid.scans.filter(|scans| !scans.is_empty());
+        let baselines = grid.antennas[0].iter().zip(&grid.antennas[1]).map(|(&a, &b)| [a, b]);
+        let mixed_polarizations = baselines.zip(partition.mixed_polarizations).collect();
         Ok(Part {
+            path: partition.path,
+            frequency_frame: partition.frequency_frame,
+            mixed_polarizations,
             frequencies: partition.frequencies,
             channel_widths: partition.channel_widths,
             polarizations: partition.polarizations,
@@ -527,6 +632,13 @@ impl Reader for Grid {
         }
     }
 
+    fn is_spectral(&self, quantity: Quantity) -> bool {
+        match (quantity, &self.integration_time) {
+            (Quantity::IntegrationTime, IntegrationTime::Each(array)) => array.shape.len() == 4,
+            _ => quantity.is_spectral(),
+        }
+    }
+
     fn dtype(&self, quantity: Quantity, data: usize) -> DType {
         let dtype = |array: Option<&Array>| array.and_then(|array| array.dtype().ok());
         let data = &self.data[data];
@@ -553,9 +665,13 @@ impl Reader for Grid {
             match quantity {
                 Quantity::Vis => Some((&data.vis, section)),
                 Quantity::Flags => data.flags.as_ref().map(|flags| (flags, section)),
-                Quantity::Weights => data.weights.as_ref().map(|weights| (weights, section)),
+                Quantity::Weights => data.weights.as_ref().map(|weights| {
+                    let axes = weights.shape.len() - 2;
+                    (weights, section.into_iter().take(axes).collect())
+                }),
                 Quantity::Uvw => data.uvw.as_ref().map(|uvw| (uvw, vec![Span::first(3)])),
                 Quantity::IntegrationTime => match &self.integration_time {
+                    IntegrationTime::Each(array) if array.shape.len() == 4 => Some((&**array, section)),
                     IntegrationTime::Each(array) => Some((&**array, Vec::new())),
                     _ => None,
                 },
@@ -566,7 +682,14 @@ impl Reader for Grid {
         for (quantity, out) in outputs {
             later.pop_front();
             let mut read = || match stored(quantity) {
-                Some((array, section)) => array.read_rows(2, &rows, &section, &mut *out, threads),
+                Some((array, section)) => read_as(
+                    array,
+                    &rows,
+                    &section,
+                    self.dtype(quantity, selection.data),
+                    out,
+                    threads,
+                ),
                 None => Ok(()),
             };
             if slow::is_slow() && !later.is_empty() {
@@ -580,8 +703,7 @@ impl Reader for Grid {
                 read()?;
             }
             if quantity == Quantity::Flags {
-                out.iter_mut().for_each(|flag| *flag = u8::from(*flag != 0));
-                self.flag_missing(data, &rows, out, threads)?;
+                self.flag_missing(data, &rows, selection, out, threads)?;
             }
             match quantity {
                 Quantity::Vis | Quantity::Flags | Quantity::Weights | Quantity::Uvw => {}
@@ -609,25 +731,69 @@ impl Reader for Grid {
 
 impl Grid {
     /// Flag all rows that are only there to fill the grid.
-    fn flag_missing(&self, data: &Data, rows: &[u64], flags: &mut [u8], threads: usize) -> Result<()> {
-        // One number of these is enough to know.
+    fn flag_missing(
+        &self,
+        data: &Data,
+        rows: &[u64],
+        selection: &Selection,
+        flags: &mut [u8],
+        threads: usize,
+    ) -> Result<()> {
+        // One number of these is enough to know, if there is not one for each flag.
         let (array, section) = match (&self.integration_time, &data.uvw) {
+            (IntegrationTime::Each(array), _) if array.shape.len() == 4 => {
+                (&**array, vec![span(selection.channels), span(selection.polarizations)])
+            }
             (IntegrationTime::Each(array), _) => (&**array, vec![]),
             (_, Some(uvw)) => (uvw, vec![Span::first(1)]),
             _ => return Ok(()),
         };
-        let mut numbers = bolide_base::Array::new(DType::Float64, &[rows.len()])?;
-        array.read_rows(2, rows, &section, numbers.bytes_mut(), threads)?;
-        let size = (flags.len() / rows.len()).max(1);
+        let count = rows.len() * section.iter().map(|span| span.count).product::<usize>();
+        let mut numbers = bolide_base::Array::new(DType::Float64, &[count])?;
+        read_as(array, rows, &section, DType::Float64, numbers.bytes_mut(), threads)?;
+        let each = flags.len().checked_div(count).unwrap_or(0).max(1);
+        let numbers = numbers.numbers::<f64>().iter();
         for (flags, _) in flags
-            .chunks_mut(size)
-            .zip(numbers.numbers::<f64>())
+            .chunks_mut(each)
+            .zip(numbers)
             .filter(|(_, number)| number.is_nan())
         {
             flags.fill(1);
         }
         Ok(())
     }
+}
+
+/// Read rows of an array as numbers of this type. If there is more room, each of them is repeated.
+fn read_as(array: &Array, rows: &[u64], section: &[Span], dtype: DType, out: &mut [u8], threads: usize) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let count = rows.len() * section.iter().map(|span| span.count).product::<usize>();
+    let (found, times) = (
+        array.dtype()?,
+        (out.len() / dtype.size()).checked_div(count).unwrap_or(1),
+    );
+    if found == dtype && times == 1 {
+        return array.read_rows(2, rows, section, out, threads);
+    }
+    let mut numbers = bolide_base::Array::new(found, &[count])?;
+    array.read_rows(2, rows, section, numbers.bytes_mut(), threads)?;
+    if times == 1 {
+        return convert(numbers.bytes(), found, out, dtype, threads);
+    }
+    if found != dtype {
+        let mut converted = bolide_base::Array::new(dtype, &[count])?;
+        convert(numbers.bytes(), found, converted.bytes_mut(), dtype, threads)?;
+        numbers = converted;
+    }
+    repeat(numbers.bytes(), dtype.size(), times, out);
+    Ok(())
+}
+
+/// Every name, and how often it follows itself.
+fn each_once(names: &[String]) -> impl Iterator<Item = (&String, usize)> {
+    names.chunk_by(|a, b| a == b).map(|same| (&same[0], same.len()))
 }
 
 /// Write one number for each row.

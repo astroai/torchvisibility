@@ -31,6 +31,7 @@ def test_same_as_measurement_set(observation):
     (a,), (b,) = ms.parts, uvfits.parts
     assert ms.field_frames == uvfits.field_frames
     np.testing.assert_array_equal(a.frequencies, b.frequencies)
+    assert a.frequency_frame == b.frequency_frame == "TOPO"
     # The polarizations have another order.
     order = [b.polarizations.index(name) for name in a.polarizations]
     first, second = a.read(quantities=a.quantities), b.read(quantities=b.quantities)

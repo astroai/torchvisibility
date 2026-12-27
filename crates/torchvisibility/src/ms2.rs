@@ -43,6 +43,7 @@ pub fn open(path: &Path) -> Result<Observation> {
         },
         antennas: antennas(&table.subtable("ANTENNA")?)?,
         fields: Later::new(move || fields(&directions)),
+        scan_names: Vec::new(),
         time_scale: reference(&time).unwrap_or("UTC").to_owned(),
         parts: parts(&table)?,
     })
@@ -190,6 +191,10 @@ fn frames(directions: &Column, rows: &Rows) -> Result<Vec<String>> {
     Ok(column.values::<i32>(rows)?.iter().map(name).collect())
 }
 
+/// By the codes of casacore, from 0 on.
+const FREQUENCY_FRAMES: [&str; 9] = [
+    "REST", "LSRK", "LSRD", "BARY", "GEO", "TOPO", "GALACTO", "LGROUP", "CMB",
+];
 /// Several threads work on a result with as many bytes as this, and one on a shorter one.
 const LARGE: usize = 1 << 22;
 /// Fewer bytes than this are read before another thread has woken up.
@@ -232,10 +237,18 @@ fn parts(table: &Table) -> Result<Vec<Arc<Part>>> {
             length if length == n => Rows::Range(all).into(),
             _ => Later::new(move || rows_of_kind(&kinds, number, n, all.clone())),
         };
+        let frame = match windows.has_column("MEAS_FREQ_REF") {
+            true => windows.column("MEAS_FREQ_REF")?.values::<i32>(&window)?[0],
+            false => i32::MAX,
+        };
+        let frame = usize::try_from(frame).ok().and_then(|code| FREQUENCY_FRAMES.get(code));
         parts.push(Arc::new(Part {
+            path: table.path().to_owned(),
+            frequency_frame: frame.copied().unwrap_or_default().to_owned(),
             frequencies: windows.column("CHAN_FREQ")?.values(&window)?,
             channel_widths: windows.column("CHAN_WIDTH")?.values(&window)?,
             polarizations: codes.iter().map(name).collect(),
+            mixed_polarizations: Vec::new(),
             data: data.clone(),
             rows: n,
             reader: Box::new(Reading::new(table, &data, rows, first)?),

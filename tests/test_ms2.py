@@ -39,6 +39,11 @@ def assert_same_set(path):
         window = sub["DATA_DESCRIPTION"].getcell("SPECTRAL_WINDOW_ID", kind)
         setup = sub["DATA_DESCRIPTION"].getcell("POLARIZATION_ID", kind)
         np.testing.assert_array_equal(part.frequencies, sub["SPECTRAL_WINDOW"].getcell("CHAN_FREQ", window))
+        # Nearly every file has a list of the codes for the frames.
+        about = sub["SPECTRAL_WINDOW"].getcolkeywords("CHAN_FREQ")["MEASINFO"]
+        frames = dict(zip(about.get("TabRefCodes", []), about.get("TabRefTypes", [])))
+        code = sub["SPECTRAL_WINDOW"].getcell("MEAS_FREQ_REF", window)
+        assert part.frequency_frame == frames.get(code, part.frequency_frame)
         assert part.polarizations == [NAMES[code] for code in sub["POLARIZATION"].getcell("CORR_TYPE", setup)]
         assert_same_part(part, rows)
 

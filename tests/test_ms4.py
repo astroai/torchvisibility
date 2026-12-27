@@ -9,8 +9,11 @@ import pytest
 import torch
 import torchvisibility as tv
 import zarr
+from astropy import units
+from astropy.time import Time
 from conftest import DATA
 from uvdata_compare import assert_same_sections
+from variants_ms4 import CHANGES, ENCODINGS, write
 
 STORES = sorted([*DATA.glob("*.ps.zarr"), *DATA.glob("ms4/[!p]*.ps.zarr")])
 UNIX = 40587 * 86400
@@ -31,10 +34,11 @@ def test_same_as_zarr(store):
         antennas = (group if "antenna_name" in group else group["antenna_xds"])["antenna_name"][...]
         antennas = dict(zip(antennas, group["antenna_xds/ANTENNA_POSITION"][...]))
         times, scans, fields = (group[name][...] for name in ("time", "scan_name", "field_name"))
+        assert part.path == store / name
         np.testing.assert_array_equal(part.frequencies, group["frequency"][...])
         assert set(part.channel_widths) == {group["frequency"].attrs["channel_width"]["data"]}
         assert part.polarizations == group["polarization"][...].tolist()
-        assert part.data == list(group.attrs["data_groups"])
+        assert part.data == sorted(group.attrs["data_groups"], key=lambda name: name != "base")
         for data, about in group.attrs["data_groups"].items():
             found = part.read(quantities=part.quantities, data=data)
             shape = group[about["correlated_data"]].shape
@@ -46,7 +50,11 @@ def test_same_as_zarr(store):
             flags = group[about["flag"]][...] != 0
             flags |= np.isnan(group["EFFECTIVE_INTEGRATION_TIME"][...])[..., None, None]  # nothing was recorded
             np.testing.assert_array_equal(found["flags"], rows(flags))
-            np.testing.assert_array_equal(found["weights"], rows(group[about["weight"]][...]))
+            weights = group[about["weight"]][...]
+            weights = weights if weights.ndim == 4 else np.repeat(weights[..., None], shape[3], axis=3)
+            np.testing.assert_array_equal(found["weights"], rows(weights))
+            nothing = part.read(slice(7), polarizations=slice(0), data=data)["weights"]
+            assert nothing.shape == (min(7, len(part)), shape[2], 0)
             if "uvw" in about:
                 np.testing.assert_array_equal(found["uvw"], rows(group[about["uvw"]][...]))
             np.testing.assert_array_equal(found["integration_time"], rows(group["EFFECTIVE_INTEGRATION_TIME"][...]))
@@ -96,6 +104,7 @@ def test_same_as_version_2(store):
         pytest.skip("the Measurement Set is not here")
     old, new = tv.open(origin(store), library="numpy"), tv.open(store, library="numpy")
     assert (new.telescope, new.time_scale) == (old.telescope, old.time_scale)
+    assert {part.frequency_frame for part in new.parts} == {part.frequency_frame for part in old.parts}
     stations = tv.Table(old.path).subtable("ANTENNA")["STATION"].read()
     names = [f"{name}_{station}" for name, station in zip(old.antenna_names, stations)]
     names = names if new.antenna_names[0] in names else old.antenna_names
@@ -168,7 +177,7 @@ def small(tmp_path):
 @pytest.mark.parametrize(
     ("name", "attribute", "value"),
     [
-        ("time", "format", "mjd"),
+        ("time", "format", "jyear"),
         ("time", "units", "d"),
         ("frequency", "units", "GHz"),
         ("UVW", "units", ["km"]),
@@ -179,7 +188,7 @@ def test_other_units(small, name, attribute, value):
     path, group = small
     tv.open(path)
     group[name].attrs[attribute] = value
-    with pytest.raises(NotImplementedError, match="has to be"):
+    with pytest.raises(NotImplementedError, match="has to be|which nobody has defined"):
         tv.open(path)
 
 
@@ -210,3 +219,72 @@ def test_no_measurement_set(tmp_path):
     zarr.open_group(tmp_path, mode="w").create_group("something")
     with pytest.raises(NotImplementedError, match="`Group` reads it"):
         tv.open(tmp_path)
+
+
+INTERFEROMETER = [name for name in [*CHANGES, *ENCODINGS] if "spectra" not in name]
+SINGLE_DISH = [name for name in INTERFEROMETER if "uvw" not in name and "visibilities" not in name]
+VARIANTS = [("small_meerkat", name) for name in INTERFEROMETER]
+VARIANTS += [("sdimaging", name) for name in [*SINGLE_DISH, "spectra of 16 bits"]]
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize(("source", "variant"), VARIANTS)
+def test_what_the_standard_allows(tmp_path, source, variant):
+    """What XRADIO accepts and reads, in ways in which it writes nothing itself."""
+    xradio = pytest.importorskip("xradio.measurement_set")
+    check = pytest.importorskip("xradio.schema.check").check_datatree
+    source, store = DATA / "ms4" / f"{source}.ps.zarr", tmp_path / "a.ps.zarr"
+    if not source.exists():
+        pytest.skip("tools/make_ms4.py makes this file")
+    write(source, variant, store)
+    theirs, ours = xradio.open_processing_set(str(store)), tv.open(store, library="numpy")
+    # XRADIO has something to say about the pointings that it writes itself.
+    assert str(check(theirs)) == str(check(xradio.open_processing_set(str(source))))
+    original = tv.open(source, library="numpy")
+    for name, part, same in zip(sorted(theirs, key=numbered), ours.parts, original.parts, strict=True):
+        data = theirs[name].load()
+        about = data.attrs["data_groups"]["base"]
+        found, expected = part.read(quantities=part.quantities), same.read(quantities=part.quantities)
+        shape = (len(part), *part.shape[1:])
+
+        def rows(name, data=data):
+            values = data[name].values
+            return values.reshape(-1, *values.shape[2:])
+
+        flags = rows(about["flag"]) != 0
+        seconds = rows("EFFECTIVE_INTEGRATION_TIME")
+        flags |= np.isnan(seconds if seconds.ndim == 3 else seconds[:, None, None])
+        np.testing.assert_array_equal(found["vis"], rows(about["correlated_data"]), strict=True)
+        np.testing.assert_array_equal(found["weights"], rows(about["weight"]), strict=True)
+        np.testing.assert_array_equal(found["flags"], flags, strict=True)
+        np.testing.assert_array_equal(found["integration_time"], seconds, strict=True)
+        assert found["integration_time"].shape in (shape, shape[:1])
+        if "uvw" in about:
+            np.testing.assert_array_equal(found["uvw"], rows(about["uvw"]).astype("f8"), strict=True)
+
+        # Each time is the same moment as before.
+        about = data.time.attrs
+        moments = Time(data.time.values * units.s, format=about["format"], scale=about["scale"])
+        mine = Time(found["time"][:: data.FLAG.shape[1]] / 86400, format="mjd", scale=ours.time_scale.lower())
+        assert abs((mine - moments).to_value("s")).max() < 1e-5
+        before = Time(expected["time"][:: data.FLAG.shape[1]] / 86400, format="mjd", scale="utc")
+        assert abs((mine - before).to_value("s")).max() < 1e-5
+
+        names = data.scan_name.values.repeat(data.FLAG.shape[1]).tolist()
+        assert (
+            np.array(ours.scan_names)[found["scan"]] if ours.scan_names else found["scan"].astype(str)
+        ).tolist() == names
+        assert part.polarizations == data.polarization.values.tolist()
+        if "polarization_mixed" in data.coords:
+            pairs = list(zip(found["antenna1"].tolist(), found["antenna2"].tolist()))[: data.FLAG.shape[1]]
+            assert part.mixed_polarizations == dict(zip(pairs, data.polarization_mixed.values.tolist()))
+        else:
+            assert part.mixed_polarizations is None
+
+        # And a part of it.
+        rng = np.random.default_rng(1)
+        some = rng.choice(len(part), 20)
+        section = part.read(some, slice(1, None, 2), 0, quantities=["vis", "flags", "weights", "integration_time"])
+        for name, values in section.items():
+            whole = found[name][some]
+            np.testing.assert_array_equal(values, whole[:, 1::2, 0] if whole.ndim == 3 else whole, strict=True)

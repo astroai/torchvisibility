@@ -36,6 +36,7 @@ impl Kind {
             ("u", 2) => Kind::Number(DType::UInt16),
             ("u", 4) => Kind::Number(DType::UInt32),
             ("u", 8) => Kind::Number(DType::UInt64),
+            ("f", 2) => Kind::Number(DType::Float16),
             ("f", 4) => Kind::Number(DType::Float32),
             ("f", 8) => Kind::Number(DType::Float64),
             ("c", 8) => Kind::Number(DType::Complex64),
@@ -115,7 +116,15 @@ impl Kind {
             Some("NaN") => Some(f64::NAN),
             Some("Infinity") => Some(f64::INFINITY),
             Some("-Infinity") => Some(f64::NEG_INFINITY),
-            Some(_) => None,
+            // Its bits, for a NaN that is not the usual one.
+            Some(bits) => {
+                let bits = u64::from_str_radix(bits.strip_prefix("0x")?, 16).ok()?;
+                match dtype.unit() {
+                    4 => Some(f64::from(f32::from_bits(bits.try_into().ok()?))),
+                    8 => Some(f64::from_bits(bits)),
+                    _ => (bits & 0x7c00 == 0x7c00 && bits & 0x3ff != 0).then_some(f64::NAN),
+                }
+            }
             None => value.as_f64(),
         };
         let pair = || match value.as_array().map(Vec::as_slice) {
@@ -134,6 +143,7 @@ impl Kind {
             whole.or_else(float).or(value.as_bool().map(i128::from))
         };
         let bytes = match dtype {
+            DType::Float16 => float(value).map(|x| half(x).to_ne_bytes().to_vec()),
             DType::Float32 => float(value).map(|x| (x as f32).to_ne_bytes().to_vec()),
             DType::Float64 => float(value).map(|x| x.to_ne_bytes().to_vec()),
             DType::Complex64 => pair().map(|(re, im)| [(re as f32).to_ne_bytes(), (im as f32).to_ne_bytes()].concat()),
@@ -164,5 +174,53 @@ impl Kind {
             _ => None,
         };
         bytes.ok_or_else(wrong)
+    }
+}
+
+/// The bits of the closest number with 16 of them.
+fn half(number: f64) -> u16 {
+    let sign = u16::from(number.is_sign_negative()) << 15;
+    let number = number.abs();
+    let bits = match number {
+        _ if number.is_nan() => 0x7e00,
+        // Everything from here on is closer to the next power of two, which is infinite.
+        65520.0.. => 0x7c00,
+        _ => {
+            let exponent = ((number.to_bits() >> 52) as i32 - 1023).max(-14);
+            // Ten digits follow the first one. Below 2^-14, there is no first one.
+            let digits = (number * 2_f64.powi(10 - exponent)).round_ties_even() as u16;
+            // If they are rounded up to 2048, that is the next exponent.
+            digits + ((exponent + 14) as u16 * 1024)
+        }
+    };
+    sign | bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the bits of a finite number mean.
+    fn number(bits: u16) -> f64 {
+        let (exponent, digits) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+        let first = if exponent == 0 { 0.0 } else { 1024.0 };
+        let size = (first + digits) * 2_f64.powi(exponent.max(1) - 25);
+        if bits >> 15 == 1 { -size } else { size }
+    }
+
+    #[test]
+    fn numbers_of_16_bits() {
+        for bits in 0..0x7c00 {
+            assert_eq!(half(number(bits)), bits);
+            assert_eq!(half(-number(bits)), bits | 1 << 15);
+            // Half way to the next one, the even one wins.
+            let next = if bits == 0x7bff { 65536.0 } else { number(bits + 1) };
+            let middle = (number(bits) + next) / 2.0;
+            assert_eq!(half(middle), bits + (bits & 1));
+            assert_eq!(half(middle.next_down()), bits);
+            assert_eq!(half(middle.next_up()), bits + 1);
+        }
+        assert_eq!(half(f64::INFINITY), 0x7c00);
+        assert_eq!(half(f64::NAN), 0x7e00);
     }
 }

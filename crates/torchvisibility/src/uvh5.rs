@@ -99,15 +99,17 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
         telescope: header.text("telescope_name")?.unwrap_or_default(),
         antennas,
         fields: fields.into(),
+        scan_names: Vec::new(),
         time_scale: header
             .text("timesys")?
             .map_or("UTC".to_owned(), |scale| scale.to_uppercase()),
-        parts: parts(header, &common, frequencies, &polarizations, rows)?,
+        parts: parts(path, header, &common, frequencies, &polarizations, rows)?,
     })
 }
 
 /// One part for each spectral window.
 fn parts(
+    path: &Path,
     header: &Header,
     common: &Arc<Common>,
     frequencies: Vec<f64>,
@@ -141,9 +143,12 @@ fn parts(
         }
         seen.push(channels[0]);
         parts.push(Arc::new(Part {
+            path: path.to_owned(),
+            frequency_frame: String::new(),
             frequencies: frequencies[range.clone()].to_vec(),
             channel_widths: widths[range.clone()].to_vec(),
             polarizations: polarizations.to_vec(),
+            mixed_polarizations: Vec::new(),
             data: vec!["visdata".to_owned()],
             rows,
             reader: Box::new(Window {

@@ -34,7 +34,7 @@ COMPRESSORS_3 = {
 }
 CASES = [(2, name) for name in COMPRESSORS_2] + [(3, name) for name in COMPRESSORS_3]
 TYPES = ["|b1", "|i1", "|u1", "<i2", ">i2", "<u2", "<i4", ">i4", "<i8", "<u8", "<f4", ">f4", "<f8", ">f8", "<c8"]
-TYPES += [">c8", "<c16", ">c16"]
+TYPES += [">c8", "<c16", ">c16", "<f2", ">f2"]
 
 
 def write(path, version, values, chunks, compressor, **options):
@@ -109,6 +109,118 @@ def test_large_chunks(tmp_path, version, compressor):
         for threads in (1, 4):
             section = key if isinstance(key, tuple) else (key,)
             same(variable.read(section, threads=threads), array[key])
+
+
+def random_codecs(shape):
+    """Any order of the axes, any compressor, and maybe a checksum."""
+    order = tuple(int(axis) for axis in rng.permutation(len(shape)))
+    compressor = list(COMPRESSORS_3.values())[rng.integers(len(COMPRESSORS_3))]
+    checksum = [zarr.codecs.Crc32cCodec()] if rng.integers(2) else []
+    return {
+        "filters": [zarr.codecs.TransposeCodec(order=order)] if rng.integers(2) else None,
+        "compressors": [*([compressor] if compressor else []), *checksum] or None,
+    }
+
+
+@pytest.mark.parametrize("has_shards", [False, True])
+def test_shards_checksums_and_other_orders(tmp_path, has_shards):
+    for i, dtype in enumerate(TYPES * 3):
+        shape = tuple(int(length) for length in rng.integers(1, 40, 1 + i % 4))
+        chunks = tuple(int(rng.integers(1, length + 6)) for length in shape)
+        options = random_codecs(shape)
+        values = numbers(dtype, shape)
+        is_big = values.dtype.byteorder == ">"
+        plain = zarr.codecs.BytesCodec(endian="big" if is_big else "little")
+        options["serializer"] = plain
+        if has_shards:
+            order = ["little", "big"][rng.integers(2)]
+            checksum = [zarr.codecs.Crc32cCodec()] if rng.integers(2) else []
+            options["serializer"] = zarr.codecs.ShardingCodec(
+                chunk_shape=chunks,
+                codecs=[*(options["filters"] or []), plain, *(options["compressors"] or [])],
+                index_codecs=[zarr.codecs.BytesCodec(endian=order), *checksum],
+                index_location=["start", "end"][rng.integers(2)],
+            )
+            chunks = tuple(int(chunk * rng.integers(1, 5)) for chunk in chunks)
+            options["filters"] = options["compressors"] = None
+        values = values.astype(values.dtype.newbyteorder("="))
+        group = zarr.open_group(tmp_path / f"{i}.zarr", mode="w")
+        array = group.create_array("values", shape=shape, dtype=values.dtype, chunks=chunks, **options)
+        # Not every chunk is there.
+        written = section(shape)
+        array[written] = values[written]
+        variable = tv.Group(tmp_path / f"{i}.zarr")["values"]
+        same(variable[...], array[...])
+        for threads in (1, 4) * 5:
+            key = section(shape)
+            same(variable.read(key, threads=threads), array[key])
+
+
+def test_other_order_of_version_2(tmp_path):
+    values = numbers("<c8", (7, 30, 20, 4))
+    write(tmp_path / "a.zarr", 2, values, (3, 30, 8, 4), "blosc lz4", order="F")
+    variable = tv.Group(tmp_path / "a.zarr")["values"]
+    for key in [(...,), *(section(values.shape) for _ in range(20))]:
+        same(variable[key], values[key])
+
+
+@pytest.mark.parametrize("compressor", ["nothing", "blosc lz4", "zstd"])
+def test_large_shards(tmp_path, compressor):
+    """Shards of some megabytes, which nobody reads as a whole for a few rows, and whose tables stay."""
+    values = numbers("<f4", (64, 500, 128))
+    write(tmp_path / "a.zarr", 3, values, (4, 100, 128), compressor, shards=(32, 500, 128))
+    array = tv.Group(tmp_path / "a.zarr")["values"]
+    for wait in (0, 3.1):
+        time.sleep(wait)
+        same(array[...], values)
+        for _ in range(40):
+            key = section(values.shape)
+            same(array[key], values[key])
+    zarr.open_group(tmp_path / "a.zarr")["values"][...] = -values
+    same(array[...], -values)
+
+
+def test_text_in_shards(tmp_path):
+    text = np.array([f"{'long ' * (i % 7)}antenna {i}" for i in range(50)])
+    codecs = [zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec()]
+    group = zarr.open_group(tmp_path, mode="w")
+    group.create_array("letters", data=text, chunks=(6,), shards=(24,), compressors=codecs)
+    array = group.create_array("text", shape=50, dtype=str, chunks=(6,), shards=(24,), compressors=codecs)
+    array[:30] = text[:30]
+    ours = tv.Group(tmp_path)
+    assert ours["letters"][...] == text.tolist()
+    assert ours["text"][...] == text[:30].tolist() + [""] * 20
+    # Several axes, and chunks that reach over their ends.
+    values = np.array([[f"{i} {'and ' * (j % 3)}{j}" for j in range(7)] for i in range(11)], object)
+    array = group.create_array("grid", shape=(11, 7), dtype=str, chunks=(2, 3), shards=(6, 6), compressors=codecs)
+    array[...] = values
+    assert ours["grid"][...] == values.tolist()
+
+
+@pytest.mark.parametrize("has_shards", [False, True])
+def test_wrong_checksums(tmp_path, has_shards):
+    options = {"shards": (40, 10)} if has_shards else {}
+    group = zarr.open_group(tmp_path, mode="w")
+    array = group.create_array(
+        "a", shape=(40, 10), chunks=(10, 10), dtype="f4", compressors=zarr.codecs.Crc32cCodec(), **options
+    )
+    array[...] = numbers("f4", (40, 10))
+    path = tmp_path / "a" / "c" / "0" / "0"
+    good = path.read_bytes()
+    ours = tv.Group(tmp_path)["a"]
+    for _ in range(50):
+        bad = bytearray(good)
+        # Byte 404 and all others behind it are of other chunks, or of the table.
+        bad[rng.integers(404)] ^= 1 << rng.integers(8)
+        path.write_bytes(bad)
+        with pytest.raises(OSError, match="the checksum of a chunk is wrong"):
+            ours[3]
+        if has_shards:
+            bad = bytearray(good)
+            bad[rng.integers(len(good) - 68, len(good))] ^= 1 << rng.integers(8)
+            path.write_bytes(bad)
+            with pytest.raises(OSError, match="the checksum of a chunk is wrong"):
+                ours[3]
 
 
 @pytest.mark.parametrize("version", [2, 3])
@@ -192,16 +304,19 @@ def test_out_and_libraries(tmp_path):
 @pytest.mark.filterwarnings("ignore")
 def test_what_it_refuses(tmp_path):
     group = zarr.open_group(tmp_path / "2", mode="w", zarr_format=2)
-    group.create_array("fortran", shape=(2, 2), dtype="f4", order="F")
     group.create_array("filter", shape=(2, 2), dtype="f4", filters=[numcodecs.Delta("f4")])
     group.create_array("lzma", shape=(2, 2), dtype="f4", compressors=numcodecs.LZMA())
     group = zarr.open_group(tmp_path / "3", mode="w", zarr_format=3)
-    group.create_array("shards", shape=(4, 4), dtype="f4", chunks=(2, 2), shards=(4, 4))
-    group.create_array("transpose", shape=(4, 4), dtype="f4", filters=[zarr.codecs.TransposeCodec(order=(1, 0))])
-    codecs = [zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec()]
-    group.create_array("checksum", shape=(4, 4), dtype="f4", compressors=codecs)
-    names = [f"2/{name}" for name in ("fortran", "filter", "lzma")]
-    for name in names + [f"3/{name}" for name in ("shards", "transpose", "checksum")]:
+    zstd, checksum, order = zarr.codecs.ZstdCodec(), zarr.codecs.Crc32cCodec(), zarr.codecs.TransposeCodec(order=(1, 0))
+    options = {"shape": (4, 4), "dtype": "f4"}
+    group.create_array("twice", compressors=[zstd, zarr.codecs.GzipCodec()], **options)
+    group.create_array("checksum", compressors=[checksum, zstd], **options)
+    shards = zarr.codecs.ShardingCodec(chunk_shape=(2, 2))
+    group.create_array("inner", serializer=zarr.codecs.ShardingCodec(chunk_shape=(2, 2), codecs=[shards]), **options)
+    group.create_array("order", serializer=shards, filters=[order], compressors=None, **options)
+    group.create_array("outer", serializer=shards, compressors=[zstd], **options)
+    names = [f"2/{name}" for name in ("filter", "lzma")]
+    for name in names + [f"3/{name}" for name in ("twice", "checksum", "inner", "order", "outer")]:
         store, name = name.split("/")
         with pytest.raises(NotImplementedError):
             tv.Group(tmp_path / store)[name][...]

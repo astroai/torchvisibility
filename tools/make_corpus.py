@@ -16,15 +16,18 @@ def main(path):
         manifest = json.load(file)["metadata"]
     print(HEADER)
     for name, entry in manifest.items():
-        is_table = entry["dtype"] in ("CASA MS v2", "CASA Cal Table", "Msv4") and entry["mode"] != "NA"
-        if not is_table or "image" in entry["path"]:
+        is_table = entry["dtype"] in ("CASA MS v2", "CASA Cal Table") and entry["mode"] != "NA"
+        # The manifest is not sure what some of these are.
+        is_set = name.endswith(".ps.zarr")
+        if not is_set and (not is_table or "image" in entry["path"]):
             continue
         print("[[file]]")
         print(f"name = {json.dumps(name)}")
         print(f"url = {json.dumps('https://downloadnrao.org/' + entry['path'] + '/' + entry['file'])}")
         print(f"sha256 = {json.dumps(entry['hash'])}")
         print(f"telescope = {json.dumps(entry['telescope'])}")
-        print(f"kind = {json.dumps({'Msv4': 'ms4', 'CASA MS v2': 'ms2'}.get(entry['dtype'], 'table'))}\n")
+        kind = "ms4" if is_set else {"CASA MS v2": "ms2"}.get(entry["dtype"], "table")
+        print(f"kind = {json.dumps(kind)}\n")
 
 
 if __name__ == "__main__":

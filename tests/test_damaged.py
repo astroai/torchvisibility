@@ -12,9 +12,13 @@ import sys
 import threading
 import time
 
+import numpy as np
 import pytest
 import torchvisibility as tv
+import zarr
+import zarr.codecs
 from conftest import DATA
+from variants_ms4 import ENCODINGS, write
 
 RASG = DATA / "rasg" / "visibility_data"
 OBSERVATIONS = {
@@ -23,6 +27,8 @@ OBSERVATIONS = {
     "uvfits": RASG / "VLA" / "day2_TDEM0003_10s_norx_1src_1spw.uvfits",
     "uvh5": RASG / "HERA" / "zen.2458098.45361.HH_downselected.uvh5",
 }
+# These are written again in a way that the standard allows and XRADIO never uses by itself.
+OBSERVATIONS |= {name: OBSERVATIONS["zarr"] for name in ("shards of another order", "checksums")}
 COPIES = 150
 # What an error of this library looks like in Python. Anything else, such as a panic of Rust, ends the test.
 ERRORS = (OSError, ValueError, NotImplementedError, MemoryError)
@@ -34,7 +40,10 @@ def copy(request, tmp_path):
     if not path.exists():
         pytest.skip(f"{path} is not here")
     target = tmp_path / path.name
-    shutil.copytree(path, target) if path.is_dir() else shutil.copy(path, target)
+    if request.param in ENCODINGS:
+        write(path, request.param, target)
+    else:
+        shutil.copytree(path, target) if path.is_dir() else shutil.copy(path, target)
     return target
 
 
@@ -136,6 +145,41 @@ def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
         except OSError:
             pass
     assert (wrong, answers() == right) == (0, True)
+
+
+def test_a_shard_whose_chunks_change_places(tmp_path):
+    """Its table can be from before the change, and the chunks from after it. Nothing in them tells."""
+    count = 4000
+    values = np.arange(count * 100, dtype="f4").reshape(count, 100)
+    plain = [zarr.codecs.BytesCodec()]
+    shards = zarr.codecs.ShardingCodec(chunk_shape=(1, 100), codecs=plain, index_codecs=plain)
+    group = zarr.open_group(tmp_path, mode="w")
+    group.create_array("a", data=values, chunks=values.shape, serializer=shards, compressors=None)
+    file = tmp_path / "a" / "c" / "0" / "0"
+    one = file.read_bytes()
+    table = np.frombuffer(one[-16 * count :], "<u8").reshape(count, 2)
+    chunks = [one[start : start + size] for start, size in table]
+    other = b"".join(reversed(chunks)) + table[::-1].tobytes()
+    array, end, wrong, right = tv.Group(tmp_path)["a"], time.monotonic() + 3, 0, 0
+
+    def change():
+        chance = random.Random(1)
+        while time.monotonic() < end:
+            for content in (other, one):
+                with open(file, "r+b", buffering=0) as opened:
+                    opened.write(content)
+                time.sleep(chance.uniform(0.012, 0.04))
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    while thread.is_alive():
+        try:
+            found = np.array_equal(array.read(library="numpy", threads=1), values)
+            wrong, right = wrong + (not found), right + found
+        except OSError:
+            pass
+    assert wrong == 0
+    assert right > 0
 
 
 if __name__ == "__main__":

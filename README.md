@@ -61,9 +61,9 @@ table.columns, table.keywords, table.subtables
 table["SIGMA"][:100]
 table.subtable("SPECTRAL_WINDOW")["NAME"].read()  # a list of str
 
-group = tv.Group("observation.ps.zarr")  # any folder of Zarr, version 2 or 3
+group = tv.Group(part.path)  # a part of a Measurement Set v4, or any other folder of Zarr, version 2 or 3
 group.groups, group.attributes
-group["part_0/VISIBILITY"][:10]
+group["weather_xds/TEMPERATURE"][...]
 ```
 
 ## Rust
@@ -74,7 +74,7 @@ group["part_0/VISIBILITY"][:10]
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
 | `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
-| `zarray` | arrays of Zarr 2 and 3, with Blosc, Zstandard, gzip and zlib |
+| `zarray` | arrays of Zarr 2 and 3, also in shards, with Blosc, Zstandard, gzip and zlib |
 | `gather` | reads many small pieces of a file with few reads, and asks for them ahead of time where that helps |
 
 ```rust,no_run
@@ -91,8 +91,9 @@ It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` 
 
 ## Work on it
 
-    python tools/corpus.py          # fetches 45 public observations, 2 GB, to $TORCHVISIBILITY_DATA
+    python tools/corpus.py          # fetches 49 public observations, 2 GB, to $TORCHVISIBILITY_DATA
     python tools/make_ms4.py        # converts them to version 4 with xradio
+    python tests/variants_ms4.py SET FOLDER  # writes one of these in all ways that the standard allows
     maturin develop --release
     pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
     python benchmarks/read.py FILE  # speed, next to other libraries

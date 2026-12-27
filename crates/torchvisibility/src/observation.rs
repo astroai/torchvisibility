@@ -19,6 +19,8 @@ pub struct Observation {
     pub antennas: Antennas,
     /// The directions in the sky that the telescope looked at. A survey has many thousands.
     pub fields: Later<Vec<Field>>,
+    /// If scans have names that are no numbers, all of these, in the order in which the scans are counted.
+    pub scan_names: Vec<String>,
     /// How the clock runs that all times are from, such as `UTC` or `TAI`.
     pub time_scale: String,
     pub parts: Vec<Arc<Part>>,
@@ -89,13 +91,39 @@ pub(crate) fn frame(name: &str, epoch: Option<f64>) -> String {
     }
 }
 
+/// The name that casacore has for a frame of frequencies. FITS and Astropy have others.
+pub(crate) fn frequency_frame(name: &str) -> String {
+    let name = name.to_uppercase();
+    let same = match name.as_str() {
+        "TOPOCENT" => "TOPO",
+        "GEOCENTR" | "GCRS" => "GEO",
+        "BARYCENT" => "BARY",
+        "GALACTOC" => "GALACTO",
+        "LOCALGRP" => "LGROUP",
+        "CMBDIPOL" => "CMB",
+        "SOURCE" => "REST",
+        "UNDEFINED" => "",
+        name => name,
+    };
+    same.to_owned()
+}
+
 /// Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time.
 pub struct Part {
+    /// Where the file has it. In a Measurement Set v4 that is the group of this part, which also has what lies beside the
+    /// visibilities, such as pointings and the weather. In all other formats it is the file.
+    pub path: PathBuf,
     /// Hertz, for every channel.
     pub frequencies: Vec<f64>,
     pub channel_widths: Vec<f64>,
+    /// For whom these are right, by the names of casacore, such as `TOPO` or `LSRK`: somebody at the telescope, or
+    /// somebody who moves with the stars around us. Empty if the file does not say.
+    pub frequency_frame: String,
     /// Such as `XX` or `RL`.
     pub polarizations: Vec<String>,
+    /// The true names for each pair of antennas, if those have different ones. Then `polarizations` has `PP`, `PQ`, `QP`
+    /// and `QQ`.
+    pub mixed_polarizations: Vec<([i32; 2], Vec<String>)>,
     /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`. One gets the first without asking for others.
     pub data: Vec<String>,
     pub rows: u64,
@@ -115,7 +143,7 @@ pub enum Quantity {
     Uvw,
     /// Seconds since the Modified Julian Date 0, in the middle of the measurement.
     Time,
-    /// Seconds.
+    /// Seconds. Some files of Measurement Sets v4 have them in the shape of the visibilities.
     IntegrationTime,
     Antenna1,
     Antenna2,
@@ -125,8 +153,8 @@ pub enum Quantity {
 }
 
 impl Quantity {
-    /// How many axes follow the rows.
-    fn is_spectral(self) -> bool {
+    /// Whether there is one for each channel and polarization.
+    pub(crate) fn is_spectral(self) -> bool {
         matches!(self, Quantity::Vis | Quantity::Flags | Quantity::Weights)
     }
 }
@@ -145,6 +173,11 @@ pub struct Selection<'a> {
 pub(crate) trait Reader: Send + Sync {
     /// Whether the file has this for these visibilities. Some have no weights, for example.
     fn has(&self, quantity: Quantity, data: usize) -> bool;
+
+    /// Whether this file has one for each channel and polarization.
+    fn is_spectral(&self, quantity: Quantity) -> bool {
+        quantity.is_spectral()
+    }
 
     /// The type in which the file has this, or the closest one that tensors have.
     fn dtype(&self, quantity: Quantity, data: usize) -> DType;
@@ -203,7 +236,7 @@ impl Part {
     /// The shape of what a selection reads.
     pub fn shape(&self, quantity: Quantity, selection: &Selection) -> Vec<usize> {
         let mut shape = vec![selection.rows.len()];
-        if quantity.is_spectral() {
+        if self.reader.is_spectral(quantity) {
             shape.extend([selection.channels.count, selection.polarizations.count]);
         } else if quantity == Quantity::Uvw {
             shape.push(3);

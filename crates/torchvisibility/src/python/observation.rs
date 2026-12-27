@@ -1,5 +1,6 @@
 //! `Observation` and `Part`: visibilities of any format.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -107,6 +108,12 @@ impl PyObservation {
         Ok(fields.iter().map(|field| field.frame.clone()).collect())
     }
 
+    /// If scans have names that are no numbers, all of these. Then `scan` is a place in this list.
+    #[getter]
+    fn scan_names(&self) -> Vec<String> {
+        self.observation.scan_names.clone()
+    }
+
     /// The parts of the observation, each with one set of frequencies and polarizations.
     #[getter]
     fn parts(slf: &Bound<'_, Self>) -> Vec<PyPart> {
@@ -155,6 +162,20 @@ pub struct PyPart {
 
 #[pymethods]
 impl PyPart {
+    /// Where the file has it. In a Measurement Set v4 that is a folder for this part. `Group` opens it, and has what lies
+    /// beside the visibilities, such as pointings and the weather.
+    #[getter]
+    fn path(&self) -> PathBuf {
+        self.part.path.clone()
+    }
+
+    /// For whom the frequencies are right, by the names of casacore, such as `TOPO` or `LSRK`. Empty if the file does not
+    /// say.
+    #[getter]
+    fn frequency_frame(&self) -> &str {
+        &self.part.frequency_frame
+    }
+
     /// Hertz, for every channel.
     #[getter]
     fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -175,6 +196,15 @@ impl PyPart {
     #[getter]
     fn polarizations(&self) -> Vec<String> {
         self.part.polarizations.clone()
+    }
+
+    /// The true names for each pair of antennas, if those have different ones. Then `polarizations` has `PP`, `PQ`, `QP`
+    /// and `QQ`. Otherwise None.
+    #[getter]
+    fn mixed_polarizations(&self) -> Option<HashMap<(i32, i32), Vec<String>>> {
+        let mixed = &self.part.mixed_polarizations;
+        let names = mixed.iter().map(|([a, b], names)| ((*a, *b), names.clone()));
+        (!mixed.is_empty()).then(|| names.collect())
     }
 
     /// Which visibilities there are, such as `DATA` and `CORRECTED_DATA`.

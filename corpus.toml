@@ -253,3 +253,31 @@ sha256 = "aec76670a31ac6579271bf800e3bd4bb3690422c43d72303d3490f61b4833d89"
 telescope = "GMRT"
 kind = "ms2"
 
+[[file]]
+name = "3c286_Band6_5chans_lsrk_compare_weights.ps.zarr"
+url = "https://downloadnrao.org/radps/image/3c286_Band6_5chans_lsrk_compare_weights.ps.zarr.zip"
+sha256 = "36171274465f990be61dd963f4c09a7e506382d7659a9d30797af1ad7f2f46ed"
+telescope = "NA"
+kind = "ms4"
+
+[[file]]
+name = "twhya_selfcal_5chans_lsrk_compare_weights.ps.zarr"
+url = "https://downloadnrao.org/radps/image/twhya_selfcal_5chans_lsrk_compare_weights.ps.zarr.zip"
+sha256 = "be10efd0725003b6c0233e171977005d8b152eee3a1d3e2ae0a8ae94643dd6be"
+telescope = "NA"
+kind = "ms4"
+
+[[file]]
+name = "twhya_selfcal_5chans_lsrk_xx_compare_weights.ps.zarr"
+url = "https://downloadnrao.org/radps/image/twhya_selfcal_5chans_lsrk_xx_compare_weights.ps.zarr.zip"
+sha256 = "700d410a3045f5e52d827d460828a8af76b95d4fda557bc294914b100dbd18b9"
+telescope = "NA"
+kind = "ms4"
+
+[[file]]
+name = "twhya_selfcal_lsrk_5chans.ps.zarr"
+url = "https://downloadnrao.org/radps/image/twhya_selfcal_lsrk_5chans.ps.zarr.zip"
+sha256 = "be0d5fa7386c6f1f3ff9a40ad65e7aa4a5d43e6088acc519c952f5e0bbe6fdb3"
+telescope = "ALMA"
+kind = "ms4"
+

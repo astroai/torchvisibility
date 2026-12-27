@@ -1,6 +1,6 @@
 //! Reads arrays of Zarr, version 2 and 3, straight into the memory of the caller.
 //!
-//! An array is written in chunks, and each of them is a file that is compressed on its own. A thread reads and decodes
+//! An array is written in chunks, and each of them is compressed on its own, in a file of its own or in one with others. A thread reads and decodes
 //! one chunk at a time. If the result takes a chunk as it is, it is decoded there and never copied.
 //!
 //! ```no_run
@@ -14,6 +14,7 @@
 //! ```
 
 mod array;
+mod chunk;
 mod codec;
 mod error;
 mod group;
