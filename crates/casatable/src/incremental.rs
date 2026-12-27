@@ -239,8 +239,9 @@ impl StorageManager for Incremental {
         let bytes = section.len() * encoding.size();
         // Rows with the same value get copies of the first one.
         let repeat = |out: &mut [u8], rows: Range<usize>| {
-            for row in rows.start + 1..rows.end {
-                out.copy_within(rows.start * bytes..(rows.start + 1) * bytes, row * bytes);
+            let (first, others) = out[rows.start * bytes..rows.end * bytes].split_at_mut(bytes);
+            if !others.is_empty() {
+                gather::repeat(first, bytes, rows.len() - 1, others);
             }
         };
         if self.is_indirect(column) {

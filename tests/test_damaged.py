@@ -80,6 +80,19 @@ def test_a_missing_end_is_an_error(copy):
         read_everything(copy)
 
 
+@pytest.mark.parametrize("question", [{}, {"channels": slice(3, 7), "quantities": ["vis"]}])
+@pytest.mark.parametrize("copy", ["table"], indirect=True)
+def test_an_end_that_goes_missing_later_is_an_error(copy, question):
+    """The system can still show the rows and channels of an open file that another program has cut off."""
+    part = tv.open(copy, library=None).parts[0]
+    part.read(threads=1, **question)
+    for file in copy.glob("*TSM*"):
+        with open(file, "r+b") as opened:
+            opened.truncate(file.stat().st_size * 2 // 3)
+    with pytest.raises(OSError, match=r"\w"):
+        part.read(threads=1, **question)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
     for seed in range(COPIES):

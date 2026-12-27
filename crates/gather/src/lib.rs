@@ -11,7 +11,7 @@ use std::thread;
 
 use bolide_base::file::check;
 use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
-use bolide_base::{Error, Result, Source, pool};
+use bolide_base::{Error, Result, Source, pool, stores};
 pub use disk::{Disk, Goal, Origin, Plan, in_order, past_the_cache};
 use smallvec::{SmallVec, smallvec};
 
@@ -21,6 +21,9 @@ const LONGEST: u64 = 1 << 19;
 const LONG: u64 = 1 << 23;
 /// Pieces of this length are read straight to where they belong.
 const DIRECT: u64 = 1 << 13;
+/// Where a range of this length has gaps, it is not read. The system shows it, if it is in memory. For less, that takes
+/// longer than to copy everything.
+const SHOWN: u64 = 1 << 16;
 /// What is between two pieces is read as well when they are closer than this, because one more read takes as long as
 /// so many bytes.
 const GAP: u64 = 1 << 14;
@@ -102,6 +105,36 @@ impl Block {
         }
     }
 
+    /// Whether the other one is the next step of the same repeat, or can be the first step of a new one.
+    fn goes_on_with(&self, next: &Block) -> bool {
+        self.run == next.run
+            && self.base == next.base
+            && next.repeats.is_empty()
+            && match self.repeats[..] {
+                [] => next.from >= self.from + self.run as u64 && next.to >= self.to + self.run,
+                [Repeat { count, from, to }] => {
+                    next.from == self.from + count as u64 * from && next.to == self.to + count * to
+                }
+                _ => false,
+            }
+    }
+
+    fn go_on_with(&mut self, next: &Block) {
+        match self.repeats.first_mut() {
+            Some(repeat) => repeat.count += 1,
+            None => self.repeats.push(Repeat {
+                count: 2,
+                from: next.from - self.from,
+                to: next.to - self.to,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.repeats.iter().fold(self.run, |all, repeat| all * repeat.count)
+    }
+
     /// Values from the first to the last one, with everything in between.
     fn extent(&self) -> u64 {
         self.run as u64
@@ -152,6 +185,15 @@ impl<'a> Gather<'a> {
                 last.run += block.run;
                 *end += (block.run * size) as u64;
                 return Ok(());
+            }
+            // Rows of a table often alternate with others in the same way for a long time.
+            if last.goes_on_with(&block) {
+                let next = block.base + self.encoding.bytes(block.from, block.run as u64).1;
+                if next <= end.saturating_add(GAP) && next - *start <= LONGEST {
+                    last.go_on_with(&block);
+                    *end = next;
+                    return Ok(());
+                }
             }
         }
         let extent = block.extent();
@@ -207,8 +249,9 @@ impl<'a> Gather<'a> {
         if !blocks.is_sorted_by_key(|block| block.0) {
             blocks.sort_by_key(|block| block.0);
         }
-        let out = match &mut self.goal {
-            Goal::Read(out) => &mut **out,
+        let (out, is_past) = match &mut self.goal {
+            Goal::Read(out) => (&mut **out, false),
+            Goal::Past(out) => (&mut **out, true),
             Goal::Ask => {
                 self.ask(&blocks);
                 return Ok(());
@@ -221,6 +264,9 @@ impl<'a> Gather<'a> {
         let questions = questions(&blocks);
         let bytes = questions.iter().map(|(_, range)| range.end - range.start).sum();
         let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
+        let span = blocks.first().zip(blocks.last()).map(|(first, last)| first.0..last.1);
+        let span = span.filter(|span| span.end - span.start >= SHOWN && !is_slow());
+        let look = span.and_then(|span| self.source.look(span));
         let soon = Soon::of_copies(&**self.source, questions.len(), bytes, &ranges);
         let (mut i, mut question) = (0, 0);
         while let Some(&(start, end, ref first)) = blocks.get(i) {
@@ -235,6 +281,11 @@ impl<'a> Gather<'a> {
             {
                 let to = first.to * size..(first.to + first.run) * size;
                 let (out, mut at) = (out.get_mut(to).ok_or_else(outside)?, start);
+                if let (true, Some(look)) = (is_past, &look) {
+                    copy_past(&look.bytes()[start as usize..end as usize], swapped, out);
+                    i += 1;
+                    continue;
+                }
                 for part in out.chunks_mut(LONGEST as usize) {
                     self.source.read_at(part, at)?;
                     swap(part, swapped);
@@ -252,15 +303,23 @@ impl<'a> Gather<'a> {
                 n += 1;
             }
             let length = check(&range, self.source.size())?;
-            if self.scratch.len() < length {
-                self.scratch.resize(length, 0);
-            }
-            let bytes = &mut self.scratch[..length];
-            self.source.read_at(bytes, start)?;
+            let bytes = match &look {
+                Some(look) if length as u64 >= SHOWN => &look.bytes()[start as usize..range.end as usize],
+                _ => {
+                    if self.scratch.len() < length {
+                        self.scratch.resize(length, 0);
+                    }
+                    self.source.read_at(&mut self.scratch[..length], start)?;
+                    &self.scratch[..length]
+                }
+            };
             for (_, _, block) in &blocks[i..i + n] {
                 scatter(bytes, start, block, self.encoding, out)?;
             }
             i += n;
+        }
+        if let Some(look) = look {
+            look.check()?;
         }
         blocks.clear();
         self.blocks = blocks;
@@ -415,6 +474,19 @@ fn scatter_run(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
     Ok(())
 }
 
+/// Copy bytes to a part of a large result, past the processor's caches.
+fn copy_past(mut bytes: &[u8], swapped: Option<usize>, out: &mut [u8]) {
+    if swapped.is_none() {
+        return stores::copy(bytes, out);
+    }
+    stores::fill(out, |out| {
+        let (now, later) = bytes.split_at(out.len());
+        out.copy_from_slice(now);
+        swap(out, swapped);
+        bytes = later;
+    });
+}
+
 /// Copy `count` pieces of `length` bytes that are `from` and `to` bytes apart.
 fn copy(bytes: &[u8], out: &mut [u8], length: usize, steps: (usize, usize, usize)) -> Option<()> {
     match length {
@@ -442,6 +514,38 @@ fn copy_short<const N: usize>(bytes: &[u8], out: &mut [u8], (count, from, to): (
         *out.get_mut(i * to..)?.first_chunk_mut()? = *piece;
     }
     Some(())
+}
+
+/// Write each piece of `size` bytes `n` times.
+pub fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8]) {
+    match size {
+        1 => repeat_short::<1>(from, n, out),
+        2 => repeat_short::<2>(from, n, out),
+        4 => repeat_short::<4>(from, n, out),
+        8 => repeat_short::<8>(from, n, out),
+        16 => repeat_short::<16>(from, n, out),
+        _ => {
+            for (piece, out) in from.chunks(size).zip(out.chunks_mut(size * n)) {
+                out.chunks_mut(size).for_each(|out| out.copy_from_slice(piece));
+            }
+        }
+    }
+}
+
+/// The same for a size that the compiler knows. A few of these take less time than a call to copy them.
+fn repeat_short<const N: usize>(from: &[u8], n: usize, out: &mut [u8]) {
+    const FEW: usize = 256;
+    let (from, out) = (from.as_chunks::<N>().0, out.as_chunks_mut::<N>().0);
+    for (piece, out) in from.iter().zip(out.chunks_mut(n)) {
+        let mut done = out.len().min(FEW / N);
+        out[..done].fill(*piece);
+        // What is there is copied as a whole, which soon is a lot at once.
+        while done < out.len() {
+            let more = done.min(out.len() - done);
+            out.copy_within(..more, done);
+            done += more;
+        }
+    }
 }
 
 /// Turn the bytes of every word around.
@@ -577,11 +681,71 @@ mod tests {
         }
     }
 
+    /// The values that a block names, and their places in memory.
+    fn named(block: &Block, encoding: Encoding, bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        let mut places = vec![(block.from as usize, block.to)];
+        for repeat in block.repeats.iter().rev() {
+            let step = |&(from, to): &(usize, usize)| {
+                (0..repeat.count).map(move |i| (from + i * repeat.from as usize, to + i * repeat.to))
+            };
+            places = places.iter().flat_map(step).collect();
+        }
+        let base = block.base as usize;
+        let value = |from: usize| match encoding {
+            Encoding::Bits => vec![bytes[base + from / 8] >> (from % 8) & 1],
+            Encoding::Plain { size, swapped } => {
+                let mut value = bytes[base + from * size..][..size].to_vec();
+                value.chunks_mut(swapped.unwrap_or(1)).for_each(<[u8]>::reverse);
+                value
+            }
+        };
+        let values = places
+            .iter()
+            .flat_map(|&(from, to)| (0..block.run).map(move |i| (from + i, to + i)));
+        values.map(|(from, to)| (to, value(from))).collect()
+    }
+
+    #[test]
+    fn rows_that_alternate_with_others_are_one_block() {
+        let source: Arc<dyn Origin> = Arc::new(Memory((0..240_000).map(|i| (i % 251) as u8).collect()));
+        let encoding = Encoding::Plain { size: 1, swapped: None };
+        let mut out = vec![0; 60_000];
+        let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
+        for i in 0..10_000 {
+            gather.add(Block::run(0, i as u64 * 24, i * 6, 6)).unwrap();
+        }
+        assert_eq!(gather.blocks.len(), 1);
+        gather.finish().unwrap();
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, value)| usize::from(*value) == (i / 6 * 24 + i % 6) % 251)
+        );
+    }
+
+    #[test]
+    fn repeated_pieces_are_the_same_everywhere() {
+        let from: Vec<u8> = (0..240).collect();
+        for size in [1, 2, 3, 4, 8, 12, 16, 20, 24] {
+            for n in [1, 2, 3, 7, 16, 33, 100, 255, 256, 257, 700] {
+                let mut out = vec![0; from.len() * n];
+                repeat(&from, size, n, &mut out);
+                let wanted = from.chunks(size).flat_map(|piece| piece.repeat(n));
+                assert!(out.into_iter().eq(wanted), "{size} bytes, {n} times");
+            }
+        }
+    }
+
     #[test]
     fn any_blocks_give_the_values_that_they_name() {
         let mut random = Random(1);
         let memory = Arc::new(Memory((0..3 << 20).map(|_| random.below(256) as u8).collect()));
         let (bytes, source): (_, Arc<dyn Origin>) = (&memory.0, memory.clone());
+        let path = std::env::temp_dir().join(format!("gather-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let disk: Arc<dyn Origin> = Arc::new(Disk::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(disk.look(0..disk.size()).is_some());
         let encodings = [
             Encoding::Bits,
             Encoding::Plain { size: 1, swapped: None },
@@ -608,7 +772,21 @@ mod tests {
             let values = bytes.len() * if encoding == Encoding::Bits { 8 } else { 1 } / encoding.size();
             let (mut wanted, mut to) = (Vec::new(), 0);
             let mut blocks = Vec::new();
-            for _ in 0..1 + random.below(20) {
+            // Some blocks come again a few times, always as far away.
+            let (mut same, mut last) = (0, Block::run(0, 0, 0, 0));
+            for _ in 0..1 + random.below(60) {
+                if same > 0 {
+                    same -= 1;
+                    let step = (last.extent() + last.run as u64 * 3) as usize;
+                    if last.from as usize + step + (last.extent() as usize) < values - 64 {
+                        last.from += step as u64;
+                        last.to = to;
+                        wanted.extend(named(&last, encoding, bytes));
+                        to += last.len();
+                        blocks.push(last.clone());
+                    }
+                    continue;
+                }
                 let long = if random.below(8) == 0 { 30_000 } else { 50 };
                 let mut block = Block::run(0, 0, to, 1 + random.below(long));
                 let mut size = block.run;
@@ -625,31 +803,9 @@ mod tests {
                 if encoding == Encoding::Bits || random.below(2) == 0 {
                     block.base = random.below(8) as u64;
                 }
-                let mut places = vec![(block.from as usize, block.to)];
-                for repeat in block.repeats.iter().rev() {
-                    let step = |&(from, to): &(usize, usize)| {
-                        (0..repeat.count).map(move |i| (from + i * repeat.from as usize, to + i * repeat.to))
-                    };
-                    places = places.iter().flat_map(step).collect();
-                }
-                wanted.extend(
-                    places
-                        .iter()
-                        .flat_map(|&(from, to)| (0..block.run).map(move |i| (from + i, to + i)))
-                        .map(|(from, to)| {
-                            let base = block.base as usize;
-                            let value = match encoding {
-                                Encoding::Bits => vec![bytes[base + from / 8] >> (from % 8) & 1],
-                                Encoding::Plain { size, swapped } => {
-                                    let mut value = bytes[base + from * size..][..size].to_vec();
-                                    value.chunks_mut(swapped.unwrap_or(1)).for_each(<[u8]>::reverse);
-                                    value
-                                }
-                            };
-                            (to, value)
-                        }),
-                );
+                wanted.extend(named(&block, encoding, bytes));
                 to += size;
+                (same, last) = (random.below(3) * random.below(30), block.clone());
                 blocks.push(block);
             }
             let mut out = vec![0; to * encoding.size()];
@@ -657,6 +813,15 @@ mod tests {
             blocks.iter().for_each(|block| gather.add(block.clone()).unwrap());
             gather.finish().unwrap();
             assert_eq!(wanted.len(), to);
+            // The same from a file that the system shows, also past the caches.
+            let mut shown = [vec![0; out.len()], vec![0; out.len()]];
+            let [near, past] = &mut shown;
+            for goal in [Goal::Read(near), Goal::Past(past)] {
+                let mut gather = Gather::new(&disk, encoding, goal);
+                blocks.iter().for_each(|block| gather.add(block.clone()).unwrap());
+                gather.finish().unwrap();
+            }
+            assert!(shown.iter().all(|shown| *shown == out), "round {round}");
             // The same when somebody first makes a plan.
             let (mut plan, mut again) = (Plan::default(), vec![0; 5 + out.len()]);
             let mut gather = Gather::new(&source, encoding, Goal::Plan(&mut plan, 5));

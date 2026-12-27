@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bolide_base::slow::Timed;
-use bolide_base::{DType, Error, File, Result, Source, pool, slow};
+use bolide_base::{DType, Error, File, Result, Source, pool, slow, stores};
 use casatable::{Column, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
@@ -427,12 +427,13 @@ impl Reading {
     fn flag_rows(&self, rows: &Rows, size: usize, out: &mut [u8]) -> Result<()> {
         let mut is_flagged = vec![0; rows.len()];
         self.row_flags.read(rows, &Section::all(&[]), &mut is_flagged, 1)?;
-        for (i, _) in is_flagged
-            .iter()
-            .enumerate()
-            .filter(|(_, is_flagged)| **is_flagged != 0)
-        {
-            out[i * size..(i + 1) * size].fill(1);
+        // Mostly, no row is flagged. It takes no time to see that for many of them at once.
+        const TOGETHER: usize = 64;
+        for (flagged, out) in is_flagged.chunks(TOGETHER).zip(out.chunks_mut(TOGETHER * size.max(1))) {
+            if flagged.iter().fold(0, |any, flag| any | flag) != 0 {
+                let rows = flagged.iter().zip(out.chunks_mut(size.max(1)));
+                rows.filter(|(flag, _)| **flag != 0).for_each(|(_, out)| out.fill(1));
+            }
         }
         Ok(())
     }
@@ -442,20 +443,24 @@ impl Reading {
 fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) -> Result<()> {
     /// Rows that one thread fills at a time.
     const ROWS: usize = 1024;
+    const BLOCK: usize = 1 << 15;
     if out.is_empty() {
         return Ok(());
     }
+    let is_past = stores::pays(out);
     let parts = from.chunks(ROWS * size).zip(out.chunks_mut(ROWS * size * n)).collect();
     pool::run_each(parts, threads, |(from, out): (&[u8], &mut [u8])| {
-        for (piece, out) in from.chunks(size).zip(out.chunks_mut(size * n)) {
-            out[..size].copy_from_slice(piece);
-            // What is there is copied as a whole, which soon is a lot at once.
-            let mut done = size;
-            while done < out.len() {
-                let more = done.min(out.len() - done);
-                out.copy_within(..more, done);
-                done += more;
-            }
+        if !is_past {
+            gather::repeat(from, size, n, out);
+            return Ok(());
+        }
+        // A part that fits into the first caches goes to memory past the others.
+        let rows = (BLOCK / (size * n)).max(1);
+        let mut block = vec![0; rows * size * n];
+        for (from, out) in from.chunks(rows * size).zip(out.chunks_mut(rows * size * n)) {
+            let block = &mut block[..out.len()];
+            gather::repeat(from, size, n, block);
+            stores::copy(block, out);
         }
         Ok(())
     })

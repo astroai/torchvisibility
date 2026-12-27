@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bolide_base::array::Shared;
 use bolide_base::direct::{Direct, LEAST, Loaded, Way, seems_cached};
-use bolide_base::file::check;
+use bolide_base::file::{Look, check};
 use bolide_base::slow::Timed;
 use bolide_base::{File, Result, Source, Version};
 
@@ -19,6 +19,11 @@ use crate::{Block, Encoding, Placed, is_close, scatter};
 pub trait Origin: Source {
     /// That way, if it can be the best one for these ranges. They are in order and do not overlap.
     fn way(&self, _ranges: &[Range<u64>]) -> Option<Way<'_>> {
+        None
+    }
+
+    /// The file where the system shows it, if this range is in memory.
+    fn look(&self, _range: Range<u64>) -> Option<Look<'_>> {
         None
     }
 
@@ -87,6 +92,12 @@ impl Origin for Disk {
         self.direct.way(self.file().file(), ranges)
     }
 
+    fn look(&self, range: Range<u64>) -> Option<Look<'_>> {
+        let file = self.file();
+        let is_here = !file.is_far() && seems_cached(file.file(), &[range]) == Some(true);
+        is_here.then(|| file.look()).flatten()
+    }
+
     fn is_ready(&self, ranges: &[Range<u64>]) -> bool {
         seems_cached(self.file().file(), ranges).unwrap_or(true)
     }
@@ -96,6 +107,8 @@ impl Origin for Disk {
 pub enum Goal<'a> {
     /// Read them into this memory.
     Read(&'a mut [u8]),
+    /// The same past the processor's caches, for a part of a large result.
+    Past(&'a mut [u8]),
     /// Ask the system to get them ready.
     Ask,
     /// Only note them. Their values go into some memory from this byte on.
@@ -107,6 +120,7 @@ impl<'a> Goal<'a> {
     pub fn part(&mut self, bytes: Range<usize>) -> Goal<'_> {
         match self {
             Goal::Read(out) => Goal::Read(&mut out[bytes]),
+            Goal::Past(out) => Goal::Past(&mut out[bytes]),
             Goal::Ask => Goal::Ask,
             Goal::Plan(plan, start) => Goal::Plan(plan, *start + bytes.start),
         }
@@ -115,7 +129,7 @@ impl<'a> Goal<'a> {
     /// The memory to read into, for whoever cannot say before what they need.
     pub fn memory(self) -> Option<&'a mut [u8]> {
         match self {
-            Goal::Read(out) => Some(out),
+            Goal::Read(out) | Goal::Past(out) => Some(out),
             Goal::Ask => None,
             Goal::Plan(plan, _) => {
                 plan.is_complete = false;

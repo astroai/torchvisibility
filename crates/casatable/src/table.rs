@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Element, Result, pool, slow};
+use bolide_base::{Array, DType, Element, Result, pool, slow, stores};
 use gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
@@ -371,8 +371,10 @@ impl Column {
         if past_the_cache(out, step * row_bytes, threads, plan).map_err(|error| self.explain(error))? {
             return Ok(());
         }
+        let is_past = stores::pays(out);
+        let goal = |out| if is_past { Goal::Past(out) } else { Goal::Read(out) };
         if threads < 2 || out.len() < 2 * PART {
-            return self.read_part(rows, section, Goal::Read(out));
+            return self.read_part(rows, section, goal(out));
         }
         // Every thread fills its own rows. When there are too few of them, it fills a range of the first axis.
         if rows.len() < threads && section.spans.first().is_some_and(|first| first.count >= threads) {
@@ -395,7 +397,7 @@ impl Column {
             threads,
             // What fails here fails again when the part is read.
             |i| drop(self.read_part(&part(i), section, Goal::Ask)),
-            |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, Goal::Read(out)),
+            |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, goal(out)),
         )
     }
 
