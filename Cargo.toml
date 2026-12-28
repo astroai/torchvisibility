@@ -11,12 +11,12 @@ license = "MIT"
 [workspace.dependencies]
 # These are repositories of their own. torchfits and torchhdf5 have to name the same commit of bolide, or their arrays
 # are of another type.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
-bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
-torchfits = { git = "https://github.com/astroai/torchfits", rev = "db213ee09f23d2f7f158ff13a3d224d0c7eafde9" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "aedaea6938c3422cbb1b17763849f3d22d26af46" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
+bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "9a905bcbe709cad2388751d7547a922628622724" }
+torchfits = { git = "https://github.com/astroai/torchfits", rev = "d0aae7f5c60ee056a8f7380998bf41726d3c3e32" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "7f4496e06234f39706721076c9ec070f56ae90aa" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }
 # Lists that are mostly short, without a trip to the allocator.

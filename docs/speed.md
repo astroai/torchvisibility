@@ -161,10 +161,10 @@ The same server with files of UVH5, next to h5py 3.16.0 with fsspec 2026.9.0:
 
 | question | torchvisibility | h5py |
 | --- | --- | --- |
-| 113 MB, not compressed: open | 0.17 | 0.41 |
-| all visibilities, flags, weights, `uvw` and times | 0.14 | 0.56 |
-| 18 MB, compressed: open | 0.13 | 0.04 |
-| the same quantities | 0.13 | 0.73 |
+| 113 MB, not compressed: open | 0.11 | 0.41 |
+| all visibilities, flags, weights, `uvw` and times | 0.20 | 0.56 |
+| 18 MB, compressed: open | 0.07 | 0.04 |
+| the same quantities | 0.14 | 0.73 |
 
 fsspec reads 5 MB ahead for h5py, which has everything about the smaller file in it.
 

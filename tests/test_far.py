@@ -222,6 +222,18 @@ def test_few_round_trips_for_uvh5(server):
     assert_same(everything(tv.open(server / "a.uvh5")), everything(tv.open(UVH5)))
 
 
+def test_one_round_trip_for_a_small_file(server):
+    """Its size and its beginning come together, and then all of the rest."""
+    address = link(server, UVH5)
+    assert UVH5.stat().st_size < 1_000_000
+    fsspec.filesystem("http")
+    server.delay = 0.2
+    in_time(server, 2, lambda: tv.open(address))
+    server.take()
+    everything(tv.open(address))
+    assert len(server.take()) == 3
+
+
 @pytest.mark.parametrize("cores", ["one core", "all cores"])
 def test_few_round_trips_for_many_chunks(server, tmp_path, cores):
     if not SMALL.exists():

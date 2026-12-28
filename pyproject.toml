@@ -16,6 +16,8 @@ dependencies = []
 remote = ["fsspec[http]"]
 test = [
     "astropy",
+    # xradio reads with it.
+    "dask",
     "fsspec[http]",
     "h5py",
     "jax",

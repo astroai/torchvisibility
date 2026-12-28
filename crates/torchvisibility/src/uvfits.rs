@@ -41,11 +41,7 @@ const SOURCES: [&str; 5] = ["ID. NO.", "SOURCE", "RAEPO", "DECEPO", "EPOCH"];
 
 pub fn open(path: &Path) -> Result<Observation> {
     let once = || {
-        // TODO: torchfits takes text only.
-        let name = path
-            .to_str()
-            .ok_or_else(|| unsupported!("the name of this file is no text"))?;
-        let fits = Fits::open_path(name)?;
+        let fits = Fits::open_path(path)?;
         fits.make(|fits| read(path, fits))
             .map_err(|error| error.at(path.display()))
     };
@@ -61,7 +57,7 @@ fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
     // The visibilities are not read from the memory in which a packed file is.
     let file = fits.file().filter(|_| !fits.is_packed());
     let file = file.ok_or_else(|| unsupported!("this file is packed as a whole. Unpack it first"))?;
-    let groups = Groups::new(Disk::from(file.again()?), &main)?;
+    let groups = Groups::new(Disk::from(file.clone()), &main)?;
     let (mut antennas, mut frequencies, mut sources) = (Vec::new(), None, None);
     for i in 1..fits.count()? as i64 {
         let hdu = fits.hdu(i, "")?;
@@ -295,8 +291,9 @@ struct Parameter {
 
 struct Groups {
     file: Kept,
-    /// The version of the file in which everything here was found, and a number for its first header.
-    version: Version,
+    /// The version of the file in which everything here was found, if the next change gives it another one, and a number
+    /// for its first header.
+    version: Option<Version>,
     header: u64,
     start: u64,
     count: u64,
@@ -374,7 +371,7 @@ impl Groups {
             width: 1.0,
         };
         Ok(Groups {
-            version: file.file().opened(),
+            version: (!file.file().is_fresh()).then(|| file.file().opened()),
             header: steady::print(&file.read_range(0..start)?),
             start,
             count,
@@ -389,7 +386,8 @@ impl Groups {
 
     /// Whether the groups of a later version of the file are what they were.
     fn check(&self, file: &Disk) -> Result<()> {
-        if file.file().opened() == self.version || steady::print(&file.read_range(0..self.start)?) == self.header {
+        if self.version == Some(file.file().opened()) || steady::print(&file.read_range(0..self.start)?) == self.header
+        {
             return Ok(());
         }
         Err(Error::File(
@@ -525,7 +523,7 @@ impl Reader for Band {
     }
 
     fn read(&self, selection: &Selection, mut outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        let once = |file: &Disk| {
+        let once = |file: &Arc<Disk>| {
             self.common.groups.check(file)?;
             let all = outputs.iter_mut().map(|(quantity, out)| (*quantity, &mut **out));
             self.read_once(file, selection, all, threads)?;

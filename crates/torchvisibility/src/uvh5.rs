@@ -7,25 +7,23 @@
 //! We return all formats in the way of the Measurement Set.
 
 use std::collections::HashMap;
-use std::fs;
 use std::ops::Range;
-use std::panic::resume_unwind;
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
-use std::thread;
 
-use bolide_base::lock::Lock;
-use bolide_base::{Array, DType, Error, Result, Source, pool, slow, steady};
-use bolide_far::{FarFile, Store};
+use bolide_base::{Array, DType, Error, Result, Source, pool, slow};
+use bolide_far::Store;
 use casatable::{Rows, Span};
-use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Request, Texts, Values, load_many, whole};
+use torchhdf5::{
+    Ask, Axis, Dataset, File, Group, Object, Place, Request, Selected, Texts, Values, load_many, load_selected_into,
+    whole,
+};
 
 use crate::convert::{Number, convert};
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
-use crate::observation::{
-    Antennas, Field, Later, Observation, Options, Part, Quantity, Reader, Selection, filled, frame,
-};
+use crate::observation::{Antennas, Field, Later, Observation, Options, Part, Quantity, Reader, Selection, frame};
 
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
@@ -50,9 +48,8 @@ const SMALL: u64 = 1 << 16;
 pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
 
 pub fn open(path: &Path, options: Options) -> Result<Observation> {
-    let disk = fs::File::open(path).map_err(|error| Error::io(path, &error))?;
     let file = File::open(path, how(options))?;
-    read(path, &file, Some(disk), slow::may_be_very_slow())
+    read(path, &file, slow::may_be_very_slow())
 }
 
 fn how(options: Options) -> torchhdf5::Options {
@@ -65,16 +62,15 @@ fn how(options: Options) -> torchhdf5::Options {
 /// Open what a store has, if that is a file in HDF5.
 pub fn open_from(store: Arc<dyn Store>, name: &Path, options: Options) -> Result<Option<Observation>> {
     // Whoever cannot read this has something else, or nothing.
-    let Ok(far) = FarFile::open(store).map(Arc::new) else {
+    let Ok(place) = Place::far(store) else {
         return Ok(None);
     };
-    match File::new(Place::Far(far.clone()), None, how(options)) {
-        Ok(file) => read(name, &file, None, true).map(Some),
+    match File::new(place.clone(), None, how(options)) {
+        Ok(file) => read(name, &file, true).map(Some),
         // To look at its first bytes before would be one more answer to wait for.
         Err(error) => {
             let mut start = [0; START.len()];
-            let is_hdf5 = far.read_at(&mut start, 0).is_ok() && start == START;
-            if is_hdf5 {
+            if matches!(place, Place::Far(far) if far.read_at(&mut start, 0).is_ok()) && start == START {
                 Err(error.at(name.display()))
             } else {
                 Ok(None)
@@ -84,7 +80,7 @@ pub fn open_from(store: Arc<dyn Store>, name: &Path, options: Options) -> Result
 }
 
 /// `is_far` says that every answer takes a while.
-fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>, is_far: bool) -> Result<Observation> {
+fn read(path: &Path, file: &Arc<File>, is_far: bool) -> Result<Observation> {
     let known = Arc::new(if is_far {
         bring(file).unwrap_or_default()
     } else {
@@ -95,7 +91,7 @@ fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>, is_far: bool) -> 
         Ok::<_, Error>(group.map(|group| Header::new(group, name.to_owned(), &known)))
     };
     let open = || match (part("Header")?, part("Data")?) {
-        (Some(header), Some(data)) => observation(path, &header, &data, disk),
+        (Some(header), Some(data)) => observation(path, &header, &data),
         _ => Err(unsupported!(
             "this is a file in HDF5, but it has no visibilities as in UVH5. torchhdf5 reads it"
         )),
@@ -134,7 +130,7 @@ fn group(parent: &Group, name: &str) -> Result<Option<Group>> {
     })
 }
 
-fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::File>) -> Result<Observation> {
+fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observation> {
     if header.dataset("flex_spw_polarization_array")?.is_some() {
         return Err(unsupported!("every spectral window has polarizations of its own"));
     }
@@ -173,8 +169,6 @@ fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::Fil
     let (fields, field_places) = fields(header)?;
     let has_places = header.dataset("phase_center_id_array")?.is_some();
     let common = Arc::new(Common {
-        is_far: disk.is_none(),
-        disk,
         fields: Arc::new(fields.into()),
         flags: large("flags", &[&[DType::Bool][..], &WHOLE].concat())?,
         weights: large("nsamples", &[&FLOATS[..], &WHOLE].concat())?,
@@ -535,21 +529,13 @@ impl Large {
         Ok(Large { dataset, dtype })
     }
 
-    fn read(&self, axes: Vec<Axis>, out: &mut [u8], threads: usize) -> Result<()> {
-        let requests = [Request::new(axes)];
-        if self.dataset.about.is_pair() {
-            return self.dataset.load_pairs_into(out, &requests, self.dtype, Some(threads));
-        }
-        self.dataset.load_into(out, &requests, ask(self.dtype), Some(threads))
+    fn source(&self) -> (&Dataset, DType) {
+        (&self.dataset, self.dtype)
     }
 }
 
 /// What all parts read from.
 struct Common {
-    /// The file, if another program can change it.
-    disk: Option<fs::File>,
-    /// Whether the file is on a server, so that all quantities have to ask at the same time.
-    is_far: bool,
     vis: Large,
     flags: Option<Large>,
     weights: Option<Large>,
@@ -594,23 +580,45 @@ impl Reader for Window {
         }
     }
 
-    fn read(&self, selection: &Selection, mut outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        // Each dataset is from one version of the file anyway, and with this all of them are from the same one.
-        let once = || {
-            let all = outputs.iter_mut().map(|(quantity, out)| (*quantity, &mut **out));
-            let read = || self.read_all(selection, all.collect(), threads);
-            steady::watch(self.common.disk.as_ref().as_slice(), read)?;
-            Ok(filled(&outputs))
-        };
-        steady::steady(once).map_err(|error| match self.common.vis.dataset.file.path() {
+    fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let read = self.read_all(selection, outputs, threads);
+        read.map_err(|error| match self.common.vis.dataset.file.path() {
             Some(path) => error.at(path.display()),
             None => error,
-        })?;
-        Ok(())
+        })
     }
 }
 
+/// A quantity and where it comes from.
+struct Wanted<'a> {
+    quantity: Quantity,
+    dataset: &'a Dataset,
+    dtype: DType,
+    request: Request,
+    out: &'a mut [u8],
+    /// The numbers of the file, if the result has another type.
+    numbers: Option<Array>,
+}
+
 impl Window {
+    /// The dataset of a quantity, and the type in which it is read.
+    fn source(&self, quantity: Quantity) -> Option<(&Dataset, DType)> {
+        let common = &*self.common;
+        Some(match quantity {
+            Quantity::Vis => common.vis.source(),
+            Quantity::Flags => common.flags.as_ref()?.source(),
+            Quantity::Weights => common.weights.as_ref()?.source(),
+            Quantity::Uvw => (&common.uvw, DType::Float64),
+            Quantity::Time => (&common.time, DType::Float64),
+            Quantity::IntegrationTime => (&common.integration_time, DType::Float64),
+            Quantity::Antenna1 => (&common.antennas[0], DType::Int64),
+            Quantity::Antenna2 => (&common.antennas[1], DType::Int64),
+            Quantity::Field => (common.places.as_ref()?, DType::Int64),
+            // `Part` finds the directions.
+            Quantity::Scan | Quantity::Direction => return None,
+        })
+    }
+
     fn read_all(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
         let common = &*self.common;
         let rows = match &selection.rows {
@@ -626,116 +634,80 @@ impl Window {
             step: span.step as u64,
             count: span.count,
         };
+        let all = |count| {
+            let (start, step) = (0, 1);
+            Axis::Range { start, step, count }
+        };
         let mut large = vec![
             rows.clone(),
             axis(selection.channels, self.start),
             axis(selection.polarizations, 0),
         ];
         if common.vis.dataset.about.shape().len() == 4 {
-            large.insert(
-                1,
-                axis(
-                    Span {
-                        start: 0,
-                        count: 1,
-                        step: 1,
-                    },
-                    0,
-                ),
-            );
+            large.insert(1, all(1));
         }
-        let small = |dataset: &Dataset, dtype, axes, out: &mut [u8]| {
-            dataset.load_into(out, &[Request::new(axes)], ask(dtype), Some(threads))
-        };
-        let places = |dataset: &Dataset, places: &HashMap<i64, i32>, what, out: &mut [u8]| {
-            let mut numbers = Array::new(DType::Int64, &[rows.count()])?;
-            small(dataset, DType::Int64, vec![rows.clone()], numbers.bytes_mut())?;
-            for (number, out) in numbers.numbers::<i64>().iter().zip(out.as_chunks_mut().0) {
-                let place = places
-                    .get(number)
-                    .ok_or_else(|| damaged!("there is no {what} with the number {number}"))?;
-                *out = place.to_ne_bytes();
+        let mut wanted = Vec::with_capacity(outputs.len());
+        for (quantity, out) in outputs {
+            let Some((dataset, dtype)) = self.source(quantity) else {
+                if quantity == Quantity::Field {
+                    out.fill(0);
+                }
+                continue;
+            };
+            let axes = match quantity {
+                Quantity::Vis | Quantity::Flags | Quantity::Weights => large.clone(),
+                Quantity::Uvw => vec![rows.clone(), all(3)],
+                _ => vec![rows.clone()],
+            };
+            let result = self.dtype(quantity, 0);
+            let numbers = (dtype != result).then(|| Array::new(dtype, &[out.len() / result.size()]));
+            wanted.push(Wanted {
+                quantity,
+                dataset,
+                dtype,
+                request: Request::new(axes),
+                out,
+                numbers: numbers.transpose()?,
+            });
+        }
+        // All of them come from the same version of the file, and at the same time if it is on a server.
+        let selected = wanted.iter_mut().map(|wanted| Selected {
+            dataset: wanted.dataset,
+            out: match &mut wanted.numbers {
+                Some(numbers) => numbers.bytes_mut(),
+                None => wanted.out,
+            },
+            requests: slice::from_ref(&wanted.request),
+            ask: ask(wanted.dtype),
+        });
+        load_selected_into(selected.collect(), Some(threads))?;
+        wanted.into_iter().try_for_each(|wanted| {
+            let out = wanted.out;
+            match (wanted.quantity, &wanted.numbers) {
+                (Quantity::Vis, _) => conjugate(out, wanted.dtype, threads)?,
+                (Quantity::Flags, Some(numbers)) => {
+                    convert(numbers.bytes(), wanted.dtype, out, DType::Bool, threads)?;
+                }
+                (Quantity::Uvw, _) => each(out, |metres| -metres),
+                (Quantity::Time, _) => each(out, seconds),
+                (Quantity::Field, Some(numbers)) => places(numbers, &common.field_places, "phase center", out)?,
+                (_, Some(numbers)) => places(numbers, &common.antenna_places, "antenna", out)?,
+                _ => {}
             }
             Ok(())
-        };
-        let one = |(quantity, out): (Quantity, &mut [u8])| {
-            match quantity {
-                Quantity::Vis => {
-                    common.vis.read(large.clone(), out, threads)?;
-                    conjugate(out, common.vis.dtype, threads)?;
-                }
-                Quantity::Flags => match &common.flags {
-                    Some(flags) if flags.dtype != DType::Bool => {
-                        let mut numbers = Array::new(flags.dtype, &[out.len()])?;
-                        flags.read(large.clone(), numbers.bytes_mut(), threads)?;
-                        convert(numbers.bytes(), flags.dtype, out, DType::Bool, threads)?;
-                    }
-                    Some(flags) => flags.read(large.clone(), out, threads)?,
-                    None => {}
-                },
-                Quantity::Weights => {
-                    let mut weights = common.weights.iter();
-                    weights.try_for_each(|weights| weights.read(large.clone(), out, threads))?;
-                }
-                Quantity::Uvw => {
-                    let all = Axis::Range {
-                        start: 0,
-                        step: 1,
-                        count: 3,
-                    };
-                    small(&common.uvw, DType::Float64, vec![rows.clone(), all], out)?;
-                    each(out, |metres: f64| -metres);
-                }
-                Quantity::Time => {
-                    small(&common.time, DType::Float64, vec![rows.clone()], out)?;
-                    each(out, seconds);
-                }
-                Quantity::IntegrationTime => {
-                    small(&common.integration_time, DType::Float64, vec![rows.clone()], out)?;
-                }
-                Quantity::Antenna1 => places(&common.antennas[0], &common.antenna_places, "antenna", out)?,
-                Quantity::Antenna2 => places(&common.antennas[1], &common.antenna_places, "antenna", out)?,
-                Quantity::Field => match &common.places {
-                    Some(fields) => places(fields, &common.field_places, "phase center", out)?,
-                    None => out.fill(0),
-                },
-                // `Part` finds the directions.
-                Quantity::Scan | Quantity::Direction => {}
-            }
-            Ok(())
-        };
-        if common.is_far {
-            at_once(outputs, one)
-        } else if slow::is_slow() {
-            slow::run_each(outputs, 1, one)
-        } else {
-            outputs.into_iter().try_for_each(one)
-        }
+        })
     }
 }
 
-/// Call `work` with all of these at the same time, for work that waits for a server. [`slow::run_each`] begins with one
-/// thread, and finds out first whether others are of use.
-fn at_once<T: Send>(all: Vec<T>, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
-    let count = all.len();
-    let left = Lock::new(all.into_iter());
-    let work = || {
-        loop {
-            // The lock is open again after this line.
-            let Some(one) = left.lock().next() else { return Ok(()) };
-            work(one)?;
-        }
-    };
-    thread::scope(|scope| {
-        // Without these, the first thread does all of it.
-        let others = (1..count).map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok());
-        let others: Vec<_> = others.collect();
-        let first = work();
-        let others = others
-            .into_iter()
-            .map(|other| other.join().unwrap_or_else(|panic| resume_unwind(panic)));
-        others.fold(first, Result::and)
-    })
+/// The places of antennas or fields that a file has by their numbers.
+fn places(numbers: &Array, places: &HashMap<i64, i32>, what: &str, out: &mut [u8]) -> Result<()> {
+    for (number, out) in numbers.numbers::<i64>().iter().zip(out.as_chunks_mut().0) {
+        let place = places
+            .get(number)
+            .ok_or_else(|| damaged!("there is no {what} with the number {number}"))?;
+        *out = place.to_ne_bytes();
+    }
+    Ok(())
 }
 
 /// The time of a Julian Date.

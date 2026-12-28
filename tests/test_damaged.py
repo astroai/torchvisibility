@@ -226,6 +226,18 @@ def test_another_header_is_an_error(copy):
         part.read()
     copy.write_bytes(content)
     right = part.read()["vis"]
+    # Older versions of Linux give the same time to all writes within some milliseconds.
+    for i in range(20):
+        new = copy.with_name(f"new{i}")
+        new.write_bytes(content)
+        part_of_new = tv.open(new, library=None).parts[0]
+        part_of_new.read(slice(1))
+        with open(new, "r+b") as opened:
+            opened.seek(content.index(b"CRVAL4  ="))
+            opened.write(b"CRVAL9")
+        with pytest.raises(OSError, match="Open it again"):
+            part_of_new.read(slice(1))
+        new.unlink()
     # Whoever has the file open can still read it when it has no name any more.
     copy.unlink()
     assert bytes(memoryview(part.read()["vis"])) == bytes(memoryview(right))

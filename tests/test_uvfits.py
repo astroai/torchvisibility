@@ -231,7 +231,7 @@ def test_frames_of_frequencies(tmp_path, name, frame):
         ({"CRVAL3": 9}, NotImplementedError, "no polarization with the number 9"),
         ({"CTYPE3": "NOTHING"}, NotImplementedError, 'axis "NOTHING" with 2 values'),
         # A number that cannot be read may not count as missing, because then another one would take its place.
-        ({"PSCAL1": "much"}, OSError, "PSCAL1 should be a number"),
+        ({"PSCAL1": "much"}, OSError, "no number: PSCAL1"),
         ({"PCOUNT": 2.5}, OSError, "PCOUNT"),
         ({"PCOUNT": 100000, "GCOUNT": 0}, OSError, "100000 parameters"),
     ],

@@ -22,16 +22,10 @@ pub fn text(hdu: &Hdu, name: &str) -> Option<String> {
 /// The value of a keyword as a number. One that is there and is no number may not count as missing, because then
 /// something else would take its place without a word.
 pub fn number(hdu: &Hdu, name: &str) -> Result<Option<f64>> {
-    let value = match hdu.value(name.as_bytes()) {
-        Some(value) if value.is_empty() => return Ok(None),
-        None if hdu.header.find(name.as_bytes(), 0).is_none() => return Ok(None),
-        value => value.unwrap_or_default(),
-    };
-    let number = hdu.real(name.as_bytes()).filter(|number| number.is_finite());
-    let shown = String::from_utf8_lossy(&value);
-    number
-        .map(Some)
-        .ok_or_else(|| damaged!("{name} should be a number, but it is {shown:?}"))
+    match hdu.try_real(name.as_bytes()) {
+        Ok(Some(number)) if !number.is_finite() => Err(damaged!("{name} should be a number, but it is {number}")),
+        number => number,
+    }
 }
 
 /// A whole number that is not negative.

@@ -63,9 +63,10 @@ for what comes next before it needs it.
 
 If another program writes to a file during a read, all of it is read again, so that no answer mixes two versions of a
 file. There is an error if the changes do not stop, and if another observation has taken the place of the open one. In
-Zarr, this holds for each chunk. A program that changes something with several writes can leave it half done between
-them, and nobody else can know that. Only writes to a mapping of the file, and those past the memory of the system
-(`O_DIRECT`), can go unnoticed. What is missing in a file is an error too, and never zeros.
+Zarr, this holds for each chunk. In the other formats, all quantities of one read are from the same version. A program
+that changes something with several writes can leave it half done between them, and nobody else can know that. Only
+writes to a mapping of the file, and those past the memory of the system (`O_DIRECT`), can go unnoticed. What is missing
+in a file is an error too, and never zeros.
 
 A file in UVH5 that a program has open to write, or has never closed, is an error, as with h5py.
 `tv.open(path, while_written=True)` reads what is in it so far, for example while a correlator still adds rows. An
@@ -138,18 +139,22 @@ the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and 
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
     python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
 
-`Cargo.toml` names one commit of [bolide](https://github.com/astroai/bolide) and one of
-[torchhdf5](https://github.com/astroai/torchhdf5). As long as they are private, cargo needs
-`CARGO_NET_GIT_FETCH_WITH_CLI=true` to fetch them with the login of git. To change them together with this library, clone
-them next to it, and write into `.cargo/config.toml` of the folder that has all three:
+`Cargo.toml` names one commit each of [bolide](https://github.com/astroai/bolide),
+[torchhdf5](https://github.com/astroai/torchhdf5) and [torchfits](https://github.com/astroai/torchfits). The last two have
+to name the same commit of bolide. As long as they are private, cargo needs `CARGO_NET_GIT_FETCH_WITH_CLI=true` to fetch
+them with the login of git. To change them together with this library, clone them next to it, and write into
+`.cargo/config.toml` of the folder that has all four:
 
 ```toml
 [patch."https://github.com/astroai/bolide"]
 bolide-base = { path = "bolide/crates/bolide-base" }
+# and the same for bolide-codecs, bolide-far, bolide-gather, bolide-map and bolide-pack
 
 [patch."https://github.com/astroai/torchhdf5"]
 torchhdf5 = { path = "torchhdf5" }
-torchhdf5-codecs = { path = "torchhdf5/codecs" }
+
+[patch."https://github.com/astroai/torchfits"]
+torchfits = { path = "torchfits/rust/fits" }
 ```
 
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
