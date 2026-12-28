@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::SystemTime;
 
 use bolide_base::lock::Once;
@@ -20,6 +21,12 @@ pub trait Folder: Send + Sync {
     /// The folder of another table, by the name that this table gives it.
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>>;
 
+    /// How many files were opened so soon after a write that the next one could leave no trace. What somebody knows about
+    /// these is right for a single request.
+    fn fresh(&self) -> u64 {
+        0
+    }
+
     fn read(&self, name: &str) -> Result<Vec<u8>> {
         steady(|| {
             let file = self.open(name)?;
@@ -36,6 +43,7 @@ pub struct Directory {
     path: PathBuf,
     /// Which folder it was when the first file was opened.
     first: Once<Identity>,
+    fresh: AtomicU64,
 }
 
 /// The numbers of a folder, which its path leads to, and when somebody made it. Not every system knows that.
@@ -56,6 +64,7 @@ impl Directory {
         Directory {
             path: path.into(),
             first: Once::new(),
+            fresh: AtomicU64::new(0),
         }
     }
 
@@ -83,11 +92,19 @@ impl Folder for Directory {
 
     fn open(&self, name: &str) -> Result<Arc<dyn Origin>> {
         self.check()?;
-        Ok(Arc::new(Disk::open(self.path.join(name))?.with_bytes()?))
+        let file = Disk::open(self.path.join(name))?.with_bytes()?;
+        if file.file().is_fresh() {
+            self.fresh.fetch_add(1, SeqCst);
+        }
+        Ok(Arc::new(file))
     }
 
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {
         Ok(Arc::new(Directory::new(relative(name, &self.path))))
+    }
+
+    fn fresh(&self) -> u64 {
+        self.fresh.load(SeqCst)
     }
 }
 

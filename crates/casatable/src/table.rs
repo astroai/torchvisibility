@@ -36,8 +36,10 @@ struct Inner {
     keywords: Record,
     columns: Vec<Arc<ColumnDescription>>,
     content: Content,
-    /// How often its files were opened again, because another program had changed them.
+    /// How often its files were opened again, because another program had changed them or could have done that.
     renewals: AtomicU64,
+    /// Of how many [fresh](Folder::fresh) files nothing is known any more.
+    forgotten: AtomicU64,
 }
 
 enum Content {
@@ -150,6 +152,7 @@ impl Table {
                     columns,
                     content,
                     renewals: AtomicU64::new(0),
+                    forgotten: AtomicU64::new(0),
                 }
             }
             TableFile::Concatenated(names, subtables) => {
@@ -171,6 +174,7 @@ impl Table {
                     columns,
                     content: Content::Concatenated { tables, subtables },
                     renewals: AtomicU64::new(0),
+                    forgotten: AtomicU64::new(0),
                 }
             }
         };
@@ -211,6 +215,7 @@ impl Table {
             content,
             folder: folder.clone(),
             renewals: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
         })
     }
 
@@ -274,6 +279,7 @@ impl Table {
                     columns,
                     content,
                     renewals: AtomicU64::new(0),
+                    forgotten: AtomicU64::new(0),
                 })))
             }
         }
@@ -287,7 +293,7 @@ impl Table {
     }
 
     fn steady_by<T>(&self, mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
-        let mut last = None;
+        let mut last = self.has_fresh().then(|| self.renewals());
         let once = || {
             if let Some(last) = last {
                 self.renew(last);
@@ -311,12 +317,22 @@ impl Table {
         sum
     }
 
+    /// Whether something is known about files that could have changed without a trace since then.
+    fn has_fresh(&self) -> bool {
+        let mut any = false;
+        self.each_with_files(&mut |table, _| any |= table.folder.fresh() > table.forgotten.load(SeqCst));
+        any
+    }
+
     /// Let everybody open the files again, unless another thread has done this since the count was `last`.
     fn renew(&self, last: u64) {
         if self.renewals() == last {
             self.each_with_files(&mut |table, managers| {
-                table.renewals.fetch_add(1, SeqCst);
+                let fresh = table.folder.fresh();
                 managers.iter().for_each(|manager| manager.open.forget());
+                table.forgotten.fetch_max(fresh, SeqCst);
+                // Whoever has taken something before that sees another number when they are done.
+                table.renewals.fetch_add(1, SeqCst);
             });
         }
     }
@@ -616,5 +632,55 @@ impl Column {
             .into_iter()
             .map(|(column, rows)| column.strings_once(&rows));
         Ok(parts.collect::<Result<Vec<_>>>()?.concat())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bolide_base::file::Bytes;
+    use bolide_gather::Origin;
+
+    use super::*;
+
+    /// Somebody has written to its files just before they are opened.
+    struct Changing(AtomicU64);
+
+    impl Folder for Changing {
+        fn path(&self) -> &Path {
+            Path::new("a.table")
+        }
+
+        fn open(&self, _name: &str) -> Result<Arc<dyn Origin>> {
+            self.0.fetch_add(1, SeqCst);
+            Ok(Arc::new(Bytes(Arc::new(vec![1, 2, 3]))))
+        }
+
+        fn other(&self, _name: &str) -> Result<Arc<dyn Folder>> {
+            unreachable!()
+        }
+
+        fn fresh(&self) -> u64 {
+            self.0.load(SeqCst)
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_file_that_has_just_changed_is_kept() {
+        let folder = Arc::new(Changing(AtomicU64::new(0)));
+        let table = Table(Arc::new(Inner {
+            folder: folder.clone(),
+            rows: 0,
+            keywords: Record::default(),
+            columns: Vec::new(),
+            content: Content::Plain(Vec::new()),
+            renewals: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
+        }));
+        let request = |opens: usize| {
+            let work = || (0..opens).try_for_each(|_| folder.open("table.f0").map(drop));
+            table.steady(work).unwrap();
+            table.renewals()
+        };
+        assert_eq!([0, 2, 0, 0, 1, 1, 0, 0].map(request), [0, 0, 1, 1, 1, 2, 3, 3]);
     }
 }

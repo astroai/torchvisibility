@@ -2,6 +2,7 @@
 
 import itertools
 import os
+import shutil
 import signal
 import threading
 import time
@@ -260,6 +261,25 @@ def test_another_program_writes_while_a_table_is_open(tmp_path, manager):
         table.putcol("NUMBER", number.astype("i4"))
         table.putcol("TEXT", text)
     check()
+
+
+@pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan", "TiledShapeStMan"])
+def test_a_write_right_after_a_read(tmp_path, manager):
+    """Older versions of Linux give the same time to all writes within some milliseconds."""
+    is_tiled = manager.startswith("Tiled")
+    numbers = np.arange(8, dtype="<i4") + 0x1234567
+    with make(tmp_path / "t", [describe("A", "int", 1 if is_tiled else (), manager)], 8) as table:
+        table.putcol("A", numbers.reshape(8, 1) if is_tiled else numbers)
+    (file,) = (file for file in tmp_path.glob("t/table.f0*") if numbers.tobytes() in file.read_bytes())
+    place = file.read_bytes().index(numbers.tobytes())
+    for i in range(20):
+        copy = shutil.copytree(tmp_path / "t", tmp_path / f"{i}", copy_function=shutil.copyfile)
+        ours = tv.Table(copy)["A"]
+        np.testing.assert_array_equal(ours.read(library="numpy").ravel(), numbers)
+        with open(copy / file.name, "r+b") as opened:
+            opened.seek(place)
+            opened.write((numbers + 1).tobytes())
+        np.testing.assert_array_equal(ours.read(library="numpy").ravel(), numbers + 1)
 
 
 @pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan", "TiledShapeStMan"])
