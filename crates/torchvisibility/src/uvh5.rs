@@ -9,15 +9,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
+use std::panic::resume_unwind;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
-use bolide_base::{Array, DType, Element, Error, Result, Source, pool, steady};
+use bolide_base::lock::Lock;
+use bolide_base::{Array, DType, Error, Result, Source, pool, slow, steady};
 use bolide_far::{FarFile, Store};
 use casatable::{Rows, Span};
-use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Request, Values, whole};
+use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Request, Texts, Values, load_many, whole};
 
-use crate::convert::convert;
+use crate::convert::{Number, convert};
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
 use crate::observation::{
@@ -40,13 +43,16 @@ const WHOLE: [DType; 8] = [
 ];
 /// So many bytes are the work of one thread at a time.
 const PART: usize = 1 << 20;
+/// Datasets about the file have fewer bytes than this, and those with a number for each row have more.
+const SMALL: u64 = 1 << 16;
 
 /// How every file in HDF5 begins.
 pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
 
 pub fn open(path: &Path, options: Options) -> Result<Observation> {
     let disk = fs::File::open(path).map_err(|error| Error::io(path, &error))?;
-    read(path, &File::open(path, how(options))?, Some(disk))
+    let file = File::open(path, how(options))?;
+    read(path, &file, Some(disk), slow::may_be_very_slow())
 }
 
 fn how(options: Options) -> torchhdf5::Options {
@@ -59,24 +65,66 @@ fn how(options: Options) -> torchhdf5::Options {
 /// Open what a store has, if that is a file in HDF5.
 pub fn open_from(store: Arc<dyn Store>, name: &Path, options: Options) -> Result<Option<Observation>> {
     // Whoever cannot read this has something else, or nothing.
-    let mut start = [0; START.len()];
-    let file = FarFile::open(store).and_then(|file| file.read_at(&mut start, 0).map(|()| file));
-    let Ok(file) = file else { return Ok(None) };
-    if start != START {
+    let Ok(far) = FarFile::open(store).map(Arc::new) else {
         return Ok(None);
+    };
+    match File::new(Place::Far(far.clone()), None, how(options)) {
+        Ok(file) => read(name, &file, None, true).map(Some),
+        // To look at its first bytes before would be one more answer to wait for.
+        Err(error) => {
+            let mut start = [0; START.len()];
+            let is_hdf5 = far.read_at(&mut start, 0).is_ok() && start == START;
+            if is_hdf5 {
+                Err(error.at(name.display()))
+            } else {
+                Ok(None)
+            }
+        }
     }
-    let file = File::new(Place::Far(Arc::new(file)), None, how(options));
-    read(name, &file.map_err(|error| error.at(name.display()))?, None).map(Some)
 }
 
-fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>) -> Result<Observation> {
-    let open = || match (group(&file.root(), "Header")?, group(&file.root(), "Data")?) {
-        (Some(header), Some(data)) => observation(path, &Header(header), &Header(data), disk),
+/// `is_far` says that every answer takes a while.
+fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>, is_far: bool) -> Result<Observation> {
+    let known = Arc::new(if is_far {
+        bring(file).unwrap_or_default()
+    } else {
+        Known::new()
+    });
+    let part = |name: &str| {
+        let group = group(&file.root(), name)?;
+        Ok::<_, Error>(group.map(|group| Header::new(group, name.to_owned(), &known)))
+    };
+    let open = || match (part("Header")?, part("Data")?) {
+        (Some(header), Some(data)) => observation(path, &header, &data, disk),
         _ => Err(unsupported!(
             "this is a file in HDF5, but it has no visibilities as in UVH5. torchhdf5 reads it"
         )),
     };
     open().map_err(|error| error.at(path.display()))
+}
+
+/// Values of small datasets, by their paths.
+type Known = HashMap<String, Values>;
+
+/// Everything about the file with a few questions, and not one after the other. None if something is wrong there. Then
+/// whoever needs that finds out what it is.
+fn bring(file: &Arc<File>) -> Result<Known> {
+    let small = file
+        .root()
+        .walk()?
+        .into_iter()
+        .filter_map(|(path, object)| match object {
+            Object::Dataset(dataset) if is_needed(&path) && dataset.about.bytes() < SMALL => Some((path, dataset)),
+            _ => None,
+        });
+    let (paths, datasets): (Vec<_>, Vec<_>) = small.unzip();
+    let found = load_many(&datasets, Some(1))?.into_iter().map(|mut parts| parts.pop());
+    let found = paths.into_iter().zip(found);
+    Ok(found.filter_map(|(path, part)| Some((path, part?.values))).collect())
+}
+
+fn is_needed(path: &str) -> bool {
+    path.starts_with("Header/") && path != "Header/history" && !path.starts_with("Header/extra_keywords/")
 }
 
 fn group(parent: &Group, name: &str) -> Result<Option<Group>> {
@@ -125,6 +173,7 @@ fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::Fil
     let (fields, field_places) = fields(header)?;
     let has_places = header.dataset("phase_center_id_array")?.is_some();
     let common = Arc::new(Common {
+        is_far: disk.is_none(),
         disk,
         fields: Arc::new(fields.into()),
         flags: large("flags", &[&[DType::Bool][..], &WHOLE].concat())?,
@@ -209,18 +258,42 @@ fn parts(
 }
 
 /// A group with numbers and texts about the file.
-struct Header(Group);
+struct Header {
+    group: Group,
+    path: String,
+    /// What has come already.
+    known: Arc<Known>,
+}
 
 impl Header {
+    fn new(group: Group, path: String, known: &Arc<Known>) -> Header {
+        let known = known.clone();
+        Header { group, path, known }
+    }
+
+    fn known(&self, name: &str) -> Option<&Values> {
+        self.known.get(&format!("{}/{name}", self.path))
+    }
+
+    fn inner(&self, name: &str) -> Result<Option<Header>> {
+        let group = group(&self.group, name)?;
+        Ok(group.map(|group| Header::new(group, format!("{}/{name}", self.path), &self.known)))
+    }
+
     fn dataset(&self, name: &str) -> Result<Option<Dataset>> {
-        Ok(match self.0.get(name)? {
+        Ok(match self.group.get(name)? {
             Some(Object::Dataset(dataset)) if !dataset.about.space.is_null => Some(dataset),
             _ => None,
         })
     }
 
     /// All numbers of a small dataset, in a type that has all of their values.
-    fn numbers<T: Element>(&self, name: &str) -> Result<Option<Vec<T>>> {
+    fn numbers<T: Number>(&self, name: &str) -> Result<Option<Vec<T>>> {
+        if let Some(Values::Numbers(numbers)) = self.known(name)
+            && let Some(numbers) = T::all(numbers)
+        {
+            return Ok(Some(numbers));
+        }
         let Some(dataset) = self.dataset(name)? else {
             return Ok(None);
         };
@@ -234,7 +307,7 @@ impl Header {
         read().map_err(|error: Error| error.at(name))
     }
 
-    fn expect<T: Element>(&self, name: &str) -> Result<Vec<T>> {
+    fn expect<T: Number>(&self, name: &str) -> Result<Vec<T>> {
         self.numbers(name)?.ok_or_else(|| damaged!("there is no {name}"))
     }
 
@@ -243,6 +316,13 @@ impl Header {
     }
 
     fn texts(&self, name: &str) -> Result<Option<Vec<String>>> {
+        let all = |texts: &Texts| {
+            let text = |text: &[u8]| String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
+            Some(texts.iter().map(text).collect())
+        };
+        if let Some(Values::Texts(texts)) = self.known(name) {
+            return Ok(all(texts));
+        }
         let Some(dataset) = self.dataset(name)? else {
             return Ok(None);
         };
@@ -252,10 +332,7 @@ impl Header {
             .pop()
             .map(|part| part.values)
         {
-            Some(Values::Texts(texts)) => {
-                let text = |text: &[u8]| String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
-                Ok(Some(texts.iter().map(text).collect()))
-            }
+            Some(Values::Texts(texts)) => Ok(all(&texts)),
             _ => Err(damaged!("{name} is no text")),
         }
     }
@@ -325,14 +402,13 @@ fn centre(header: &Header) -> Result<[f64; 3]> {
 
 /// The fields, and the place of each by the number that the rows have for it.
 fn fields(header: &Header) -> Result<(Vec<Field>, HashMap<i64, i32>)> {
-    let Some(catalog) = group(&header.0, "phase_center_catalog")? else {
+    let Some(catalog) = header.inner("phase_center_catalog")? else {
         return Ok((vec![only_field(header)?], HashMap::new()));
     };
     let (mut fields, mut places) = (Vec::new(), HashMap::new());
-    for name in catalog.names()? {
-        let (number, field) = match group(&catalog, &name)? {
+    for name in catalog.group.names()? {
+        let (number, field) = match catalog.inner(&name)? {
             Some(about) => {
-                let about = Header(about);
                 let number = name
                     .parse()
                     .map_err(|_| damaged!("a phase center has the number {name:?}"))?;
@@ -350,7 +426,7 @@ fn fields(header: &Header) -> Result<(Vec<Field>, HashMap<i64, i32>)> {
                 };
                 (number, field)
             }
-            None => older_field(&Header(catalog.clone()), name)?,
+            None => older_field(&catalog, name)?,
         };
         places.insert(number, fields.len() as i32);
         fields.push(field);
@@ -472,6 +548,8 @@ impl Large {
 struct Common {
     /// The file, if another program can change it.
     disk: Option<fs::File>,
+    /// Whether the file is on a server, so that all quantities have to ask at the same time.
+    is_far: bool,
     vis: Large,
     flags: Option<Large>,
     weights: Option<Large>,
@@ -580,7 +658,7 @@ impl Window {
             }
             Ok(())
         };
-        for (quantity, out) in outputs {
+        let one = |(quantity, out): (Quantity, &mut [u8])| {
             match quantity {
                 Quantity::Vis => {
                     common.vis.read(large.clone(), out, threads)?;
@@ -624,9 +702,40 @@ impl Window {
                 // `Part` finds the directions.
                 Quantity::Scan | Quantity::Direction => {}
             }
+            Ok(())
+        };
+        if common.is_far {
+            at_once(outputs, one)
+        } else if slow::is_slow() {
+            slow::run_each(outputs, 1, one)
+        } else {
+            outputs.into_iter().try_for_each(one)
         }
-        Ok(())
     }
+}
+
+/// Call `work` with all of these at the same time, for work that waits for a server. [`slow::run_each`] begins with one
+/// thread, and finds out first whether others are of use.
+fn at_once<T: Send>(all: Vec<T>, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
+    let count = all.len();
+    let left = Lock::new(all.into_iter());
+    let work = || {
+        loop {
+            // The lock is open again after this line.
+            let Some(one) = left.lock().next() else { return Ok(()) };
+            work(one)?;
+        }
+    };
+    thread::scope(|scope| {
+        // Without these, the first thread does all of it.
+        let others = (1..count).map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok());
+        let others: Vec<_> = others.collect();
+        let first = work();
+        let others = others
+            .into_iter()
+            .map(|other| other.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        others.fold(first, Result::and)
+    })
 }
 
 /// The time of a Julian Date.

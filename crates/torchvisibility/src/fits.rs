@@ -1,10 +1,11 @@
 //! Headers and tables of FITS as UVFITS needs them. [`torchfits`] reads them.
 
-use bolide_base::{Array, DType, Result};
+use bolide_base::{Array, Result};
 use torchfits::tables::layout::Element;
 use torchfits::tables::{Choice, Values};
 use torchfits::{Fits, Hdu};
 
+use crate::convert::Number;
 use crate::error::damaged;
 
 /// The value of a keyword as text, unless there is none or it is empty.
@@ -93,18 +94,8 @@ impl Table {
         let Some(Column { is_text, values, .. }) = self.column(name) else {
             return Ok(None);
         };
-        macro_rules! numbers {
-            ($($dtype:ident: $number:ty),*) => {
-                match values.dtype() {
-                    $(DType::$dtype if !is_text => values.numbers::<$number>().iter().map(|&x| x as f64).collect(),)*
-                    _ => return Err(damaged!("the column {name} should hold numbers")),
-                }
-            };
-        }
-        let numbers = numbers!(
-            UInt8: u8, Int8: i8, UInt16: u16, Int16: i16, UInt32: u32, Int32: i32, UInt64: u64, Int64: i64,
-            Float32: f32, Float64: f64
-        );
+        let numbers = (!is_text).then_some(values).and_then(f64::all);
+        let numbers = numbers.ok_or_else(|| damaged!("the column {name} should hold numbers"))?;
         Ok(Some((numbers, values.shape().get(1).copied().unwrap_or(1))))
     }
 

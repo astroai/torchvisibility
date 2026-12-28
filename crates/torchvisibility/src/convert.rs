@@ -1,6 +1,6 @@
 //! Numbers of one type as numbers of another.
 
-use bolide_base::{DType, Error, Result, pool};
+use bolide_base::{Array, DType, Element, Error, Result, pool};
 
 use crate::error::unsupported;
 
@@ -54,6 +54,34 @@ fn from_half(number: [u8; 2]) -> f32 {
     // The largest exponent is that of infinity and of what is no number.
     let special = if bits & 0x7c00 == 0x7c00 { 0x7f80_0000 } else { 0 };
     f32::from_bits(size.to_bits() | sign | special)
+}
+
+/// A type in which small arrays with numbers about a file are easy to use.
+pub trait Number: Element {
+    /// All numbers of an array, or None if its type does not fit into this one.
+    fn all(array: &Array) -> Option<Vec<Self>>;
+}
+
+macro_rules! all {
+    ($array:ident as $to:ty, $($dtype:ident: $from:ty),*) => {
+        match $array.dtype() {
+            $(DType::$dtype => Some($array.numbers::<$from>().iter().map(|&number| number as $to).collect()),)*
+            _ => None,
+        }
+    };
+}
+
+impl Number for f64 {
+    fn all(array: &Array) -> Option<Vec<f64>> {
+        all!(array as f64, Float64: f64, Float32: f32, Int64: i64, Int32: i32, Int16: i16, Int8: i8,
+            UInt64: u64, UInt32: u32, UInt16: u16, UInt8: u8)
+    }
+}
+
+impl Number for i64 {
+    fn all(array: &Array) -> Option<Vec<i64>> {
+        all!(array as i64, Int64: i64, Int32: i32, Int16: i16, Int8: i8, UInt32: u32, UInt16: u16, UInt8: u8)
+    }
 }
 
 /// The same part of an axis, for arrays of Zarr.

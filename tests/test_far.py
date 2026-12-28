@@ -202,6 +202,26 @@ def test_few_round_trips(server):
     assert server.take() == []
 
 
+def test_few_round_trips_for_uvh5(server):
+    """What is about the file comes together, wherever it is, and so do the quantities of a read."""
+    h5py = pytest.importorskip("h5py")
+    if not UVH5.exists():
+        pytest.skip(f"{UVH5} is not here")
+    with h5py.File(UVH5) as old, h5py.File(server.folder / "a.uvh5", "w") as new:
+        old.copy("Data", new)
+        for i, name in enumerate(old["Header"]):
+            old.copy(f"Header/{name}", new.require_group("Header"), name)
+            # Then all of these are far from each other.
+            new[f"between/{i}"] = np.zeros(300000, "u1")
+    fsspec.filesystem("http")
+    server.delay = 0.2
+    observation = in_time(server, 11, lambda: tv.open(server / "a.uvh5"))
+    part = observation.parts[0]
+    in_time(server, 3, lambda: part.read(slice(3), quantities=part.quantities))
+    server.delay = 0
+    assert_same(everything(tv.open(server / "a.uvh5")), everything(tv.open(UVH5)))
+
+
 @pytest.mark.parametrize("cores", ["one core", "all cores"])
 def test_few_round_trips_for_many_chunks(server, tmp_path, cores):
     if not SMALL.exists():
@@ -502,6 +522,12 @@ def test_what_is_not_there(server, tmp_path):
         tv.open(server / "text")
     with pytest.raises(NotImplementedError, match="no format"):
         tv.open(server / "nothing")
+    # The name of a file only says what to try first.
+    with pytest.raises(NotImplementedError, match="no format"):
+        tv.open(server / "nothing.uvh5")
+    if SMALL.exists():
+        (tmp_path / "small.h5").symlink_to(SMALL)
+        assert tv.open(server / "small.h5").format == tv.open(SMALL).format
     with pytest.raises(FileNotFoundError):
         tv.Group(server / "nothing")
     with pytest.raises(TypeError, match="address"):

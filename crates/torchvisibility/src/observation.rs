@@ -262,12 +262,22 @@ impl Observation {
     /// long as it is open. `name` says where it is.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>, options: Options) -> Result<Observation> {
         let name = name.into();
+        // Every question takes a while, so begin with what the name says. A signature can be behind it.
+        let ending = name.extension().and_then(|ending| ending.to_str()?.split('?').next());
+        let is_file = matches!(ending, Some("uvh5" | "h5" | "hdf5"));
+        if is_file && let Some(observation) = uvh5::open_from(store.clone(), &name, options)? {
+            return Ok(observation);
+        }
         let group = Group::find_from(store.clone(), &name);
         if let Ok(Some(group)) = &group {
             return ms4::open(group);
         }
         // Some servers say that nobody may read what is not there, so an error can also mean that this is one file.
-        let file = uvh5::open_from(store, &name, options)?;
+        let file = if is_file {
+            None
+        } else {
+            uvh5::open_from(store, &name, options)?
+        };
         match (file, group) {
             (Some(observation), _) => Ok(observation),
             (None, Err(error)) => Err(error),
