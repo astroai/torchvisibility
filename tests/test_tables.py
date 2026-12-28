@@ -256,3 +256,23 @@ def test_another_program_writes_while_a_table_is_open(tmp_path, manager):
         table.putcol("NUMBER", number.astype("i4"))
         table.putcol("TEXT", text)
     check()
+
+
+@pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan", "TiledShapeStMan"])
+def test_a_table_with_an_old_number_of_rows(tmp_path, manager):
+    """casacore often writes the new number only to `table.lock`. Without that, it does not see the rows itself."""
+    shape = 1 if manager.startswith("Tiled") else ()
+    path, lock = tmp_path / "t", tmp_path / "t" / "table.lock"
+    make(str(path), [describe("A", "float", shape, manager)], 0).close()
+    with open_table(str(path), readonly=False, ack=False) as table:
+        table.addrows(7)
+        table.putcol("A", np.ones((7, 3) if shape else 7, "f4"))
+    assert len(tv.Table(path)) == 7
+    for change in (lambda: lock.write_bytes(b""), lock.unlink):
+        change()
+        with pytest.raises(OSError, match="table.dat says that there are 0 rows, but table.f0 has 7"):
+            tv.Table(path)
+    # Here `table.dat` is right.
+    make(str(tmp_path / "new"), [describe("A", "float", shape, manager)], 7).close()
+    (tmp_path / "new" / "table.lock").unlink()
+    assert len(tv.Table(tmp_path / "new")) == 7

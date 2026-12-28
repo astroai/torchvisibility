@@ -53,6 +53,10 @@ Zarr, this holds for each chunk. A program that changes something with several w
 them, and nobody else can know that. Only writes to a mapping of the file, and those past the memory of the system
 (`O_DIRECT`), can go unnoticed. What is missing in a file is an error too, and never zeros.
 
+A file in UVH5 that a program has open to write, or has never closed, is an error, as with h5py.
+`tv.open(path, while_written=True)` reads what is in it so far, for example while a correlator still adds rows. An
+observation keeps the rows that it had when it was opened, so open it again to see more.
+
 Batches of a few rows often come from the same compressed chunk of Zarr or HDF5. What is unpacked for the second
 time stays in memory for the next batch, up to 256 MB in each process. `tv.keep_unpacked(bytes)` changes that limit, and
 0 keeps nothing.
@@ -110,7 +114,7 @@ for part in &observation.parts {
 # Ok::<_, bolide_base::Error>(())
 ```
 
-`Observation::open_from` takes anything that has the trait `zarray::far::Store`, such as a client of a server.
+`Observation::open_with` has options, and `Observation::open_from` takes anything that has the trait `zarray::far::Store`, such as a client of a server.
 
 It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` (HDF5, and the decoders for Zarr).
 

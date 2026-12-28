@@ -47,8 +47,8 @@ def licence(package):
         sys.exit(f"{package['name']} {package['version']}: a wheel cannot have {package['license']!r}")
     names = min(offers, key=lambda offer: ALLOWED.index(offer[0]))
     folder = pathlib.Path(package["manifest_path"]).parent
-    own = ["LICENSE", *(f"LICENSE{sign}{name}" for name in names for sign in "-.")]
-    files = [folder / file for file in own if (folder / file).is_file()]
+    own = ["license", "copying", *(f"license{sign}{name.lower()}" for name in names for sign in "-.")]
+    files = sorted((file for file in folder.iterdir() if file.name.lower() in own), key=lambda file: file.name)
     for inner in sorted(folder.glob("*/")):
         files += [inner / name for name in ("LICENSE", "COPYING") if (inner / name).is_file()][:1]
     if not files:

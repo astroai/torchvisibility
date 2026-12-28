@@ -365,6 +365,11 @@ impl Set {
 }
 
 impl StorageManager for Standard {
+    fn rows(&self) -> u64 {
+        let ends = self.sets.iter().filter_map(|set| set.last_rows.last());
+        ends.max().map_or(0, |&last| last.saturating_add(1))
+    }
+
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         let column = &self.columns[column];
         if column.description.is_direct {

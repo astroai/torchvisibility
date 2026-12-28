@@ -147,6 +147,44 @@ def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
     assert (wrong, answers() == right) == (0, True)
 
 
+def test_opening_while_files_are_cut_off(copy):
+    """Files of any kind, not only those with visibilities. Each answer is right, or an error."""
+
+    def answer():
+        observation = tv.open(copy, library="numpy")
+        lists = [observation.antenna_names, observation.field_names, observation.antenna_positions.tolist()]
+        return lists + [(part.shape, part.frequencies.tolist(), part.polarizations) for part in observation.parts]
+
+    right, end = answer(), time.monotonic() + 2
+    contents = {file: file.read_bytes() for file in files(copy) if 0 < file.stat().st_size < 1 << 26}
+
+    def change():
+        chance = random.Random(1)
+        while time.monotonic() < end:
+            file = chance.choice(list(contents))
+            content = contents[file]
+            with open(file, "r+b", buffering=0) as opened:
+                for _ in range(20):
+                    place = chance.choice(
+                        [0, chance.randrange(min(len(content), 4096)), chance.randrange(len(content))]
+                    )
+                    opened.truncate(place)
+                    opened.seek(place)
+                    time.sleep(chance.choice([0, 0.0003]))
+                    opened.write(content[place:])
+                    time.sleep(chance.choice([0, 0.00003, 0.001]))
+
+    other = threading.Thread(target=change)
+    other.start()
+    while other.is_alive():
+        try:
+            found = answer()
+        except (OSError, NotImplementedError):
+            continue
+        assert found == right
+    assert answer() == right
+
+
 def test_a_write_in_the_middle_of_a_read(tmp_path):
     """Several threads read this file, and each part of it is right on its own. All of them have to be of one version."""
     path = shutil.copy(OBSERVATIONS["uvfits"], tmp_path)

@@ -84,6 +84,27 @@ impl Bound {
     }
 }
 
+/// The number of rows in `table.dat`, for a table whose `table.lock` has none. casacore often leaves an old number there,
+/// and then the storage managers have more rows.
+fn checked(rows: u64, managers: &[Bound]) -> Result<u64> {
+    let mut problem = None;
+    for manager in managers {
+        match manager.open().map(|open| open.rows()) {
+            Ok(found) if found == rows => return Ok(rows),
+            Ok(found) if found > rows => {
+                return Err(damaged!(
+                    "table.dat says that there are {rows} rows, but table.f{} has {found}. The right number should be in \
+                     table.lock, which is empty or lost",
+                    manager.manager.number
+                ));
+            }
+            Ok(_) | Err(Error::Unsupported(_)) => (),
+            Err(error) => problem = Some(error),
+        }
+    }
+    problem.map_or(Ok(rows), Err)
+}
+
 impl Table {
     /// Open the table in a folder.
     pub fn open(path: impl AsRef<Path>) -> Result<Table> {
@@ -161,7 +182,6 @@ impl Table {
             Err(Error::Missing(_)) => None,
             lock => rows_in_lock(&lock?)?,
         };
-        let rows = lock.unwrap_or(plain.rows);
         let hypercolumns = Arc::new(plain.hypercolumns);
         let bind = |manager: Manager| Bound {
             context: Context {
@@ -178,7 +198,12 @@ impl Table {
             open: Lazy::default(),
             manager,
         };
-        let content = Content::Plain(plain.managers.into_iter().map(bind).collect());
+        let managers: Vec<_> = plain.managers.into_iter().map(bind).collect();
+        let rows = match lock {
+            Some(rows) => rows,
+            None => checked(plain.rows, &managers).map_err(|error| error.at(folder.path().display()))?,
+        };
+        let content = Content::Plain(managers);
         Ok(Inner {
             keywords: plain.keywords,
             columns: plain.columns,

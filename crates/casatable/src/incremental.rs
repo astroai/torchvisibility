@@ -220,6 +220,10 @@ impl Incremental {
 }
 
 impl StorageManager for Incremental {
+    fn rows(&self) -> u64 {
+        self.first_rows.last().copied().unwrap_or(0)
+    }
+
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         if !self.is_indirect(column) {
             return Ok(self.columns[column].shape.clone());

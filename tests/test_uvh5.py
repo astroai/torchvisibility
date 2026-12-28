@@ -1,6 +1,8 @@
 """UVH5 has to give what pyuvdata reads."""
 
 import json
+import pickle
+import shutil
 
 import h5py
 import numpy as np
@@ -191,3 +193,52 @@ def test_what_it_refuses(tmp_path):
         file["x"] = 1
     with pytest.raises(NotImplementedError, match="no visibilities as in UVH5"):
         tv.open(tmp_path / "other.h5")
+
+
+def test_a_file_that_is_still_written(tmp_path):
+    """A correlator adds rows, and lets others read. Its file can only be opened by those who know that."""
+    rows = ["ant_1_array", "ant_2_array", "time_array", "integration_time", "uvw_array", "phase_center_id_array"]
+    rows = [f"Header/{name}" for name in rows] + ["Data/visdata", "Data/flags", "Data/nsamples"]
+    header, vis = make(tmp_path / "whole.uvh5")
+    path = tmp_path / "grows.uvh5"
+    with h5py.File(tmp_path / "whole.uvh5") as whole, h5py.File(path, "w", libver="latest") as file:
+
+        def begin(name, item):
+            if name in rows:
+                file.create_dataset(name, data=item[:20], maxshape=(None, *item.shape[1:]), chunks=(4, *item.shape[1:]))
+            elif isinstance(item, h5py.Dataset):
+                whole.copy(name, file, name=name)
+
+        whole.visititems(begin)
+        file.swmr_mode = True
+        with pytest.raises(OSError, match="while_written=True"):
+            tv.open(path)
+        first = tv.open(path, library="numpy", while_written=True).parts[0]
+        for name in rows:
+            file[name].resize(30, axis=0)
+            file[name][20:] = whole[name][20:]
+            file[name].flush()
+        # What is open keeps its rows, and another process opens the file again.
+        for part in (first, pickle.loads(pickle.dumps(first))):
+            count = len(part)
+            assert count == (20 if part is first else 30)
+            found = part.read(quantities=["vis", "antenna1", "time"])
+            np.testing.assert_array_equal(found["vis"], vis[:count, :4].conj())
+            assert [header["antenna_numbers"][i] for i in found["antenna1"]] == header["ant_1_array"][:count].tolist()
+    # The program is done, so nobody has to ask for it.
+    assert len(tv.open(path).parts[0]) == 30
+
+
+def test_a_file_that_nobody_has_closed(tmp_path):
+    """The program that wrote it was killed, and its mark is still there."""
+    make(tmp_path / "a.uvh5")
+    with h5py.File(tmp_path / "a.uvh5") as whole, h5py.File(tmp_path / "b.uvh5", "w", libver="latest") as file:
+        for name in whole:
+            whole.copy(name, file)
+        file.flush()
+        shutil.copy(tmp_path / "b.uvh5", tmp_path / "c.uvh5")
+    right = tv.open(tmp_path / "a.uvh5", "numpy").parts[0].read()
+    with pytest.raises(OSError, match="ended without closing it"):
+        tv.open(tmp_path / "c.uvh5")
+    found = tv.open(tmp_path / "c.uvh5", "numpy", while_written=True).parts[0].read()
+    np.testing.assert_array_equal(found["vis"], right["vis"])

@@ -173,7 +173,11 @@ fn fields(table: &Table) -> Result<Vec<Field>> {
             return Ok(field);
         };
         let ephemeris = known.entry(number).or_insert_with(|| ephemeris(table, number));
-        Ok(moving(field, ephemeris, starts[row]))
+        match ephemeris {
+            // Everything else is right without it. But what is damaged may only be incomplete at this moment.
+            Err(error) if !matches!(error, Error::Missing(_) | Error::Unsupported(_)) => Err(error.clone()),
+            _ => Ok(moving(field, ephemeris, starts[row])),
+        }
     };
     names.into_iter().zip(frames).enumerate().map(field).collect()
 }

@@ -5,7 +5,7 @@ from ._core import Array, Column, Group, Observation, Part, Table, Variable, kee
 __all__ = ["Array", "Column", "Group", "Observation", "Part", "Table", "Variable", "keep_unpacked", "open"]
 
 
-def open(path, library="torch"):
+def open(path, library="torch", *, while_written=False):
     """Open visibilities in any format that this library knows.
 
     Args:
@@ -13,5 +13,7 @@ def open(path, library="torch"):
             then this is an address such as `s3://bucket/name`, or a mapper of fsspec, a store of Zarr, or a path of
             universal_pathlib, which also have options such as passwords.
         library: whose tensors to return: torch, jax or numpy, or None for arrays that any of them takes over.
+        while_written: also open a file in UVH5 that another program has open to write, or that it has never closed. What
+            this program has not written yet is missing in it. The other formats say nothing about this.
     """
-    return Observation(path, library)
+    return Observation(path, library, while_written)

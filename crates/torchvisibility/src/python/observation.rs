@@ -12,7 +12,7 @@ use pyo3::types::{PyDict, PyTuple};
 use super::far::{Name, Source, away, name};
 use super::goal::Goal;
 use super::select;
-use crate::{Observation, Part, Quantity, Selection, Span};
+use crate::{Observation, Options, Part, Quantity, Selection, Span};
 
 const QUANTITIES: [(&str, Quantity); 11] = [
     ("vis", Quantity::Vis),
@@ -35,6 +35,7 @@ const USUAL: usize = 4;
 pub struct PyObservation {
     observation: Observation,
     library: Library,
+    options: Options,
     /// What it was opened from, if that was no path.
     source: Option<Py<PyAny>>,
 }
@@ -42,17 +43,19 @@ pub struct PyObservation {
 #[pymethods]
 impl PyObservation {
     #[new]
-    #[pyo3(signature = (path, library=Library::PyTorch))]
-    fn new(path: &Bound<'_, PyAny>, library: Library) -> PyResult<PyObservation> {
+    #[pyo3(signature = (path, library=Library::PyTorch, while_written=false))]
+    fn new(path: &Bound<'_, PyAny>, library: Library, while_written: bool) -> PyResult<PyObservation> {
+        let options = Options { while_written };
         let found = Source::of(path)?;
         let source = matches!(found, Source::Far(..)).then(|| path.clone().unbind());
         let observation = away(path.py(), || match found {
-            Source::Disk(path) => Observation::open(path),
-            Source::Far(store, name) => Observation::open_from(store, name),
+            Source::Disk(path) => Observation::open_with(path, options),
+            Source::Far(store, name) => Observation::open_from(store, name, options),
         })?;
         Ok(PyObservation {
             observation,
             library,
+            options,
             source,
         })
     }
@@ -154,7 +157,7 @@ impl PyObservation {
             Some(source) => source.clone_ref(slf.py()),
             None => this.path().into_pyobject(slf.py())?.unbind(),
         };
-        (slf.get_type(), (source, library)).into_pyobject(slf.py())
+        (slf.get_type(), (source, library, this.options.while_written)).into_pyobject(slf.py())
     }
 
     fn __repr__(&self) -> String {

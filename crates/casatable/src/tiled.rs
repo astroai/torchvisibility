@@ -50,6 +50,7 @@ enum Places {
 
 pub(crate) struct Tiled {
     context: Context,
+    rows: u64,
     encodings: Vec<Encoding>,
     /// The place of a column of the manager in [`Cube::columns`], unless its values are in the header.
     order: Vec<Option<usize>>,
@@ -81,7 +82,7 @@ impl Tiled {
         let is_long = base.version > 2;
         let number = |io: &mut AipsIo| if is_long { io.u64() } else { Ok(io.u32()?.into()) };
         io.u32()?; // the number of this manager
-        number(&mut io)?; // the rows of the table
+        let rows = number(&mut io)?;
         let n = io.u32()? as usize;
         if n != columns.len() {
             return Err(damaged!("it has {n} columns, but the table gives it {}", columns.len()));
@@ -177,6 +178,7 @@ impl Tiled {
         let files = Mutex::new(vec![None; files.len()]);
         Ok(Tiled {
             context,
+            rows,
             encodings,
             order,
             ndim,
@@ -370,6 +372,10 @@ impl Cube {
 }
 
 impl StorageManager for Tiled {
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
     fn shape(&self, _column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         self.find(row)?.0.map(|cube| cube.cell(self.ndim)).transpose()
     }

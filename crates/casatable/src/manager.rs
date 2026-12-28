@@ -15,6 +15,9 @@ use crate::record::DataType;
 /// What it knows from its files is right for as long as nobody changes these. [`Table`](crate::Table) makes another one
 /// after that.
 pub(crate) trait StorageManager: Send + Sync {
+    /// So many rows have a place in its files. There can be more of them, which share what the last one has.
+    fn rows(&self) -> u64;
+
     /// The shape of the cell in a row, or nothing where nobody wrote one. Only columns of arrays are asked.
     fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
 

@@ -15,12 +15,14 @@ use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Error, Result, pool, steady};
 use casatable::{Rows, Span};
-use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Options, Place, Remote, Request, Source, Values, whole};
+use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Remote, Request, Source, Values, whole};
 use zarray::far::{Far, Part as Bytes};
 
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
-use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frame};
+use crate::observation::{
+    Antennas, Field, Later, Observation, Options, Part, Quantity, Reader, Selection, filled, frame,
+};
 
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
@@ -31,13 +33,20 @@ const PART: usize = 1 << 20;
 /// How every file in HDF5 begins.
 pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
 
-pub fn open(path: &Path) -> Result<Observation> {
+pub fn open(path: &Path, options: Options) -> Result<Observation> {
     let disk = fs::File::open(path).map_err(|error| Error::io(path, &error))?;
-    read(path, &File::open(path, Options::default())?, Some(disk))
+    read(path, &File::open(path, how(options))?, Some(disk))
+}
+
+fn how(options: Options) -> torchhdf5::Options {
+    torchhdf5::Options {
+        while_written: options.while_written,
+        ..Default::default()
+    }
 }
 
 /// Open what a store has, if that is a file in HDF5.
-pub fn open_from(far: Far) -> Result<Option<Observation>> {
+pub fn open_from(far: Far, options: Options) -> Result<Option<Observation>> {
     let start = far.ask(&[far.wanted(far.name(), Bytes::Between(0, START.len() as u64))])?;
     // Shorter files are something else.
     let start = start[0].wait().ok().flatten();
@@ -47,7 +56,7 @@ pub fn open_from(far: Far) -> Result<Option<Observation>> {
     let path = far.name().to_owned();
     let open = || {
         let size = far.store().size()?;
-        File::new(Place::Far(Arc::new(FarFile { far, size })), None, Options::default())
+        File::new(Place::Far(Arc::new(FarFile { far, size })), None, how(options))
     };
     let file = open().map_err(|error| error.at(path.display()))?;
     read(&path, &file, None).map(Some)

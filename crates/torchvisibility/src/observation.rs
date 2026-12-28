@@ -13,6 +13,14 @@ use crate::error::{argument, damaged, unsupported};
 use crate::motion::Motion;
 use crate::{ms2, ms4, uvfits, uvh5};
 
+/// How to open an observation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Also open a file in UVH5 that another program has open to write, or that it has never closed. What this program
+    /// has not written yet is missing in it. The other formats say nothing about this.
+    pub while_written: bool,
+}
+
 /// A file with visibilities, or a folder of files.
 pub struct Observation {
     pub path: PathBuf,
@@ -223,6 +231,10 @@ pub(crate) fn filled(outputs: &[(Quantity, &mut [u8])]) -> Option<Vec<u64>> {
 impl Observation {
     /// Open a file or folder in any format that this library knows.
     pub fn open(path: impl AsRef<Path>) -> Result<Observation> {
+        Self::open_with(path, Options::default())
+    }
+
+    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Observation> {
         let path = path.as_ref();
         if path.join("table.dat").exists() {
             return ms2::open(path);
@@ -240,21 +252,21 @@ impl Observation {
             return uvfits::open(path);
         }
         if start.starts_with(uvh5::START) {
-            return uvh5::open(path);
+            return uvh5::open(path, options);
         }
         Err(unknown(path))
     }
 
     /// Open what is not on a disk of this machine: a Measurement Set v4, or a file in UVH5. It has to stay as it is for as
     /// long as it is open. `name` says where it is.
-    pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Observation> {
+    pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>, options: Options) -> Result<Observation> {
         let name = name.into();
         let group = Far::open(store.clone(), &name).and_then(|far| Group::of(&far));
         if let Ok(Some(group)) = &group {
             return ms4::open(group);
         }
         // Some servers say that nobody may read what is not there, so an error can also mean that this is one file.
-        let file = uvh5::open_from(Far::new(store, &name))?;
+        let file = uvh5::open_from(Far::new(store, &name), options)?;
         match (file, group) {
             (Some(observation), _) => Ok(observation),
             (None, Err(error)) => Err(error),
