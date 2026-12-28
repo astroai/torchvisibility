@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "bolide-map",
  "libc",
@@ -16,7 +16,7 @@ dependencies = [
 [[package]]
 name = "bolide-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "bolide-far"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "bolide-base",
  "pyo3",
@@ -39,7 +39,7 @@ dependencies = [
 [[package]]
 name = "bolide-gather"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "bolide-base",
  "smallvec",
@@ -48,7 +48,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "libc",
 ]
@@ -56,7 +56,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=9a905bcbe709cad2388751d7547a922628622724#9a905bcbe709cad2388751d7547a922628622724"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -422,7 +422,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchfits"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=d0aae7f5c60ee056a8f7380998bf41726d3c3e32#d0aae7f5c60ee056a8f7380998bf41726d3c3e32"
+source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -433,7 +433,7 @@ dependencies = [
 [[package]]
 name = "torchfits-compat"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=d0aae7f5c60ee056a8f7380998bf41726d3c3e32#d0aae7f5c60ee056a8f7380998bf41726d3c3e32"
+source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -443,7 +443,7 @@ dependencies = [
 [[package]]
 name = "torchfits-tiles"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=d0aae7f5c60ee056a8f7380998bf41726d3c3e32#d0aae7f5c60ee056a8f7380998bf41726d3c3e32"
+source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=137fcd235454f1037f1e911d995884d83fb8fef7#137fcd235454f1037f1e911d995884d83fb8fef7"
+source = "git+https://github.com/astroai/torchhdf5?rev=de0944407df13d328532bd031a3a34de7844a40c#de0944407df13d328532bd031a3a34de7844a40c"
 dependencies = [
  "bolide-base",
  "bolide-codecs",
