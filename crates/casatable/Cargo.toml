@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 bolide-base.workspace = true
-gather.workspace = true
+bolide-gather.workspace = true
 smallvec.workspace = true
 
 [lints]

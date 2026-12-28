@@ -10,13 +10,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
-use std::slice;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Error, Result, pool, steady};
+use bolide_far::{FarFile, Store};
 use casatable::{Rows, Span};
 use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Remote, Request, Source, Values, whole};
-use zarray::far::{Far, Part as Bytes};
 
 use crate::convert::convert;
 use crate::error::{damaged, unsupported};
@@ -58,45 +57,34 @@ fn how(options: Options) -> torchhdf5::Options {
 }
 
 /// Open what a store has, if that is a file in HDF5.
-pub fn open_from(far: Far, options: Options) -> Result<Option<Observation>> {
-    let start = far.ask(&[far.wanted(far.name(), Bytes::Between(0, START.len() as u64))])?;
-    // Shorter files are something else.
-    let start = start[0].wait().ok().flatten();
-    if start.is_none_or(|start| start.get() != START) {
+pub fn open_from(store: Arc<dyn Store>, name: &Path, options: Options) -> Result<Option<Observation>> {
+    // Whoever cannot read this has something else, or nothing.
+    let mut start = [0; START.len()];
+    let file = FarFile::open(store).and_then(|file| file.read_at(&mut start, 0).map(|()| file));
+    let Ok(file) = file else { return Ok(None) };
+    if start != START {
         return Ok(None);
     }
-    let path = far.name().to_owned();
-    let open = || {
-        let size = far.store().size()?;
-        File::new(Place::Far(Arc::new(FarFile { far, size })), None, how(options))
-    };
-    let file = open().map_err(|error| error.at(path.display()))?;
-    read(&path, &file, None).map(Some)
+    let file = File::new(Place::Far(Arc::new(Afar(file))), None, how(options));
+    read(name, &file.map_err(|error| error.at(name.display()))?, None).map(Some)
 }
 
-/// One file on a server.
-struct FarFile {
-    far: Far,
-    size: u64,
-}
+/// A file on a server, for torchhdf5.
+struct Afar(FarFile);
 
-impl Source for FarFile {
+impl Source for Afar {
     fn size(&self) -> u64 {
-        self.size
+        self.0.size()
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        let bytes = self.read_many(slice::from_ref(&(at..at + out.len() as u64)))?;
-        out.copy_from_slice(&bytes[0]);
-        Ok(())
+        self.0.read_at(out, at)
     }
 }
 
-impl Remote for FarFile {
+impl Remote for Afar {
     fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
-        let part = |range: &Range<u64>| self.far.wanted(self.far.name(), Bytes::Between(range.start, range.end));
-        let asked = self.far.ask(&ranges.iter().map(part).collect::<Vec<_>>())?;
-        let bytes = asked.iter().map(|asked| match asked.wait()? {
+        let bytes = self.0.ask(ranges)?.into_iter().map(|asked| match asked.wait()? {
             Some(bytes) => Ok(bytes.get().to_vec()),
             None => Err(Error::Missing("the file is not there any more".into())),
         });

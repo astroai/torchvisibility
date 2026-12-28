@@ -8,12 +8,13 @@ use std::sync::Arc;
 use bolide_base::slow::{Timed, is_slow};
 use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source};
-use gather::Disk;
+use bolide_far::{Asked, Store};
+use bolide_gather::Disk;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::error::{damaged, unsupported};
-use crate::far::{Asked, Far, Store};
+use crate::far::Files;
 use crate::{Array, Map};
 
 /// The largest file with a description. Real ones have some kilobytes.
@@ -25,7 +26,7 @@ pub struct Group {
     path: PathBuf,
     attributes: Map,
     /// The store that has it, if it is not on a disk.
-    far: Option<Arc<Far>>,
+    far: Option<Arc<Files>>,
 }
 
 impl Group {
@@ -35,22 +36,23 @@ impl Group {
 
     /// Open a group that is not on a disk of this machine.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Group> {
-        let far = Far::open(store, name)?;
+        let far = Files::open(store, name)?;
         Group::expect(far.name(), Some(&far))
     }
 
-    /// The group that is all of a store, if it is one.
-    pub fn of(far: &Arc<Far>) -> Result<Option<Group>> {
-        Group::find(far.name(), Some(far))
+    /// The same, or nothing if the store has something else.
+    pub fn find_from(store: Arc<dyn Store>, name: impl Into<PathBuf>) -> Result<Option<Group>> {
+        let far = Files::open(store, name)?;
+        Group::find(far.name(), Some(&far))
     }
 
-    fn expect(path: &Path, far: Option<&Arc<Far>>) -> Result<Group> {
+    fn expect(path: &Path, far: Option<&Arc<Files>>) -> Result<Group> {
         let group = Group::find(path, far)?;
         group.ok_or_else(|| Error::Missing(format!("{}: this is no group of Zarr", path.display())))
     }
 
     /// The group at a path, if there is one.
-    fn find(path: &Path, far: Option<&Arc<Far>>) -> Result<Option<Group>> {
+    fn find(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Group>> {
         let read = |name| read(&path.join(name), far);
         let attributes = match read("zarr.json")? {
             Some(bytes) => {
@@ -87,9 +89,9 @@ impl Group {
         &self.attributes
     }
 
-    /// The store that has it, if it is not on a disk.
-    pub fn far(&self) -> Option<&Arc<Far>> {
-        self.far.as_ref()
+    /// Whether a server has it, and not a disk.
+    pub fn is_far(&self) -> bool {
+        self.far.is_some()
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -105,16 +107,16 @@ impl Group {
 
     /// A group in this one, or nothing if there is something else by this name.
     pub fn find_group(&self, name: &str) -> Result<Option<Group>> {
-        Group::find(&self.inside(name)?, self.far())
+        Group::find(&self.inside(name)?, self.far.as_ref())
     }
 
     pub fn group(&self, name: &str) -> Result<Group> {
-        Group::expect(&self.inside(name)?, self.far())
+        Group::expect(&self.inside(name)?, self.far.as_ref())
     }
 
     pub fn array(&self, name: &str) -> Result<Array> {
         let path = self.inside(name)?;
-        let json = |name| json(&path.join(name), self.far());
+        let json = |name| json(&path.join(name), self.far.as_ref());
         let open = || match json("zarr.json")? {
             Some(about) => {
                 check_version(&path, about.get("zarr_format"))?;
@@ -127,7 +129,7 @@ impl Group {
             }
         };
         let array = open().map_err(|error| error.at(path.display()))?;
-        Ok(array.in_store(self.far()))
+        Ok(array.in_store(self.far.as_ref()))
     }
 
     /// Ask for the description of something in this group: the server, or the system if reads are slow at the moment. What
@@ -191,21 +193,21 @@ fn check_version(path: &Path, version: Option<&Value>) -> Result<()> {
 }
 
 /// A description, if there is such a file.
-fn json(path: &Path, far: Option<&Arc<Far>>) -> Result<Option<Value>> {
+fn json(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Value>> {
     let value = read(path, far)?.map(|bytes| serde_json::from_slice(&bytes));
     value
         .transpose()
         .map_err(|error| damaged!("{}: {error}", path.display()))
 }
 
-fn is_there(path: &Path, far: Option<&Arc<Far>>) -> Result<bool> {
+fn is_there(path: &Path, far: Option<&Arc<Files>>) -> Result<bool> {
     match far {
         Some(far) => Ok(far.description(path)?.is_some()),
         None => Ok(path.is_file()),
     }
 }
 
-fn read(path: &Path, far: Option<&Arc<Far>>) -> Result<Option<Vec<u8>>> {
+fn read(path: &Path, far: Option<&Arc<Files>>) -> Result<Option<Vec<u8>>> {
     if let Some(far) = far {
         return far.description(path);
     }

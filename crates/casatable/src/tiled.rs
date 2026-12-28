@@ -4,10 +4,12 @@
 //! whole, for one column after the other. Note 260 of casacore leaves this format out. What is known here comes from
 //! the files and from what casacore does with them, and docs/tiled.md has it in words.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use bolide_base::Result;
-use gather::{Block, Encoding, Gather, Goal, Origin};
+use bolide_base::lock::Lock;
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin};
 use smallvec::{SmallVec, smallvec};
 
 use crate::aips::AipsIo;
@@ -58,7 +60,7 @@ pub(crate) struct Tiled {
     ndim: usize,
     cubes: Vec<Cube>,
     places: Places,
-    files: Mutex<Vec<Option<Arc<dyn Origin>>>>,
+    files: Lock<HashMap<usize, Arc<dyn Origin>>>,
 }
 
 impl Tiled {
@@ -175,7 +177,6 @@ impl Tiled {
                 cube.file = None;
             }
         }
-        let files = Mutex::new(vec![None; files.len()]);
         Ok(Tiled {
             context,
             rows,
@@ -184,17 +185,17 @@ impl Tiled {
             ndim,
             cubes,
             places,
-            files,
+            files: Lock::default(),
         })
     }
 
     fn file(&self, number: usize) -> Result<Arc<dyn Origin>> {
-        let mut files = self.files.lock().unwrap();
-        if let Some(file) = &files[number] {
+        let mut files = self.files.lock();
+        if let Some(file) = files.get(&number) {
             return Ok(file.clone());
         }
         let file = self.context.open(&format!("_TSM{number}"))?;
-        files[number] = Some(file.clone());
+        files.insert(number, file.clone());
         Ok(file)
     }
 

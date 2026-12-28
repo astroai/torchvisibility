@@ -12,7 +12,7 @@ use crate::Map;
 use crate::chunk::{Chunk, Opened, Shards};
 use crate::codec::{Codecs, Desk, Room};
 use crate::error::{damaged, unsupported};
-use crate::far::Far;
+use crate::far::Files;
 use crate::kept::Kept;
 use crate::kind::Kind;
 use crate::read::Span;
@@ -41,7 +41,7 @@ pub struct Array {
     pub(crate) fill: Vec<u8>,
     pub(crate) kept: Arc<Kept>,
     /// The store that has it, if it is not on a disk.
-    pub(crate) far: Option<Arc<Far>>,
+    pub(crate) far: Option<Arc<Files>>,
 }
 
 impl Array {
@@ -173,7 +173,7 @@ impl Array {
         Ok(self)
     }
 
-    pub(crate) fn in_store(self, far: Option<&Arc<Far>>) -> Array {
+    pub(crate) fn in_store(self, far: Option<&Arc<Files>>) -> Array {
         Array {
             far: far.cloned(),
             ..self

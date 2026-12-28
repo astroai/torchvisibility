@@ -1,9 +1,10 @@
 //! What a table needs from a storage manager, the part of casacore that decides how columns are written.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use bolide_base::lock::Lock;
 use bolide_base::{Error, Result};
-use gather::{Encoding, Goal, Origin};
+use bolide_gather::{Encoding, Goal, Origin};
 
 use crate::cells::{Rows, Section};
 use crate::error::{argument, unsupported};
@@ -71,17 +72,17 @@ pub(crate) fn other_shape(row: u64, found: &[usize], wanted: &[usize]) -> Error 
 }
 
 /// Something that is made when it is first needed. A failure is not kept, so that the next one who asks tries again.
-pub(crate) struct Lazy<T>(Mutex<Option<Arc<T>>>);
+pub(crate) struct Lazy<T>(Lock<Option<Arc<T>>>);
 
 impl<T> Default for Lazy<T> {
     fn default() -> Self {
-        Lazy(Mutex::new(None))
+        Lazy(Lock::default())
     }
 }
 
 impl<T> Lazy<T> {
     pub fn get(&self, make: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
-        let mut value = self.0.lock().unwrap();
+        let mut value = self.0.lock();
         if let Some(value) = &*value {
             return Ok(value.clone());
         }
@@ -90,6 +91,6 @@ impl<T> Lazy<T> {
 
     /// The next one who asks makes it again.
     pub fn forget(&self) {
-        *self.0.lock().unwrap() = None;
+        *self.0.lock() = None;
     }
 }

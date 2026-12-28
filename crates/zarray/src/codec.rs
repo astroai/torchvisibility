@@ -5,9 +5,9 @@ use std::ops::Range;
 
 use bolide_base::direct::Direct;
 use bolide_base::{Result, pool};
-use gather::{Block, Encoding, each_part, in_order, scatter};
+use bolide_codecs::{Buffer, Decoder, lz4, unshuffle};
+use bolide_gather::{Block, Encoding, each_part, in_order, scatter};
 use serde_json::Value;
-use torchhdf5_codecs::{Buffer, Decoder, lz4, unshuffle};
 
 use crate::chunk::Chunk;
 use crate::error::{damaged, unsupported};

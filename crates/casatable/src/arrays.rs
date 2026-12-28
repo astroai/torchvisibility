@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bolide_base::Result;
 use bolide_base::file::check;
-use gather::{Block, Encoding, Gather, Goal, Origin, swap};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, swap};
 
 use crate::cells::{Section, volume};
 use crate::description::shape;

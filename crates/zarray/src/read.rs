@@ -10,13 +10,13 @@ use std::sync::Arc;
 use bolide_base::slow::{WINDOW, is_slow, may_be_very_slow, wait_for_all};
 use bolide_base::steady::steady_by;
 use bolide_base::{DType, Element, Result, Version, pool};
-use gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
+use bolide_far::Asked;
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, meanwhile, past_the_cache};
 
 use crate::ahead::{self, Ahead};
 use crate::chunk::{Chunk, FAR, Opened};
 use crate::codec::{Codec, Desk, Layout, MOST_KEPT, PART, Room, fetch};
 use crate::error::{argument, damaged, unsupported};
-use crate::far::Asked;
 use crate::kept::Found;
 use crate::part::{self, Cursor, Part, Run, Source, Target, Values, Wanted};
 use crate::{Array, Kind};

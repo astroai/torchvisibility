@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use bolide_base::Result;
-use gather::Block;
+use bolide_gather::Block;
 
 use crate::error::{argument, damaged};
 

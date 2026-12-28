@@ -1,12 +1,13 @@
 //! The files of a table.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use bolide_base::lock::Once;
 use bolide_base::steady::steady;
 use bolide_base::{Error, Result, Version};
-use gather::{Disk, Origin};
+use bolide_gather::{Disk, Origin};
 
 /// The files of one table, and the way to other tables.
 pub trait Folder: Send + Sync {
@@ -34,7 +35,7 @@ pub trait Folder: Send + Sync {
 pub struct Directory {
     path: PathBuf,
     /// Which folder it was when the first file was opened.
-    first: OnceLock<Identity>,
+    first: Once<Identity>,
 }
 
 /// The numbers of a folder, which its path leads to, and when somebody made it. Not every system knows that.
@@ -54,7 +55,7 @@ impl Directory {
     pub fn new(path: impl Into<PathBuf>) -> Directory {
         Directory {
             path: path.into(),
-            first: OnceLock::new(),
+            first: Once::new(),
         }
     }
 

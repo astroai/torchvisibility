@@ -15,8 +15,8 @@ use std::slice;
 use std::sync::Arc;
 
 use bolide_base::{DType, Result, pool, slow};
-use gather::{meanwhile, repeat};
-use zarray::far::Asked;
+use bolide_far::Asked;
+use bolide_gather::{meanwhile, repeat};
 use zarray::{Array, Group, Map, Span, Value};
 
 use crate::convert::{convert, span};
@@ -50,7 +50,7 @@ const CENTERS: [&str; 2] = ["FIELD_PHASE_CENTER_DIRECTION", "FIELD_REFERENCE_CEN
 pub fn open(group: &Group) -> Result<Observation> {
     let path = group.path();
     // Every partition has some dozens of small files to read.
-    let is_far = group.far().is_some() || slow::may_be_very_slow();
+    let is_far = group.is_far() || slow::may_be_very_slow();
     let partitions = if is_partition(group) {
         let _asked = is_far.then(|| ask(slice::from_ref(group)));
         vec![Partition::open(group)?]
@@ -68,7 +68,7 @@ pub fn open(group: &Group) -> Result<Observation> {
             }
             threads => pool::map_each(names.iter().collect(), threads, open),
         };
-        let found = if group.far().is_some() {
+        let found = if group.is_far() {
             let _asked = ask_all(group, &names);
             open_all()?
         } else if is_far {

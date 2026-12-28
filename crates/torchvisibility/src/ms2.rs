@@ -640,7 +640,7 @@ fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) ->
     let parts = from.chunks(ROWS * size).zip(out.chunks_mut(ROWS * size * n)).collect();
     pool::run_each(parts, threads, |(from, out): (&[u8], &mut [u8])| {
         if !is_past {
-            gather::repeat(from, size, n, out);
+            bolide_gather::repeat(from, size, n, out);
             return Ok(());
         }
         // A part that fits into the first caches goes to memory past the others.
@@ -648,7 +648,7 @@ fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) ->
         let mut block = vec![0; rows * size * n];
         for (from, out) in from.chunks(rows * size).zip(out.chunks_mut(rows * size * n)) {
             let block = &mut block[..out.len()];
-            gather::repeat(from, size, n, block);
+            bolide_gather::repeat(from, size, n, block);
             stores::copy(block, out);
         }
         Ok(())

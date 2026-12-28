@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::Result;
+use bolide_far::{Asked, Part, Wanted};
 
 use crate::Array;
 use crate::chunk::{Chunk, Opened};
-use crate::far::{Asked, Far, Part, Wanted};
+use crate::far::Files;
 
 /// Chunks of so many bytes are on their way at the same time, as far as those are known.
 const BYTES: usize = 256 << 20;
@@ -49,7 +50,7 @@ impl Ahead {
     }
 
     /// The answer for a chunk, if it is one of these.
-    fn take(&self, array: &Array, far: &Far, number: usize, opened: &Opened) -> Result<Option<Option<Asked>>> {
+    fn take(&self, array: &Array, far: &Files, number: usize, opened: &Opened) -> Result<Option<Option<Asked>>> {
         let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
         let more = |chunks: &mut Chunks| {
             let count = self.window.saturating_sub(chunks.asked.len()).max(1);
@@ -73,7 +74,7 @@ impl Ahead {
 
 impl Array {
     /// Ask a server for chunks. There is no answer for those that nobody wrote, as far as that is known.
-    pub(crate) fn ask_for(&self, far: &Far, places: &[Vec<usize>], opened: &Opened) -> Result<Vec<Option<Asked>>> {
+    pub(crate) fn ask_for(&self, far: &Files, places: &[Vec<usize>], opened: &Opened) -> Result<Vec<Option<Asked>>> {
         self.find_shards(far, places, opened)?;
         let wanted = places.iter().map(|place| self.wanted(far, place, opened));
         let wanted: Vec<_> = wanted.collect::<Result<_>>()?;
@@ -87,7 +88,7 @@ impl Array {
     }
 
     /// Get the tables of the shards with these chunks.
-    pub(crate) fn find_shards(&self, far: &Far, places: &[Vec<usize>], opened: &Opened) -> Result<()> {
+    pub(crate) fn find_shards(&self, far: &Files, places: &[Vec<usize>], opened: &Opened) -> Result<()> {
         let Some(shards) = &self.shards else { return Ok(()) };
         let (mut missing, mut seen) = (Vec::new(), HashSet::new());
         for place in places {
@@ -117,7 +118,7 @@ impl Array {
     }
 
     /// What to ask for to get a chunk, if somebody wrote it. Its shard is known.
-    fn wanted(&self, far: &Far, place: &[usize], opened: &Opened) -> Result<Option<Wanted>> {
+    fn wanted(&self, far: &Files, place: &[usize], opened: &Opened) -> Result<Option<Wanted>> {
         let path = self.path_of(place);
         let Some(shards) = &self.shards else {
             return Ok(Some(far.wanted(&path, Part::Whole(self.most_bytes() as u64))));
@@ -133,7 +134,7 @@ impl Array {
     }
 
     /// A chunk from a server, if somebody wrote it. The read that wants it may have asked for it already.
-    pub(crate) fn chunk_from_afar(&self, far: &Far, place: &[usize], opened: &Opened) -> Result<Option<Chunk>> {
+    pub(crate) fn chunk_from_afar(&self, far: &Files, place: &[usize], opened: &Opened) -> Result<Option<Chunk>> {
         let (number, path) = (self.number(place), self.path_of(place));
         if let Some(bytes) = self.kept.packed(number) {
             return Ok(Some(Chunk::from_afar(bytes, path)));

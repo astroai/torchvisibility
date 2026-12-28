@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use bolide_base::Version;
 use bolide_base::memory::Buffer;
 use bolide_base::recent::Recent;
+use bolide_far::Piece;
 
 use crate::chunk::Chunk;
-use crate::far::Piece;
 use crate::part::{self, Run};
 
 /// So many bytes can stay before the first of them have to be of use.

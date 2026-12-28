@@ -11,12 +11,13 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 # `register()`, which adds everything to a module of Python, and the module `torchvisibility._core` itself.
-python = ["dep:pyo3", "bolide-base/python"]
+python = ["dep:pyo3", "bolide-base/python", "bolide-far/python"]
 
 [dependencies]
 bolide-base.workspace = true
+bolide-far.workspace = true
+bolide-gather.workspace = true
 casatable.workspace = true
-gather.workspace = true
 torchhdf5.workspace = true
 zarray.workspace = true
 pyo3 = { workspace = true, optional = true }

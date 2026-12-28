@@ -2,7 +2,7 @@
 //!
 //! An array is written in chunks, and each of them is compressed on its own, in a file of its own or in one with others.
 //! A thread reads and decodes one chunk at a time. If the result takes a chunk as it is, it is decoded there and never
-//! copied. The files can also be on a server, for whoever brings a [`far::Store`].
+//! copied. The files can also be on a server, for whoever brings a [`Store`](bolide_far::Store).
 //!
 //! ```no_run
 //! use zarray::{Group, Span};
@@ -19,7 +19,7 @@ mod array;
 mod chunk;
 mod codec;
 mod error;
-pub mod far;
+mod far;
 mod group;
 mod kept;
 mod kind;

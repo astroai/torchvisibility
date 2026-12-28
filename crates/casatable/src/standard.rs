@@ -2,10 +2,11 @@
 //! strings are in buckets of their own, and other arrays in another file.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bolide_base::Result;
-use gather::{Encoding, Gather, Goal, Origin};
+use bolide_base::lock::Lock;
+use bolide_gather::{Encoding, Gather, Goal, Origin};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -45,7 +46,7 @@ pub(crate) struct Standard {
     columns: Vec<Column>,
     arrays: Lazy<ArrayFile>,
     /// Buckets with strings that were read lately.
-    strings: Mutex<HashMap<usize, Vec<u8>>>,
+    strings: Lock<HashMap<usize, Vec<u8>>>,
 }
 
 impl Standard {
@@ -130,7 +131,7 @@ impl Standard {
             sets: all,
             columns: described,
             arrays,
-            strings: Mutex::default(),
+            strings: Lock::default(),
         })
     }
 
@@ -229,7 +230,7 @@ impl Standard {
 
     /// Bytes from buckets with strings. They go on in the next bucket when one is full.
     fn heap(&self, place: &[u8; 12]) -> Result<Vec<u8>> {
-        let mut buckets = self.strings.lock().unwrap();
+        let mut buckets = self.strings.lock();
         let mut bucket = self.number(place, 0)?;
         let mut offset = self.number(place, 1)?;
         let mut left = self.number(place, 2)?;

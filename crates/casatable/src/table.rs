@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use bolide_base::{Array, DType, Element, Error, Result, pool, slow, steady, stores};
-use gather::{Goal, past_the_cache};
+use bolide_gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
@@ -488,7 +488,7 @@ impl Column {
                 self.read_part(&rows.part(row..row + 1), &section.part(part), Goal::Read(out))
             });
         }
-        gather::each_part(
+        bolide_gather::each_part(
             out.chunks_mut(step * row_bytes).enumerate().collect(),
             step * row_bytes,
             threads,

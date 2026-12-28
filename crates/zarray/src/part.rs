@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use bolide_base::steady::print;
 use bolide_base::{Result, Version, memory, pool};
-use torchhdf5_codecs::Buffer;
+use bolide_codecs::Buffer;
 
 use crate::chunk::Chunk;
 use crate::codec::Blocks;

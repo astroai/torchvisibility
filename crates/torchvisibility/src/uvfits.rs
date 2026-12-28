@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use bolide_base::direct::{LEAST, Loaded};
 use bolide_base::{DType, Error, Result, Source, Version, steady};
+use bolide_gather::{Disk, Kept, Origin};
 use casatable::Rows;
-use gather::{Disk, Kept, Origin};
 
 use crate::error::{damaged, unsupported};
 use crate::fits::{Hdu, Table};
@@ -543,7 +543,7 @@ impl Band {
                 reads.flat_map(|bytes| groups.reads(&rows, bytes.clone())).collect()
             });
             let ranges: Vec<Vec<_>> = ranges.collect();
-            if let Some(way) = file.way(&gather::in_order(ranges.concat())) {
+            if let Some(way) = file.way(&bolide_gather::in_order(ranges.concat())) {
                 let jobs = parts.into_iter().zip(ranges).collect();
                 let read = way.read_each(jobs, threads, |(part, mut outs), loaded| {
                     self.read_part(file, &rows.part(part), &places, &mut outs, &loaded)
@@ -552,7 +552,7 @@ impl Band {
                 return read;
             }
         }
-        gather::each_part(
+        bolide_gather::each_part(
             parts,
             step * groups.size,
             threads,

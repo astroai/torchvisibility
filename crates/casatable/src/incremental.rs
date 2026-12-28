@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bolide_base::Result;
 use bolide_base::slow::is_slow;
-use gather::{Goal, Origin, scatter};
+use bolide_gather::{Goal, Origin, scatter};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -245,7 +245,7 @@ impl StorageManager for Incremental {
         let repeat = |out: &mut [u8], rows: Range<usize>| {
             let (first, others) = out[rows.start * bytes..rows.end * bytes].split_at_mut(bytes);
             if !others.is_empty() {
-                gather::repeat(first, bytes, rows.len() - 1, others);
+                bolide_gather::repeat(first, bytes, rows.len() - 1, others);
             }
         };
         if self.is_indirect(column) {

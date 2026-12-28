@@ -12,14 +12,14 @@ use bolide_base::lock::Lock;
 use bolide_base::recent::Recent;
 use bolide_base::steady::{print, steady_by};
 use bolide_base::{Error, Result, Source, Version};
-use gather::{Disk, Origin};
+use bolide_far::{Part, Piece};
+use bolide_gather::{Disk, Origin};
 use serde_json::Value;
 
 use crate::ahead::Ahead;
 use crate::array::list;
 use crate::codec::{Codec, Codecs};
 use crate::error::{damaged, unsupported};
-use crate::far::{Part, Piece};
 
 /// One read keeps at most so many shards open.
 const MOST_OPEN: usize = 64;

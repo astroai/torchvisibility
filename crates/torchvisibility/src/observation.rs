@@ -1,12 +1,13 @@
 //! What all formats have in common.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use bolide_base::lock::Once;
 use bolide_base::{Array, DType, File, Result, Source, steady};
+use bolide_far::Store;
 use casatable::{Rows, Span};
 use zarray::Group;
-use zarray::far::{Far, Store};
 
 use crate::convert::convert;
 use crate::error::{argument, damaged, unsupported};
@@ -39,14 +40,14 @@ pub struct Observation {
 
 /// Something that some formats read from a file only when it is needed. Then it stays.
 pub struct Later<T> {
-    known: OnceLock<T>,
+    known: Once<T>,
     read: Option<Box<dyn Fn() -> Result<T> + Send + Sync>>,
 }
 
 impl<T> Later<T> {
     pub(crate) fn new(read: impl Fn() -> Result<T> + Send + Sync + 'static) -> Later<T> {
         Later {
-            known: OnceLock::new(),
+            known: Once::new(),
             read: Some(Box::new(read)),
         }
     }
@@ -66,7 +67,7 @@ impl<T> Later<T> {
 impl<T> From<T> for Later<T> {
     fn from(value: T) -> Later<T> {
         Later {
-            known: OnceLock::from(value),
+            known: Once::from(value),
             read: None,
         }
     }
@@ -261,12 +262,12 @@ impl Observation {
     /// long as it is open. `name` says where it is.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>, options: Options) -> Result<Observation> {
         let name = name.into();
-        let group = Far::open(store.clone(), &name).and_then(|far| Group::of(&far));
+        let group = Group::find_from(store.clone(), &name);
         if let Ok(Some(group)) = &group {
             return ms4::open(group);
         }
         // Some servers say that nobody may read what is not there, so an error can also mean that this is one file.
-        let file = uvh5::open_from(Far::new(store, &name), options)?;
+        let file = uvh5::open_from(store, &name, options)?;
         match (file, group) {
             (Some(observation), _) => Ok(observation),
             (None, Err(error)) => Err(error),

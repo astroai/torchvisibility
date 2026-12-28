@@ -5,7 +5,6 @@ version = 4
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "bolide-map",
  "libc",
@@ -14,9 +13,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-codecs"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "bzip2",
+ "libdeflater",
+ "lz4_flex",
+ "snap",
+ "zstd-safe",
+]
+
+[[package]]
+name = "bolide-far"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "pyo3",
+]
+
+[[package]]
+name = "bolide-gather"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "smallvec",
+]
+
+[[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "libc",
 ]
@@ -24,7 +51,6 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=fba3b54ef0a996be113517ee8d3162add7065675#fba3b54ef0a996be113517ee8d3162add7065675"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -44,7 +70,7 @@ name = "casatable"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
- "gather",
+ "bolide-gather",
  "smallvec",
 ]
 
@@ -101,14 +127,6 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
-name = "gather"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "smallvec",
-]
 
 [[package]]
 name = "getrandom"
@@ -398,7 +416,6 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66#fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -409,7 +426,6 @@ dependencies = [
 [[package]]
 name = "torchhdf5-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66#fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -425,8 +441,9 @@ name = "torchvisibility"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "bolide-far",
+ "bolide-gather",
  "casatable",
- "gather",
  "pyo3",
  "torchhdf5",
  "zarray",
@@ -458,11 +475,12 @@ name = "zarray"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "bolide-codecs",
+ "bolide-far",
+ "bolide-gather",
  "crc32c",
- "gather",
  "serde",
  "serde_json",
- "torchhdf5-codecs",
 ]
 
 [[package]]

@@ -1,6 +1,10 @@
 """`Table` and `Column` have to agree with casacore on real tables, and on tables of every layout that it can write."""
 
 import itertools
+import os
+import signal
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -351,6 +355,34 @@ def test_few_rows_with_large_cells(tmp_path):
         for rows, section in [(slice(None), ()), (1, (slice(7, None, 3),)), ([1, 0, 1], (slice(None), slice(1, 3)))]:
             expected = value[rows][(slice(None),) * (rows != 1) + section]
             np.testing.assert_array_equal(ours[name].read(rows, section, threads=4, library="numpy"), expected)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_fork_while_another_thread_reads_for_the_first_time(tmp_path):
+    """The child has no such thread, and must not wait for it. A `DataLoader` forks whatever others do."""
+    rows = 400_000
+    columns = [describe("A", "int", (), "IncrementalStMan"), describe("B", "int", (), "StandardStMan")]
+    with make(tmp_path / "t", columns, rows) as table:
+        for name in "AB":
+            table.putcol(name, np.arange(rows))
+
+    def read(table):
+        return [table[name][5:9].tolist() for name in "AB"]
+
+    # What Python imports for the first tensor has locks of its own.
+    assert read(tv.Table(tmp_path / "t")) == [[5, 6, 7, 8]] * 2
+    for i in range(20):
+        table = tv.Table(tmp_path / "t")
+        thread = threading.Thread(target=read, args=(table,))
+        thread.start()
+        time.sleep(i * 2e-5)
+        child = os.fork()
+        if child == 0:
+            signal.alarm(10)
+            os._exit(read(table) != [[5, 6, 7, 8]] * 2)
+        assert os.waitpid(child, 0)[1] == 0
+        thread.join()
 
 
 def test_what_a_table_says_about_itself(selected):
