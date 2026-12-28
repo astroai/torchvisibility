@@ -13,9 +13,10 @@ use bolide_base::direct::{LEAST, Loaded};
 use bolide_base::{DType, Error, Result, Source, Version, steady};
 use bolide_gather::{Disk, Kept, Origin};
 use casatable::Rows;
+use torchfits::{Fits, Hdu, about};
 
 use crate::error::{damaged, unsupported};
-use crate::fits::{Hdu, Table};
+use crate::fits::{Table, count, number, text};
 use crate::observation::{
     Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame,
 };
@@ -31,39 +32,57 @@ const LONGEST: usize = 1 << 19;
 const GAP: usize = 1 << 14;
 /// So many bytes of the file are the work of one thread at a time.
 const PART: usize = 1 << 21;
+/// The name of a keyword such as PTYPE1 has room for no higher number.
+const MOST_PARAMETERS: usize = 999;
+/// What we need of each table.
+const ANTENNAS: [&str; 4] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER"];
+const FREQUENCIES: [&str; 4] = ["FRQSEL", "IF FREQ", "CH WIDTH", "SIDEBAND"];
+const SOURCES: [&str; 5] = ["ID. NO.", "SOURCE", "RAEPO", "DECEPO", "EPOCH"];
 
 pub fn open(path: &Path) -> Result<Observation> {
-    let once = || read(path, Disk::open(path)?).map_err(|error| error.at(path.display()));
+    let once = || {
+        // TODO: torchfits takes text only.
+        let name = path
+            .to_str()
+            .ok_or_else(|| unsupported!("the name of this file is no text"))?;
+        let fits = Fits::open_path(name)?;
+        fits.make(|fits| read(path, fits))
+            .map_err(|error| error.at(path.display()))
+    };
     Ok(steady::steady_by(once, |(_, print)| *print)?.0)
 }
 
 /// Read everything but the visibilities, and make a number of it for [`steady`](steady::steady_by).
-fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
-    let mut hdus = Hdu::all(&file)?.into_iter();
-    let main = hdus.next().filter(|main| main.is_groups().unwrap_or(false));
-    let main = main.ok_or_else(|| unsupported!("this FITS file has no random groups, so it is no UVFITS"))?;
+fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
+    let main = fits.hdu(0, "")?;
+    if about::kind(&main) != "RANDOM_GROUPS" {
+        return Err(unsupported!("this FITS file has no random groups, so it is no UVFITS"));
+    }
+    // The visibilities are not read from the memory in which a packed file is.
+    let file = fits.file().filter(|_| !fits.is_packed());
+    let file = file.ok_or_else(|| unsupported!("this file is packed as a whole. Unpack it first"))?;
+    let groups = Groups::new(Disk::from(file.again()?), &main)?;
     let (mut antennas, mut frequencies, mut sources) = (Vec::new(), None, None);
-    for hdu in hdus {
-        match hdu.text("EXTNAME") {
-            Some("AIPS AN") => antennas.push(Table::read(&file, hdu)?),
-            Some("AIPS FQ") => frequencies = Some(Table::read(&file, hdu)?),
-            Some("AIPS SU") => sources = Some(Table::read(&file, hdu)?),
+    for i in 1..fits.count()? as i64 {
+        let hdu = fits.hdu(i, "")?;
+        match text(&hdu, "EXTNAME").as_deref() {
+            Some("AIPS AN") => antennas.push((Table::read(fits, i, &ANTENNAS)?, hdu)),
+            Some("AIPS FQ") => frequencies = Some(Table::read(fits, i, &FREQUENCIES)?),
+            Some("AIPS SU") => sources = Some(Table::read(fits, i, &SOURCES)?),
             _ => {}
         }
     }
-    let [table] = &*antennas else {
+    let [(table, header)] = &*antennas else {
         return Err(match antennas.len() {
             0 => damaged!("there is no table AIPS AN with the antennas"),
             n => unsupported!("there are {n} arrays of antennas in one file"),
         });
     };
-    let groups = Groups::new(file, &main)?;
-    let time_scale = table.header.text("TIMESYS").or(table.header.text("TIMSYS"));
+    let time_scale = text(header, "TIMESYS").or(text(header, "TIMSYS"));
     let numbers = table.expect("NOSTA", 1)?;
     let fields = fields(&main, sources.as_ref())?;
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
-    let tables = [Some(table), frequencies.as_ref(), sources.as_ref()];
-    let print = steady::print(&(groups.header, tables.map(|table| table.map(Table::bytes))));
+    let print = steady::print(&(groups.header, header, table, &frequencies, &sources));
     let common = Arc::new(Common {
         antennas: places(&numbers),
         sources: match &sources {
@@ -72,20 +91,16 @@ fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
         },
         fields: Arc::new(fields.into()),
         path: path.to_owned(),
-        frequency_frame: frequency_frame(main.text("SPECSYS").unwrap_or_default()),
+        frequency_frame: frequency_frame(&text(&main, "SPECSYS").unwrap_or_default()),
         groups,
     });
     let observation = Observation {
         path: path.to_owned(),
         format: "UVFITS",
-        telescope: main
-            .text("TELESCOP")
-            .or(table.header.text("ARRNAM"))
-            .unwrap_or_default()
-            .to_owned(),
+        telescope: text(&main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
         antennas: Antennas {
             names: table.texts("ANNAME")?,
-            positions: positions(table)?,
+            positions: positions(header, table)?,
             diameters: table
                 .numbers("DIAMETER")?
                 .filter(|(_, count)| *count == 1)
@@ -94,7 +109,7 @@ fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
         },
         fields: common.fields.clone(),
         scan_names: Vec::new(),
-        time_scale: match time_scale {
+        time_scale: match time_scale.as_deref() {
             Some("IAT" | "TAI") => "TAI",
             Some(scale) => scale,
             None => "UTC",
@@ -106,14 +121,14 @@ fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
 }
 
 /// Metres from the centre of the Earth.
-fn positions(table: &Table) -> Result<Vec<f64>> {
-    if table.header.text("XYZHAND") == Some("LEFT") {
+fn positions(header: &Hdu, table: &Table) -> Result<Vec<f64>> {
+    if text(header, "XYZHAND").as_deref() == Some("LEFT") {
         return Err(unsupported!("the positions of the antennas are left-handed"));
     }
     let positions = table.expect("STABXYZ", 3)?;
     let mut centre = [0.0; 3];
     for (value, name) in centre.iter_mut().zip(["ARRAYX", "ARRAYY", "ARRAYZ"]) {
-        *value = table.header.number(name)?.unwrap_or(0.0);
+        *value = number(header, name)?.unwrap_or(0.0);
     }
     let [x, y, z] = centre;
     if centre == [0.0; 3] {
@@ -126,9 +141,9 @@ fn positions(table: &Table) -> Result<Vec<f64>> {
 }
 
 fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
-    let name = main.text("RADESYS").or(main.text("RADECSYS"));
+    let name = text(main, "RADESYS").or(text(main, "RADECSYS"));
     // Without a name, the FITS standard goes by the year, and takes ICRS for files that do not say anything.
-    let frame = |epoch: Option<f64>| match (name, epoch) {
+    let frame = |epoch: Option<f64>| match (name.as_deref(), epoch) {
         (Some(name), epoch) => crate::observation::frame(name, epoch),
         (None, None) => "ICRS".to_owned(),
         (None, Some(..=0.0)) => String::new(),
@@ -147,14 +162,14 @@ fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
         return Ok(names.into_iter().enumerate().map(field).collect());
     }
     let angle = |name| {
-        let axis = (1..=main.count("NAXIS", None)?).find(|i| main.text(&format!("CTYPE{i}")) == Some(name));
+        let axis = (1..=main.axes.len()).find(|i| text(main, &format!("CTYPE{i}")).as_deref() == Some(name));
         let axis = axis.ok_or_else(|| damaged!("there is no axis {name}"))?;
-        Ok::<_, Error>(main.number(&format!("CRVAL{axis}"))?.unwrap_or(0.0).to_radians())
+        Ok::<_, Error>(number(main, &format!("CRVAL{axis}"))?.unwrap_or(0.0).to_radians())
     };
     Ok(vec![Field {
-        name: main.text("OBJECT").unwrap_or_default().to_owned(),
+        name: text(main, "OBJECT").unwrap_or_default(),
         direction: [angle("RA")?, angle("DEC")?],
-        frame: frame(main.number("EPOCH")?.or(main.number("EQUINOX")?)),
+        frame: frame(number(main, "EPOCH")?.or(number(main, "EQUINOX")?)),
         motion: None,
     }])
 }
@@ -295,29 +310,33 @@ struct Groups {
 
 impl Groups {
     fn new(file: Disk, main: &Hdu) -> Result<Groups> {
-        if main.number("BITPIX")? != Some(-32.0) {
+        if main.bitpix != -32 {
             return Err(unsupported!(
                 "the visibilities are not written as numbers of 32 bits with a decimal point"
             ));
         }
-        if main.number("BSCALE")?.is_some_and(|scale| scale != 1.0) || main.number("BZERO")?.unwrap_or(0.0) != 0.0 {
+        if number(main, "BSCALE")?.is_some_and(|scale| scale != 1.0) || number(main, "BZERO")?.unwrap_or(0.0) != 0.0 {
             return Err(unsupported!("the visibilities are scaled"));
         }
-        let mut parameters = Vec::new();
-        for i in 1..=main.count("PCOUNT", None)? {
-            let name = main.text(&format!("PTYPE{i}")).unwrap_or_default();
+        let (mut parameters, there) = (Vec::new(), count(main, "PCOUNT")?);
+        if there > MOST_PARAMETERS {
+            return Err(damaged!("a group cannot have {there} parameters"));
+        }
+        for i in 1..=there {
+            let name = text(main, &format!("PTYPE{i}")).unwrap_or_default();
             parameters.push(Parameter {
                 // Some writers mark a name that is there for the second time.
                 name: name.trim_start_matches('_').to_owned(),
-                scale: main.number(&format!("PSCAL{i}"))?.unwrap_or(1.0),
-                zero: main.number(&format!("PZERO{i}"))?.unwrap_or(0.0),
+                scale: number(main, &format!("PSCAL{i}"))?.unwrap_or(1.0),
+                zero: number(main, &format!("PZERO{i}"))?.unwrap_or(0.0),
             });
         }
-        let axes = main.axes()?;
+        let too_large = || damaged!("the header claims more data than any file has");
         let (mut found, mut step) = (HashMap::new(), NUMBER);
-        for (i, &length) in axes.iter().enumerate().skip(1) {
-            let number = |name| main.number(&format!("{name}{}", i + 1));
-            let name = main.text(&format!("CTYPE{}", i + 1)).unwrap_or_default();
+        for (i, &length) in main.axes.iter().enumerate().skip(1) {
+            let length = usize::try_from(length).map_err(|_| too_large())?;
+            let number = |name| number(main, &format!("{name}{}", i + 1));
+            let name = text(main, &format!("CTYPE{}", i + 1)).unwrap_or_default();
             let axis = Axis {
                 length,
                 step,
@@ -325,7 +344,7 @@ impl Groups {
                 value: number("CRVAL")?.unwrap_or(0.0),
                 width: number("CDELT")?.unwrap_or(1.0),
             };
-            match name {
+            match &*name {
                 "COMPLEX" if length != 3 || step != NUMBER => {
                     return Err(unsupported!(
                         "the parts and the weight of a visibility are not next to each other"
@@ -335,10 +354,17 @@ impl Groups {
                 _ if length > 1 => return Err(unsupported!("there is an axis {name:?} with {length} values")),
                 _ => {}
             }
-            // `Hdu` has checked that a group is not too long.
-            step *= length;
+            step = step.checked_mul(length).ok_or_else(too_large)?;
         }
-        let mut axis = |name| found.remove(name).ok_or_else(|| damaged!("there is no axis {name}"));
+        let (start, count) = (main.data.start, count(main, "GCOUNT")? as u64);
+        let size = step.checked_add(parameters.len() * NUMBER).ok_or_else(too_large)?;
+        let end = (size as u64)
+            .checked_mul(count)
+            .and_then(|size| size.checked_add(start));
+        if end.ok_or_else(too_large)? > file.size() {
+            return Err(damaged!("the data after byte {start} are cut off"));
+        }
+        let mut axis = |name: &str| found.remove(name).ok_or_else(|| damaged!("there is no axis {name}"));
         axis("COMPLEX")?;
         let one = Axis {
             length: 1,
@@ -349,10 +375,10 @@ impl Groups {
         };
         Ok(Groups {
             version: file.file().opened(),
-            header: steady::print(&file.read_range(0..main.data.start)?),
-            start: main.data.start,
-            count: main.count("GCOUNT", None)? as u64,
-            size: parameters.len() * NUMBER + step,
+            header: steady::print(&file.read_range(0..start)?),
+            start,
+            count,
+            size,
             parameters,
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,

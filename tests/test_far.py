@@ -3,6 +3,7 @@
 import collections
 import concurrent.futures
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -137,6 +138,26 @@ def test_same_as_on_the_disk(server, path):
         assert [part.path for part in far.parts] == [f"{address}/{part.path.name}" for part in near.parts]
     for selection in [(slice(None),), (slice(3, 200, 7), slice(1, 3), 0), ([5, 1, 100],)]:
         assert_same(everything(far, *selection), everything(near, *selection))
+
+
+@pytest.mark.parametrize("kind", ["memory", "disk", "server"])
+def test_a_file_that_is_open(server, kind):
+    address = link(server, UVH5)
+    ways = {"memory": lambda: io.BytesIO(UVH5.read_bytes()), "disk": lambda: UVH5.open("rb")}
+    with ways.get(kind, lambda: fsspec.open(address).open())() as file:
+        file.seek(5)
+        assert_same(everything(tv.open(file)), everything(tv.open(UVH5)))
+        if kind == "disk":
+            # The place in the file belongs to whoever has opened it.
+            assert file.tell() == 5
+
+
+def test_bytes_and_open_files_that_are_something_else():
+    with pytest.raises(TypeError, match="io.BytesIO makes one"):
+        tv.open(b"SIMPLE  =")
+    for some in [b"", b"hello" * 100, b"SIMPLE  ="]:
+        with pytest.raises((NotImplementedError, OSError)):
+            tv.open(io.BytesIO(some))
 
 
 @pytest.mark.parametrize("encoding", ENCODINGS)
@@ -531,9 +552,14 @@ def test_a_key_stops_it(server):
     observation = tv.open(link(server, SMALL))
     server.delay = 5
     begin = time.perf_counter()
-    threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
-    with pytest.raises(KeyboardInterrupt):
-        observation.parts[0].read(slice(None))
+    # A shell starts what runs in the background with this signal ignored.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+        with pytest.raises(KeyboardInterrupt):
+            observation.parts[0].read(slice(None))
+    finally:
+        signal.signal(signal.SIGINT, before)
     assert time.perf_counter() - begin < 4
     server.delay = 0
     assert_same(everything(observation), everything(tv.open(SMALL)))

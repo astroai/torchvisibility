@@ -23,6 +23,8 @@ observation = tv.open(store)
 `tv.open` also takes a `UPath` of universal_pathlib, and a store of Zarr. Observations that are open can be pickled, so the
 workers of a `DataLoader` can use them.
 
+UVH5 can also be a file that is open in Python, such as `io.BytesIO(everything)`, or what `fsspec.open` gives in a `with`.
+
 ## What travels
 
 Only the chunks that a read needs, many at the same time. If a read needs several quantities, it asks for all of them

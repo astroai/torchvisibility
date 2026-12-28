@@ -101,14 +101,13 @@ group["weather_xds/TEMPERATURE"][...]
 
 ## Rust
 
-`crates/` has four crates that need no Python:
+`crates/` has three crates that need no Python:
 
 | crate | what it does |
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
 | `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
 | `zarray` | arrays of Zarr 2 and 3, also in shards and on servers, with Blosc, Zstandard, LZ4, gzip, zlib and bzip2 |
-| `gather` | reads many small pieces of a file with few reads, and asks for them ahead of time where that helps |
 
 ```rust,no_run
 use torchvisibility::Observation;
@@ -121,9 +120,11 @@ for part in &observation.parts {
 ```
 
 `Observation::open_with` has options, and `Observation::open_from` takes anything that has the trait
-`zarray::far::Store`, such as a client of a server.
+`bolide_far::Store`, such as a client of a server.
 
-It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` (HDF5, and the decoders for Zarr).
+It stands on [bolide](https://github.com/astroai/bolide) (arrays, threads, files on disks and servers, compression), and on
+the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and of
+[torchfits](https://github.com/astroai/torchfits) for the headers and tables of UVFITS.
 
 ## Work on it
 

@@ -9,11 +9,13 @@ rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
-# These are repositories of their own. torchhdf5 has to name the same commit of bolide, or its arrays are of another type.
+# These are repositories of their own. torchfits and torchhdf5 have to name the same commit of bolide, or their arrays
+# are of another type.
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 bolide-far = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 bolide-gather = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
+torchfits = { git = "https://github.com/astroai/torchfits", rev = "db213ee09f23d2f7f158ff13a3d224d0c7eafde9" }
 torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }

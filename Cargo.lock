@@ -414,6 +414,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "torchfits"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "torchfits-compat",
+ "torchfits-tiles",
+]
+
+[[package]]
+name = "torchfits-compat"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "torchfits-tiles",
+]
+
+[[package]]
+name = "torchfits-tiles"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-map",
+ "bolide-pack",
+ "cc",
+]
+
+[[package]]
 name = "torchhdf5"
 version = "0.1.0"
 dependencies = [
@@ -445,6 +474,7 @@ dependencies = [
  "bolide-gather",
  "casatable",
  "pyo3",
+ "torchfits",
  "torchhdf5",
  "zarray",
 ]
