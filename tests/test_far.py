@@ -44,6 +44,8 @@ class Server(http.server.ThreadingHTTPServer):
         self.questions, self.busy, self.most = [], 0, 0
         # What to say instead of the right answer, or None: from the path, how often it was asked for, and the bytes.
         self.change = lambda path, times, body: None
+        # The status and the bytes for a file and a range, or None if this server is like others.
+        self.find = lambda path, part: None
         self.times, self.lock = collections.Counter(), threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -69,7 +71,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             server.busy += 1
             server.most = max(server.most, server.busy)
         time.sleep(server.delay)
-        status, body = self.find(server.folder / name, part)
+        status, body = server.find(server.folder / name, part) or self.find(server.folder / name, part)
         status, body = server.change(name, times, body) or (status, body)
         with server.lock:
             server.busy -= 1
@@ -403,6 +405,74 @@ def test_a_server_without_parts(server, tmp_path):
     np.testing.assert_array_equal(found["whole"][:], values)
     with pytest.raises(OSError, match="the server has sent"):
         found["shards"][:]
+
+
+def is_behind(path, part):
+    """Whether a file ends before this part of it does."""
+    start, _, end = part.removeprefix("bytes=").partition("-")
+    return bool(start and end) and int(end) >= path.stat().st_size
+
+
+@pytest.mark.parametrize(
+    ("protocol", "path"),
+    [("http", SMALL), ("http", VERSION_2), ("http", UVH5), ("s3", SMALL)],
+    ids=["version 3", "version 2", "uvh5", "s3"],
+)
+@pytest.mark.parametrize("knows", ["the last bytes", "no last bytes"])
+def test_a_server_that_refuses_parts_behind_the_end(server, protocol, path, knows):
+    """The standard says that such a server sends what there is, but that of ESA's Sentinel-2 samples says that there is
+    no such part. This is about descriptions and chunks, of which nobody knows the length before."""
+    refused = []
+
+    def find(file, part):
+        if (
+            part
+            and file.is_file()
+            and (is_behind(file, part) or knows == "no last bytes" and part.startswith("bytes=-"))
+        ):
+            refused.append(file.name)
+            return 416, b""
+        return None
+
+    server.find = find
+    address = link(server, path)
+    if protocol == "s3":
+        pytest.importorskip("s3fs")
+        (server.folder / "bucket").symlink_to(server.folder)
+        options = {"anon": True, "endpoint_url": server / "", "skip_instance_cache": True}
+        address = fsspec.filesystem("s3", **options).get_mapper(f"bucket/{path.name}")
+    assert_same(everything(tv.open(address)), everything(tv.open(path)))
+    # Once is enough to learn it. The first questions are on their way together.
+    assert len(refused) <= 8 and (refused or path == UVH5)
+
+
+def test_files_with_nothing_in_them(server, tmp_path):
+    """No server has a part of them, which is no reason to ask for others in another way."""
+    values = np.arange(12, dtype="i2").reshape(3, 4)
+    group = zarr.open_group(tmp_path / "a.zarr", mode="w")
+    group.create_array("a", data=values, chunks=(1, 4), compressors=None)
+    (tmp_path / "a.zarr/a/c/1/0").write_bytes(b"")
+    server.find = lambda file, part: (416, b"") if part and file.is_file() and not file.stat().st_size else None
+    found = tv.Group(server / "a.zarr")["a"]
+    with pytest.raises(OSError, match="a chunk has 0 bytes"):
+        found[:]
+    server.take()
+    np.testing.assert_array_equal(found[2], values[2])
+    assert [part[:8] for _, part in server.take()] == ["bytes=0-"]
+
+
+def test_a_server_that_does_not_list_its_files(server, tmp_path):
+    """Then nobody knows what there is, and nothing would be a wrong answer."""
+    group = zarr.open_group(tmp_path / "a.zarr", mode="w")
+    group.create_group("inner").create_array("a", data=np.arange(3))
+    found = tv.Group(server / "a.zarr")
+    for names in ("variables", "groups"):
+        with pytest.raises(OSError, match="does not list"):
+            getattr(found, names)
+    assert repr(found) == f"Group({server / 'a.zarr'})" and found["inner/a"][:].tolist() == [0, 1, 2]
+    zarr.consolidate_metadata(tmp_path / "a.zarr")
+    found = tv.Group(server / "a.zarr")
+    assert (found.groups, found.variables, found["inner"].variables) == (["inner"], [], ["a"])
 
 
 def test_what_is_not_there(server, tmp_path):

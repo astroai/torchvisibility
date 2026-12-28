@@ -26,6 +26,7 @@ test = [
     "python-casacore; platform_system != 'Windows'",
     "pyuvdata",
     "ruff",
+    "s3fs",
     "torch",
     "xradio",
     "zarr",

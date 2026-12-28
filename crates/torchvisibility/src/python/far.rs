@@ -73,11 +73,10 @@ impl Store for PyStore {
     fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
         let parts = wanted.iter().map(|wanted| {
             let (start, end) = match wanted.part {
-                // One byte more than there may be shows whether there are more. S3 looks up the size of a file before it
-                // sends it, unless one asks for a part.
-                Part::Whole(most) => (0, Some(most as i64 + 1)),
-                Part::Last(count) => (-(count as i64), None),
-                Part::Between(start, end) => (start as i64, Some(end as i64)),
+                // One byte more than there may be shows whether there are more.
+                Part::Whole(most) => (None, Some(most as i64 + 1)),
+                Part::Last(count) => (Some(-(count as i64)), None),
+                Part::Between(start, end) => (Some(start as i64), Some(end as i64)),
             };
             (&*wanted.path, start, end)
         });

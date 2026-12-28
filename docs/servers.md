@@ -55,6 +55,8 @@ zarr.consolidate_metadata("observation.ps.zarr")
 ## What does not work there
 
 - What is open must not change on the server. Files on a disk have versions, and we would notice; here, nobody could.
+- `groups` and `variables` of a `tv.Group` need a summary, or a server that lists its files. Without both they are an
+  error, and what has a known name can still be opened by it, as in `group["inner/values"]`.
 - Measurement Sets of version 2 and UVFITS have to be copied to a disk first.
 - Only a file system that is mounted, such as Lustre, NFS or sshfs, is a disk for us. It can be far away: a read asks ahead
   there as well.

@@ -1,6 +1,7 @@
 """Files on servers, which fsspec gets."""
 
 import asyncio
+import errno
 import os
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -9,6 +10,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 TRIES = 4
 # So many answers of S3 can come at the same time. Its library allows 10 if nobody says more.
 CONNECTIONS = 64
+
+# Ways to ask for all of a file, but for no more than so many bytes. s3fs looks up the size of a file before it asks
+# for all of it, so the first way is a part. A few servers refuse one that ends behind the end of its file, although
+# RFC 9110 says that they send what there is. They send the last bytes of a file, even if there are fewer. And nobody
+# has a part of an empty file, so the last way is to ask for no part.
+WHOLE = (lambda most: (0, most), lambda most: (-most, None), lambda most: (None, None))
 
 NOBODY = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
 
@@ -29,8 +36,8 @@ if hasattr(os, "register_at_fork"):
 class Store:
     """All files of a folder, or one file.
 
-    `source` is an address such as `s3://bucket/data.ps.zarr`, or anything with a file system of fsspec and a path in it:
-    what `get_mapper` gives, a `UPath`, or a store of Zarr.
+    `source` is an address such as `s3://bucket/data.ps.zarr`, or anything with a file system of fsspec and a path in
+    it: what `get_mapper` gives, a `UPath`, or a store of Zarr.
     """
 
     def __init__(self, source):
@@ -47,6 +54,8 @@ class Store:
             self.name = self.system.unstrip_protocol(path).rstrip("/")
         self.path = path.rstrip("/")
         self.process = None
+        # The first of the ways that this server may understand.
+        self.way = 0
         OURS[id(self.system)] = self.system
 
     def begin(self):
@@ -68,18 +77,35 @@ class Store:
         return f"{self.path}/{path}" if path else self.path
 
     def ask(self, wanted):
-        """Ask for parts of files, from the first byte up to the last one. Each answer is bytes, or None without a file."""
+        """Ask for parts of files, from the first byte up to the last one. Without a first one, it is all of a file, but
+        no more than so many bytes. Each answer is bytes, or None without a file."""
         self.begin()
         wanted = [(self.join(path), start, end) for path, start, end in wanted]
         if self.worker is None:
             loop = self.system.loop
-            return [asyncio.run_coroutine_threadsafe(get(self.system, *part), loop) for part in wanted]
+            return [asyncio.run_coroutine_threadsafe(self.get(self.system, *part), loop) for part in wanted]
         futures = [Future() for _ in wanted]
         self.worker.submit(self.get_all, wanted, futures)
         return futures
 
+    async def get(self, system, path, start, end):
+        if start is not None:
+            return await get(system, path, start, end)
+        for way in range(self.way, len(WHOLE)):
+            try:
+                found = await get(system, path, *WHOLE[way](end))
+            except Exception as error:
+                if way + 1 == len(WHOLE) or not is_refused(error):
+                    raise
+            else:
+                # What a server says about an empty file is no reason to ask for the others in another way.
+                if found:
+                    self.way = max(self.way, way)
+                return found
+
     def get_all(self, wanted, futures):
         paths, starts, ends = (list(some) for some in zip(*wanted))
+        starts = [start or 0 for start in starts]
         try:
             answers = self.system.cat_ranges(paths, starts, ends, on_error="return")
         except Exception as error:
@@ -97,11 +123,16 @@ class Store:
         return self.system.size(self.path)
 
     def folders(self, path):
+        """The names of the folders in a group."""
         self.begin()
         try:
             found = self.system.ls(self.join(path), detail=True)
         except NOBODY:
-            return []
+            found = []
+        # The group has a description, so there is at least one file.
+        if not found:
+            text = "the server does not list its files, and there is no summary. What has a known name can be opened"
+            raise OSError(text)
         return [entry["name"].rstrip("/").rsplit("/", 1)[-1] for entry in found if entry["type"] == "directory"]
 
 
@@ -119,10 +150,15 @@ async def get(system, path, start, end):
 
 def is_passing(error):
     """Whether the same question may have an answer a little later."""
-    if isinstance(error, (PermissionError, ValueError, TypeError, NotImplementedError)):
+    if is_refused(error) or isinstance(error, (PermissionError, ValueError, TypeError, NotImplementedError)):
         return False
     status = getattr(error, "status", None)
     return status is None or status >= 500 or status in (408, 429)
+
+
+def is_refused(error):
+    """Whether the server says that the file does not have this part. s3fs makes an error of the system of that."""
+    return getattr(error, "status", None) == 416 or getattr(error, "errno", None) == errno.EINVAL
 
 
 def options(address):

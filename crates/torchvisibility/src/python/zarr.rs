@@ -2,7 +2,7 @@
 
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, pool};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyOSError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 use zarray::{Group, Kind, Value};
@@ -77,12 +77,14 @@ impl PyGroup {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let (path, variables, groups) = (self.0.path().display(), self.variables(py)?, self.groups(py)?);
-        Ok(format!(
-            "Group({path}, {} variables, {} groups)",
-            variables.len(),
-            groups.len()
-        ))
+        let path = self.0.path().display();
+        let count = || PyResult::Ok((self.variables(py)?.len(), self.groups(py)?.len()));
+        match count() {
+            Ok((variables, groups)) => Ok(format!("Group({path}, {variables} variables, {groups} groups)")),
+            // Not every server says what it has.
+            Err(error) if error.is_instance_of::<PyOSError>(py) => Ok(format!("Group({path})")),
+            Err(error) => Err(error),
+        }
     }
 }
 
