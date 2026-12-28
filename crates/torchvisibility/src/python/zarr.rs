@@ -2,7 +2,7 @@
 
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, pool};
-use pyo3::exceptions::{PyIndexError, PyKeyError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 use zarray::{Group, Kind, Value};
@@ -159,6 +159,9 @@ impl PyVariable {
         let goal = Goal::new(py, library, device)?;
         let array = &self.0;
         let Kind::Number(dtype) = array.kind else {
+            if out.is_some() {
+                return Err(PyTypeError::new_err("text comes as a list, and not in a tensor"));
+            }
             let texts = PyList::new(py, away(py, || array.texts())?)?;
             let texts = super::nested(texts, &array.shape)?.into_any();
             // Lists know numbers and slices, but nothing of several axes.

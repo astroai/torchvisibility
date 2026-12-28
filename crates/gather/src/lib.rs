@@ -616,7 +616,7 @@ pub fn unpack_bits(bytes: &[u8], first: u32, out: &mut [u8]) -> Option<()> {
 mod tests {
     use std::sync::Mutex;
 
-    use bolide_base::slow::expect_very_slow;
+    use bolide_base::slow::{expect_very_slow, timed};
 
     use super::*;
 
@@ -780,9 +780,17 @@ mod tests {
         ];
         for round in 0..200 {
             let encoding = encodings[random.below(encodings.len())];
-            // Asking for bytes changes nothing about them.
-            if round % 2 == 0 {
-                expect_very_slow();
+            // Asking for bytes changes nothing about them. Once nobody expects a slow disk any more, the system shows the
+            // file, and nothing is asked.
+            match round < 100 {
+                true => expect_very_slow(),
+                false => {
+                    while is_slow() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        // Quick reads count.
+                        timed(0, || Ok(())).unwrap();
+                    }
+                }
             }
             let values = bytes.len() * if encoding == Encoding::Bits { 8 } else { 1 } / encoding.size();
             let (mut wanted, mut to) = (Vec::new(), 0);

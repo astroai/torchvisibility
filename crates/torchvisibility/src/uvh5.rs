@@ -18,6 +18,7 @@ use casatable::{Rows, Span};
 use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Remote, Request, Source, Values, whole};
 use zarray::far::{Far, Part as Bytes};
 
+use crate::convert::convert;
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
 use crate::observation::{
@@ -27,6 +28,17 @@ use crate::observation::{
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
 const DAY: f64 = 86400.0;
+const FLOATS: [DType; 3] = [DType::Float16, DType::Float32, DType::Float64];
+const WHOLE: [DType; 8] = [
+    DType::Int8,
+    DType::Int16,
+    DType::Int32,
+    DType::Int64,
+    DType::UInt8,
+    DType::UInt16,
+    DType::UInt32,
+    DType::UInt64,
+];
 /// So many bytes are the work of one thread at a time.
 const PART: usize = 1 << 20;
 
@@ -131,10 +143,11 @@ fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::Fil
         // Older files have an axis for spectral windows, of which there was only one.
         shape.insert(1, 1);
     }
-    let vis = Large::new(vis, &shape)?;
-    let large = |name| {
+    let vis = Large::new(vis, &shape, &[DType::Complex64, DType::Complex128])?;
+    let large = |name, types: &[DType]| {
         let dataset = data.dataset(name)?;
-        dataset.map(|dataset| Large::new(dataset, &shape)).transpose()
+        let large = dataset.map(|dataset| Large::new(dataset, &shape, types)).transpose();
+        large.map_err(|error| error.at(name))
     };
     let small = |name, shape: &[u64]| match header.dataset(name)? {
         Some(dataset) if dataset.about.shape() == shape => Ok(dataset),
@@ -149,8 +162,8 @@ fn observation(path: &Path, header: &Header, data: &Header, disk: Option<fs::Fil
     let common = Arc::new(Common {
         disk,
         fields: Arc::new(fields.into()),
-        flags: large("flags")?,
-        weights: large("nsamples")?,
+        flags: large("flags", &[&[DType::Bool][..], &WHOLE].concat())?,
+        weights: large("nsamples", &[&FLOATS[..], &WHOLE].concat())?,
         vis,
         uvw: small("uvw_array", &[rows, 3])?,
         time: small("time_array", &[rows])?,
@@ -459,7 +472,8 @@ struct Large {
 }
 
 impl Large {
-    fn new(dataset: Dataset, shape: &[u64]) -> Result<Large> {
+    /// If it has this shape and one of these types.
+    fn new(dataset: Dataset, shape: &[u64], types: &[DType]) -> Result<Large> {
         let about = &dataset.about;
         if about.shape() != shape {
             return Err(damaged!(
@@ -474,6 +488,9 @@ impl Large {
             [column] => column.dtype()?,
             _ => return Err(unsupported!("a dataset has several numbers at each place")),
         };
+        if !types.contains(&dtype) {
+            return Err(unsupported!("a dataset has numbers of the type {}", dtype.name()));
+        }
         Ok(Large { dataset, dtype })
     }
 
@@ -604,10 +621,15 @@ impl Window {
                     common.vis.read(large.clone(), out, threads)?;
                     conjugate(out, common.vis.dtype, threads)?;
                 }
-                Quantity::Flags => {
-                    let mut flags = common.flags.iter();
-                    flags.try_for_each(|flags| flags.read(large.clone(), out, threads))?;
-                }
+                Quantity::Flags => match &common.flags {
+                    Some(flags) if flags.dtype != DType::Bool => {
+                        let mut numbers = Array::new(flags.dtype, &[out.len()])?;
+                        flags.read(large.clone(), numbers.bytes_mut(), threads)?;
+                        convert(numbers.bytes(), flags.dtype, out, DType::Bool, threads)?;
+                    }
+                    Some(flags) => flags.read(large.clone(), out, threads)?,
+                    None => {}
+                },
                 Quantity::Weights => {
                     let mut weights = common.weights.iter();
                     weights.try_for_each(|weights| weights.read(large.clone(), out, threads))?;

@@ -217,6 +217,136 @@ def test_what_is_left_out(small):
     assert found["integration_time"].unique().tolist() == [group["time"].attrs["integration_time"]["data"]]
 
 
+def test_missing_rows_without_seconds_of_their_own(small):
+    """Not every pair of antennas has been there at each time. If nothing else says so, their place is no number."""
+    path, group = small
+    del group["EFFECTIVE_INTEGRATION_TIME"]
+    before = tv.open(path).parts[0].read(quantities=["flags"])["flags"]
+    uvw = group["UVW"][...]
+    uvw[1, 3] = uvw[0, 1] = np.nan
+    replace(group, "UVW", uvw)
+    part = tv.open(path).parts[0]
+    missing = torch.from_numpy(np.isnan(uvw[..., 0]).ravel())
+    assert missing.sum() == 2 and not before[missing].all()
+    expected = before | missing[:, None, None]
+    assert torch.equal(part.read(quantities=["flags"])["flags"], expected)
+    rows = [uvw.shape[1] + 3, 0, 1]
+    assert torch.equal(part.read(rows, slice(2, 9), 1, quantities=["flags"])["flags"], expected[rows, 2:9, 1])
+
+
+def replace(group, name, values):
+    """Another array in the place of one, with the same names for its axes and the same attributes."""
+    old = group[name]
+    options = {"attributes": old.attrs.asdict(), "dimension_names": old.metadata.dimension_names}
+    group.create_array(name, data=values, overwrite=True, **options)
+
+
+def shorten(name, count):
+    return lambda group: replace(group, name, group[name][...][:count])
+
+
+def no_visibilities(group):
+    groups = group.attrs["data_groups"]
+    del groups["base"]["correlated_data"]
+    group.attrs["data_groups"] = groups
+
+
+def as_objects(group):
+    replace(group, "VISIBILITY", group["VISIBILITY"][...].real.astype("i4"))
+
+
+def rename_an_antenna(group):
+    names = group["baseline_antenna1_name"][...]
+    names[3] = "X9"
+    replace(group, "baseline_antenna1_name", names)
+
+
+def rename_a_field(group):
+    replace(group, "field_name", np.array(["nothing", "nothing"]))
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "message"),
+    [
+        (shorten("baseline_antenna2_name", 434), OSError, "only one antenna"),
+        (no_visibilities, OSError, "group base has no visibilities"),
+        (shorten("scan_name", 1), OSError, "there are 2 times, and 1 of them have a scan"),
+        (shorten("field_name", 1), OSError, "there are 2 times, and 1 of them have a field"),
+        (shorten("field_and_source_base_xds/FIELD_PHASE_CENTER_DIRECTION", 0), OSError, "1 fields have 0 angles"),
+        (shorten("antenna_xds/ANTENNA_DISH_DIAMETER", 29), OSError, "not every antenna has"),
+        (shorten("FLAG", 1), NotImplementedError, "its axes are"),
+        (as_objects, NotImplementedError, "its type is int32"),
+        (rename_an_antenna, OSError, "antenna that the list of them does not have"),
+        (rename_a_field, OSError, "nothing about the field nothing"),
+    ],
+)
+def test_contradictions(small, change, error, message):
+    """Arrays of a part that do not belong together."""
+    path, group = small
+    change(group)
+    with pytest.raises(error, match=message):
+        tv.open(path)
+
+
+def test_clocks(small):
+    """Times can count seconds of TAI, which goes ahead of UTC. All parts have to have the same clock."""
+    path, group = small
+    group["time"].attrs.update({"format": "unix", "scale": "utc"})
+    before = tv.open(path, library="numpy")
+    group["time"].attrs["format"] = "unix_tai"
+    after = tv.open(path, library="numpy")
+    assert (before.time_scale, after.time_scale) == ("UTC", "TAI")
+    np.testing.assert_array_equal(
+        after.parts[0].read(quantities=["time"])["time"], before.parts[0].read(quantities=["time"])["time"]
+    )
+    shutil.copytree(path / group.path, path / "another")
+    zarr.open_group(path / "another")["time"].attrs.update({"format": "unix", "scale": "utc"})
+    with pytest.raises(NotImplementedError, match="the times are in TAI and in UTC|the times are in UTC and in TAI"):
+        tv.open(path)
+
+
+def test_several_parts_with_the_same_antennas(small):
+    """Nobody may know where one is, and diameters only make sense if all of them have one."""
+    path, group = small
+    positions = group["antenna_xds/ANTENNA_POSITION"][...]
+    positions[4] = np.nan
+    replace(group, "antenna_xds/ANTENNA_POSITION", positions)
+    replace(group, "antenna_xds/antenna_name", group["antenna_xds/antenna_name"][...])
+    shutil.copytree(path / group.path, path / "another")
+    ours = tv.open(path, library="numpy")
+    np.testing.assert_array_equal(ours.antenna_positions, positions)
+    assert len(ours.parts) == 2 and len(ours.antenna_diameters) == len(positions)
+    other = zarr.open_group(path / "another")
+    names = other["antenna_xds/antenna_name"][...]
+    ends = [other[f"baseline_antenna{i}_name"][...] for i in (1, 2)]
+    for i, end in enumerate(ends):
+        replace(other, f"baseline_antenna{i + 1}_name", np.where(end == names[0], "new", end))
+    names = np.where(names == names[0], "new", names)
+    replace(other, "antenna_xds/antenna_name", names)
+    del other["antenna_xds/ANTENNA_DISH_DIAMETER"]
+    ours = tv.open(path, library="numpy")
+    assert len(ours.antenna_names) == len(positions) + 1 and ours.antenna_diameters is None
+    replace(other, "antenna_xds/ANTENNA_POSITION", positions + 1)
+    with pytest.raises(NotImplementedError, match="is at different places"):
+        tv.open(path)
+
+
+@pytest.mark.parametrize("dtype", ["f2", "f4", "f8"])
+def test_weights_of_all_polarizations_together(small, dtype):
+    """Programs that make images write them, and each number stands for all polarizations. They can become any type."""
+    path, group = small
+    weights = (group["WEIGHT"][..., 0] + np.arange(64) / 4).astype(dtype)
+    attributes = group["WEIGHT"].attrs.asdict()
+    axes = group["WEIGHT"].metadata.dimension_names[:3]
+    group.create_array("WEIGHT", data=weights, overwrite=True, attributes=attributes, dimension_names=axes)
+    part, rows = tv.open(path, library="numpy").parts[0], [600, 5, 6, 7]
+    expected = np.repeat(weights.reshape(-1, 64, 1), 4, axis=2)
+    np.testing.assert_array_equal(part.read(quantities=["weights"])["weights"], expected, strict=True)
+    for wanted in ("float32", "float64"):
+        found = part.read(rows, slice(3, 60, 5), slice(1, 3), quantities=["weights"], dtypes={"weights": wanted})
+        np.testing.assert_array_equal(found["weights"], expected[rows, 3:60:5, 1:3].astype(wanted), strict=True)
+
+
 @pytest.mark.filterwarnings("ignore:invalid value")
 @pytest.mark.parametrize("seed", range(12))
 def test_any_rows_of_any_chunks(small, seed):

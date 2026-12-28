@@ -1,6 +1,6 @@
 //! What Python can open: a path, or an address of a server and everything else that fsspec knows.
 
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::array::Shared;
@@ -50,7 +50,8 @@ pub enum Name {
 
 pub fn name(path: &Path) -> Name {
     match path.to_str() {
-        Some(address) if is_address(path) => Name::Address(address.to_owned()),
+        // The path of something in a store has the signs of this system between its parts.
+        Some(address) if is_address(path) => Name::Address(address.replace(MAIN_SEPARATOR, "/")),
         _ => Name::Path(path.to_owned()),
     }
 }

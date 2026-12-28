@@ -276,3 +276,93 @@ def test_a_table_with_an_old_number_of_rows(tmp_path, manager):
     make(str(tmp_path / "new"), [describe("A", "float", shape, manager)], 7).close()
     (tmp_path / "new" / "table.lock").unlink()
     assert len(tv.Table(tmp_path / "new")) == 7
+
+
+def test_keywords_of_every_type(tmp_path):
+    """Records in records, arrays with several axes and with none, and every type that python-casacore can write."""
+    numbers = {name: np.arange(6).reshape(2, 3).astype(name) for name in ("i2", "i4", "i8", "f4", "f8", "c8", "c16")}
+    keywords = {
+        "bool": True,
+        "integer": 1 << 40,
+        "float": 0.1,
+        "complex": 1 - 2j,
+        "text": "Größe",
+        "bools": np.arange(11) % 3 == 0,
+        "bytes": np.arange(5, dtype="u1"),
+        "texts": ["a", "", "bc"],
+        "empty": np.zeros(0),
+        "record": {"inner": {"deeper": {"x": 1, "y": np.ones((2, 1, 3), "f4")}}, "z": "z"},
+        **{f"{name}_array": array for name, array in numbers.items()},
+    }
+    with make(tmp_path / "t", [describe("X", "int", (), "StandardStMan")], 3) as table:
+        for name, value in keywords.items():
+            table.putkeyword(name, value)
+            table.putcolkeyword("X", name, value)
+    ours = tv.Table(tmp_path / "t")
+    assert_same_table(tmp_path / "t")
+    assert ours.keywords["record"]["inner"]["deeper"] == {"x": 1, "y": [[[1.0] * 3], [[1.0] * 3]]}
+    assert ours.keywords["integer"] == 1 << 40 and ours.keywords["complex"] == 1 - 2j
+    assert ours["X"].keywords["bools"] == keywords["bools"].tolist()
+
+
+@pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan"])
+def test_text_that_nobody_has_written(tmp_path, manager):
+    """A cell without a value is an error. One whose shape is fixed has empty text in that shape."""
+    columns = [describe(name, "string", cell, manager) for name, cell in [("FIXED", (2, 3)), ("ANY", 1), ("ONE", ())]]
+    with make(tmp_path / "t", columns, 4) as table:
+        table.putcell("ANY", 0, ["a", "a longer text"])
+        table.putcell("ONE", 0, "x" * 5000)
+    ours = tv.Table(tmp_path / "t")
+    assert ours["ANY"][0] == ["a", "a longer text"] and ours["ONE"][0] == "x" * 5000
+    if manager == "IncrementalStMan":
+        # This layout has a value for all rows until the next one.
+        assert ours["ANY"][3] == ours["ANY"][0] and ours["ONE"][3] == ours["ONE"][0]
+        return
+    assert ours["ANY"].shape(3) is None and ours["ONE"][3] == "" and ours["FIXED"][3] == [""] * 6
+    with pytest.raises(OSError, match="row 3 has no value"):
+        ours["ANY"][3]
+
+
+def test_more_rows_than_32_bits(tmp_path):
+    """casacore counts rows with 64 bits then, in all of its files."""
+    rows = (1 << 32) + 1000
+    with make(tmp_path / "t", [describe("A", "double", (), "IncrementalStMan")], 0) as table:
+        table.addrows(rows)
+        for row in (0, 5, (1 << 32) - 1, (1 << 32) + 3, rows - 1):
+            table.putcell("A", row, float(row))
+        table.flush()
+        ours = tv.Table(tmp_path / "t")
+        assert len(ours) == rows
+        some = [rows - 1, 3, 1 << 32, (1 << 32) + 4, 7]
+        assert ours["A"][some].tolist() == [table.getcell("A", row) for row in some]
+        assert ours["A"][-1000:].tolist() == table.getcol("A", rows - 1000, 1000).tolist()
+
+
+def test_few_rows_with_large_cells(tmp_path):
+    """Then several threads share the cells of a row."""
+    shape = (90_000, 4)
+    columns = [describe("DATA", "complex", 2, "TiledShapeStMan"), describe("FLAG", "bool", 2, "StandardStMan")]
+    values = {"DATA": some("complex", (2, *shape)), "FLAG": some("bool", (2, *shape))}
+    with make(tmp_path / "t", columns, 2) as table:
+        for name, value in values.items():
+            table.putcol(name, value)
+    ours = tv.Table(tmp_path / "t")
+    for name, value in values.items():
+        for rows, section in [(slice(None), ()), (1, (slice(7, None, 3),)), ([1, 0, 1], (slice(None), slice(1, 3)))]:
+            expected = value[rows][(slice(None),) * (rows != 1) + section]
+            np.testing.assert_array_equal(ours[name].read(rows, section, threads=4, library="numpy"), expected)
+
+
+def test_what_a_table_says_about_itself(selected):
+    """These texts are what one sees in a notebook."""
+    path, _ = selected
+    table = tv.Table(path)
+    column = table["TiledShapeStMan_complex"]
+    assert (table.path, table.subtables, column.name, column.comment) == (path, [], "TiledShapeStMan_complex", "")
+    assert repr(table) == f"Table({path}, 90 rows, 8 columns)"
+    assert repr(column) == "Column(TiledShapeStMan_complex, complex64, 90 rows)"
+    assert len(column) == 90 and column and table
+    with pytest.raises(KeyError, match="has no column NOTHING"):
+        table["NOTHING"]
+    with pytest.raises(ValueError, match="no subtable NOTHING"):
+        table.subtable("NOTHING")

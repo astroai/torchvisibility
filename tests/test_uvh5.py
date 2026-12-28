@@ -8,6 +8,7 @@ import h5py
 import numpy as np
 import pytest
 import torchvisibility as tv
+from astropy.coordinates import EarthLocation
 from conftest import DATA
 from uvdata_compare import assert_same_observation, assert_same_sections, read
 
@@ -242,3 +243,101 @@ def test_a_file_that_nobody_has_closed(tmp_path):
         tv.open(tmp_path / "c.uvh5")
     found = tv.open(tmp_path / "c.uvh5", "numpy", while_written=True).parts[0].read()
     np.testing.assert_array_equal(found["vis"], right["vis"])
+
+
+def change(path, name, value):
+    """Another value in a file, or none."""
+    with h5py.File(path, "r+") as file:
+        del file[name]
+        if value is not None:
+            file[name] = value
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "error", "message"),
+    [
+        ("Data/visdata", None, OSError, "there are no visibilities"),
+        ("Data/flags", np.zeros((30, 7)), OSError, r"a dataset has the shape \[30, 7\], and not \[30, 7, 2\]"),
+        ("Data/nsamples", np.zeros((30, 7, 2), "S3"), NotImplementedError, r"\w"),
+        ("Header/latitude", None, OSError, "there is no latitude"),
+        ("Header/antenna_names", None, OSError, "there are no antenna_names"),
+        ("Header/antenna_positions", np.zeros((4, 3)), OSError, "not all of the 5 antennas"),
+        ("Header/channel_width", np.zeros(3), OSError, "not all of the 7 channels"),
+        ("Header/uvw_array", None, OSError, "there is no uvw_array"),
+        ("Header/freq_array", None, OSError, "freq_array"),
+        ("Header/polarization_array", [-5, 99], NotImplementedError, "no polarization with the number 99"),
+        ("Header/telescope_name", 5.0, OSError, "telescope_name is no text"),
+        ("Header/phase_center_catalog/4", None, None, None),
+        ("Header/phase_center_catalog/4/cat_lon", None, None, None),
+    ],
+)
+def test_contradictions(tmp_path, name, value, error, message):
+    path = tmp_path / "a.uvh5"
+    make(path)
+    change(path, name, value)
+    if error:
+        with pytest.raises(error, match=message):
+            tv.open(path)
+        return
+    # What nobody knows about a field is an error for its rows only.
+    part = tv.open(path, library="numpy").parts[0]
+    assert part.read()["vis"].shape == part.shape
+    if name.endswith("4"):
+        with pytest.raises(OSError, match="field|phase center"):
+            part.read(quantities=["field"])
+    else:
+        found = part.read(quantities=["field", "direction"])
+        assert np.isnan(found["direction"][found["field"] == 1][:, 0]).all()
+
+
+@pytest.mark.parametrize(
+    ("name", "dtype"),
+    [("visdata", ">c8"), ("visdata", "c16"), ("nsamples", ">f8"), ("nsamples", "u2"), ("nsamples", "f2")]
+    + [("flags", "u1"), ("flags", "i4"), ("flags", ">u2")],
+)
+def test_other_types(tmp_path, name, dtype):
+    """pyuvdata writes other ones, but other programs write these files too. Flags are 0 or 1, whatever the file has."""
+    make(tmp_path / "a.uvh5")
+    values = (np.random.default_rng(4).integers(0, 4, (30, 7, 2, 2)) @ [1, 1j]).astype(dtype)
+    change(tmp_path / "a.uvh5", f"Data/{name}", values)
+    found = tv.open(tmp_path / "a.uvh5", library="numpy").parts[0].read()
+    quantity, right = {
+        "visdata": ("vis", values.conj()),
+        "nsamples": ("weights", values),
+        "flags": ("flags", values != 0),
+    }[name]
+    right = right[:, :4].astype(right.dtype.newbyteorder("="))
+    np.testing.assert_array_equal(found[quantity], right, strict=True)
+    assert name != "flags" or found["flags"].view("u1").max() == 1
+
+
+@pytest.mark.parametrize(("name", "dtype"), [("visdata", "f4"), ("nsamples", "c8"), ("flags", "f4")])
+def test_types_that_make_no_sense(tmp_path, name, dtype):
+    make(tmp_path / "a.uvh5")
+    change(tmp_path / "a.uvh5", f"Data/{name}", np.ones((30, 7, 2), dtype))
+    with pytest.raises(NotImplementedError, match=f"numbers of the type {np.dtype(dtype).name}"):
+        tv.open(tmp_path / "a.uvh5")
+
+
+def test_catalogs_that_contradict_themselves(tmp_path):
+    make(tmp_path / "name.uvh5")
+    with h5py.File(tmp_path / "name.uvh5", "r+") as file:
+        file.move("Header/phase_center_catalog/4", "Header/phase_center_catalog/four")
+    with pytest.raises(OSError, match='a phase center has the number "four"'):
+        tv.open(tmp_path / "name.uvh5")
+    make(tmp_path / "json.uvh5", catalog={"3C286": "nothing"})
+    with pytest.raises(OSError, match="the entry of 3C286 in the catalog"):
+        tv.open(tmp_path / "json.uvh5")
+
+
+def test_places_from_the_centre_of_the_earth(tmp_path):
+    """Files have latitude, longitude and altitude, or also the same in metres."""
+    header, _ = make(tmp_path / "a.uvh5")
+    place = EarthLocation(lat=header["latitude"], lon=header["longitude"], height=header["altitude"])
+    centre = np.array([place.x.value, place.y.value, place.z.value])
+    expected = header["antenna_positions"] + centre
+    np.testing.assert_allclose(tv.open(tmp_path / "a.uvh5", "numpy").antenna_positions, expected, atol=1e-6)
+    make(tmp_path / "b.uvh5", telescope_location=centre + 5, antenna_diameters=np.arange(5.0) + 10)
+    ours = tv.open(tmp_path / "b.uvh5", "numpy")
+    np.testing.assert_allclose(ours.antenna_positions, expected + 5, atol=1e-6)
+    np.testing.assert_array_equal(ours.antenna_diameters, np.arange(5.0) + 10)

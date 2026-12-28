@@ -141,10 +141,12 @@ impl Far {
         &self.name
     }
 
-    /// The path of something in the store, from its name with that of the store in front of it.
+    /// The path of something in the store, from its name with that of the store in front of it. On Windows, paths have
+    /// other signs between their parts.
     fn inside(&self, path: &Path) -> String {
         let path = path.strip_prefix(&self.name).unwrap_or(path);
-        path.to_string_lossy().into_owned()
+        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+        parts.join("/")
     }
 
     /// Ask for all files at a path that can have a description, unless they are known.

@@ -14,7 +14,22 @@ dependencies = []
 
 [project.optional-dependencies]
 remote = ["fsspec[http]"]
-test = ["fsspec[http]", "h5py", "jax", "numpy", "pytest", "python-casacore", "pyuvdata", "ruff", "torch"]
+test = [
+    "astropy",
+    "fsspec[http]",
+    "h5py",
+    "jax",
+    "numpy",
+    "pytest",
+    "pytest-xdist",
+    # Nobody has built it for Windows.
+    "python-casacore; platform_system != 'Windows'",
+    "pyuvdata",
+    "ruff",
+    "torch",
+    "xradio",
+    "zarr",
+]
 
 [tool.maturin]
 manifest-path = "crates/torchvisibility/Cargo.toml"

@@ -617,6 +617,9 @@ impl Known {
 
     fn add_antennas(&mut self, others: &Antennas) -> Result<()> {
         let known = &mut self.antennas;
+        // Nobody may know where an antenna is, which is the same in all parts too.
+        let is_other =
+            |mine: &[f64], other: &[f64]| !mine.iter().map(|x| x.to_bits()).eq(other.iter().map(|x| x.to_bits()));
         for (i, name) in others.names.iter().enumerate() {
             let position = &others.positions[3 * i..][..3];
             match self.antenna_places.entry(name.clone()) {
@@ -626,7 +629,7 @@ impl Known {
                     known.positions.extend(position);
                     known.diameters.extend(others.diameters.get(i));
                 }
-                Entry::Occupied(entry) if known.positions[3 * entry.get()..][..3] != *position => {
+                Entry::Occupied(entry) if is_other(&known.positions[3 * entry.get()..][..3], position) => {
                     return Err(unsupported!("the antenna {name} is at different places in the parts"));
                 }
                 Entry::Occupied(_) => {}

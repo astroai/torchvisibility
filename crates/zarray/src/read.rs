@@ -820,3 +820,48 @@ fn swap(bytes: &mut [u8], unit: usize) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bolide_base::Error;
+
+    use super::*;
+    use crate::Group;
+
+    #[test]
+    fn what_is_not_in_an_array_is_an_error() {
+        let folder = std::env::temp_dir().join(format!("zarray-arguments-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("a/c/0")).unwrap();
+        std::fs::write(folder.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group"}"#).unwrap();
+        let about = r#"{"zarr_format": 3, "node_type": "array", "shape": [2, 3], "data_type": "int16", "fill_value": 7,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 3]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#;
+        std::fs::write(folder.join("a/zarr.json"), about).unwrap();
+        std::fs::write(folder.join("a/c/0/0"), [1, 0, 2, 0, 3, 0]).unwrap();
+        let array = Group::open(&folder).unwrap().array("a").unwrap();
+        // Nobody has written the second chunk.
+        assert_eq!(array.values::<i16>().unwrap(), [1, 2, 3, 7, 7, 7]);
+        assert!(matches!(array.values::<f64>(), Err(Error::Unsupported(_))));
+
+        let span = |start, count, step| Span { start, count, step };
+        let read = |spans: &[Span], bytes: usize| array.read(spans, &mut vec![0; bytes], 1);
+        assert!(read(&[span(0, 2, 1), span(0, 2, 2)], 8).is_ok());
+        let wrong: [(&[Span], usize); 6] = [
+            (&[span(0, 2, 1)], 4),
+            (&[span(0, 2, 1), span(1, 3, 1)], 12),
+            (&[span(0, 3, 1), span(0, 3, 1)], 18),
+            (&[span(0, 2, 1), span(0, 2, 0)], 8),
+            (&[span(0, 2, 1), span(1, 2, usize::MAX)], 8),
+            (&[span(0, 2, 1), span(0, 3, 1)], 10),
+        ];
+        for (spans, bytes) in wrong {
+            let error = read(spans, bytes).unwrap_err();
+            assert!(matches!(error, Error::Argument(_)), "{spans:?}: {error}");
+        }
+        let rows = |axes, rows: &[u64]| array.read_rows(axes, rows, &[], &mut vec![0; rows.len() * 2], 1);
+        assert!(rows(2, &[5, 0]).is_ok());
+        assert!(matches!(rows(2, &[6]), Err(Error::Argument(_))));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

@@ -195,3 +195,26 @@ pub(crate) fn volume(shape: &[usize]) -> Result<usize> {
         .filter(|&n| n <= isize::MAX as usize >> 8);
     volume.ok_or_else(|| damaged!("no cell can have the shape {shape:?}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_section_stays_inside_of_its_cells() {
+        let span = |start, count, step| Span { start, count, step };
+        let section = |first, second| Section::new(&[4, 3], vec![first, second]);
+        assert_eq!(section(span(1, 2, 2), span(0, 3, 1)).unwrap().len(), 6);
+        assert!(section(span(9, 0, 1), span(0, 3, 1)).unwrap().is_empty());
+        for wrong in [
+            span(0, 5, 1),
+            span(4, 1, 1),
+            span(1, 3, 2),
+            span(0, 2, 0),
+            span(1, 3, usize::MAX),
+        ] {
+            assert!(section(span(0, 4, 1), wrong).is_err(), "{wrong:?}");
+        }
+        assert!(Section::new(&[4, 3], vec![span(0, 4, 1)]).is_err());
+    }
+}

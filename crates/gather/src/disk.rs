@@ -363,7 +363,7 @@ pub fn in_order(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::os::unix::fs::FileExt;
+    use std::io::{Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
@@ -380,6 +380,11 @@ mod tests {
         fs::write(&path, BYTES).unwrap();
         let other = fs::File::options().write(true).open(&path).unwrap();
         (Kept::new(Disk::open(path).unwrap()), other)
+    }
+
+    fn write(mut file: &fs::File, bytes: &[u8], at: u64) {
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(bytes).unwrap();
     }
 
     /// Read everything while something happens in each try, and count them.
@@ -400,7 +405,7 @@ mod tests {
     fn whatever_was_read_during_a_change_is_read_again() {
         let (file, other) = file("again");
         let cut = || other.set_len(100).unwrap();
-        let restore = || other.write_all_at(&BYTES[100..], 100).unwrap();
+        let restore = || write(&other, &BYTES[100..], 100);
         for _ in 0..5 {
             // The size is the same as before, and so may be the time if the last change was just now.
             let (found, tries) = read(&file, |i| {
@@ -432,13 +437,13 @@ mod tests {
     #[test]
     fn a_file_that_changes_all_the_time_is_an_error_unless_the_same_stays_there() {
         let (file, other) = file("always");
-        let (found, _) = read(&file, |i| other.write_all_at(&[i as u8], 0).unwrap());
+        let (found, _) = read(&file, |i| write(&other, &[i as u8], 0));
         assert!(found.unwrap_err().to_string().contains("all the time"));
-        other.write_all_at(&[7], 0).unwrap();
+        write(&other, &[7], 0);
         // Another program makes it longer.
         let end = Cell::new(BYTES.len() as u64);
         let (found, tries) = read(&file, |_| {
-            other.write_all_at(&[8; 50], end.replace(end.get() + 50)).unwrap();
+            write(&other, &[8; 50], end.replace(end.get() + 50));
         });
         assert!(found.unwrap() == BYTES && tries >= 3);
         fs::remove_file(file.0.lock().unwrap().file().path()).unwrap();
@@ -459,7 +464,7 @@ mod tests {
                     if is_done.load(Relaxed) {
                         break;
                     }
-                    other.write_all_at(&vec![i; SIZE], 0).unwrap();
+                    write(&other, &vec![i; SIZE], 0);
                     thread::sleep(Duration::from_millis(60));
                 }
             });

@@ -74,20 +74,6 @@ pub enum Values {
 }
 
 impl Values {
-    pub fn len(&self) -> usize {
-        match self {
-            Values::Bool(values) => values.len(),
-            Values::Int(values) => values.len(),
-            Values::Float(values) => values.len(),
-            Values::Complex(values) => values.len(),
-            Values::String(values) => values.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     fn read(io: &mut AipsIo, dtype: DataType, n: usize) -> Result<Values> {
         use DataType::*;
         Ok(match dtype {

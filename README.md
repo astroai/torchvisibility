@@ -15,6 +15,7 @@ part.frequencies, part.polarizations  # hertz, and ['XX', 'YY']
 part[:1000]  # a dict of tensors: vis, flags, weights and uvw
 part[[7, 3, 900], 10:20, "XX"]  # rows in any order, ten channels, one polarization
 part.read(slice(0, 512), quantities=["vis", "uvw", "time", "antenna1", "antenna2"], dtypes={"uvw": "float32"})
+batch = part[:512]
 part.read(slice(512, 1024), out=batch)  # into tensors that are there already
 part.read(slice(512, 1024), device="cuda")  # to a GPU
 part.read(data="CORRECTED_DATA")  # part.data has the names
@@ -25,11 +26,22 @@ Whatever the file is, the numbers mean the same: one sign for the phases, metres
 move.
 [docs/conventions.md](docs/conventions.md) has the details, and what is refused. It never guesses.
 
+- [Coming from another library](docs/coming-from.md): what casacore, pyuvdata and XRADIO call it, and what it is here
+- [Training](docs/training.md): batches, processes, GPUs, JAX
+- [Servers](docs/servers.md): observations that stay in a cloud
+- Examples: [an image of the sky](examples/image.py), [a network that finds interference](examples/learn_flags.py), [the
+  gains of antennas](examples/calibrate.py) with JAX, and [what is in a file](crates/torchvisibility/examples/summary.rs)
+  in Rust
+
 ## Training
 
-An observation and its parts can be pickled, and are safe to use from several threads and processes:
+An observation and its parts can be pickled, and are safe to use from several threads and processes.
+[docs/training.md](docs/training.md) has more of this:
 
 ```python
+import torch
+
+
 class Batches(torch.utils.data.Dataset):
     def __init__(self, part, size):
         self.part, self.size = part, size
@@ -47,6 +59,8 @@ loader = torch.utils.data.DataLoader(Batches(part, 4096), batch_size=None, shuff
 A read uses all processors, or as many as `threads=` says. On a disk or a network that takes a while to answer, it asks
 for what comes next before it needs it.
 
+## Files that change
+
 If another program writes to a file during a read, all of it is read again, so that no answer mixes two versions of a
 file. There is an error if the changes do not stop, and if another observation has taken the place of the open one. In
 Zarr, this holds for each chunk. A program that changes something with several writes can leave it half done between
@@ -57,26 +71,17 @@ A file in UVH5 that a program has open to write, or has never closed, is an erro
 `tv.open(path, while_written=True)` reads what is in it so far, for example while a correlator still adds rows. An
 observation keeps the rows that it had when it was opened, so open it again to see more.
 
-Batches of a few rows often come from the same compressed chunk of Zarr or HDF5. What is unpacked for the second
-time stays in memory for the next batch, up to 256 MB in each process. `tv.keep_unpacked(bytes)` changes that limit, and
-0 keeps nothing.
-
 ## Servers
 
 Measurement Sets of version 4 and files of UVH5 can stay where they are:
 
-```python
+```py
 observation = tv.open("s3://bucket/observation.ps.zarr")  # or https://, gs:// and all others that fsspec knows
 observation = tv.open(fsspec.get_mapper("s3://bucket/observation.ps.zarr", profile="mine"))  # with options
-observation = tv.open(upath.UPath("s3://bucket/observation.uvh5"))
 ```
 
 `pip install torchvisibility[remote]` adds fsspec, and s3fs or gcsfs are for these clouds. Only the chunks that a read
-needs travel, many at the same time, and ahead of time. An answer that fails is asked for up to four times. A store
-opens quickest if it has a summary of its metadata, which xradio and `zarr.consolidate_metadata` write.
-
-What lies on a server must not change while it is open: nobody could notice. Copy Measurement Sets of version 2 and
-UVFITS to a disk first.
+needs travel, many at the same time, and ahead of time. What is open must not change there: nobody could notice.
 
 ## Tables and stores
 
@@ -88,6 +93,7 @@ table.columns, table.keywords, table.subtables
 table["SIGMA"][:100]
 table.subtable("SPECTRAL_WINDOW")["NAME"].read()  # a list of str
 
+part = tv.open("observation.ps.zarr").parts[0]
 group = tv.Group(part.path)  # a part of a Measurement Set v4, or any other store of Zarr, version 2 or 3
 group.groups, group.attributes
 group["weather_xds/TEMPERATURE"][...]
@@ -114,7 +120,8 @@ for part in &observation.parts {
 # Ok::<_, bolide_base::Error>(())
 ```
 
-`Observation::open_with` has options, and `Observation::open_from` takes anything that has the trait `zarray::far::Store`, such as a client of a server.
+`Observation::open_with` has options, and `Observation::open_from` takes anything that has the trait
+`zarray::far::Store`, such as a client of a server.
 
 It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` (HDF5, and the decoders for Zarr).
 
@@ -126,6 +133,7 @@ It stands on two others: `bolide-base` (arrays, threads, files) and `torchhdf5` 
     maturin develop --release
     pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
     python benchmarks/read.py FILE  # speed, next to other libraries; far.py is for stores on a server
+    cargo test --release && cargo clippy --all-targets --features torchvisibility/python
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
     python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
 

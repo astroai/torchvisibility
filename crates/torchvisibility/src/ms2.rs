@@ -20,8 +20,41 @@ const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "
 /// Before anything is read, no more bytes than this are asked for from a file.
 const SMALL: u64 = 1 << 20;
 const DAY: f64 = 86400.0;
-/// What the numbers in the table POLARIZATION mean, from 1 on.
-const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "RL", "LR", "LL", "XX", "XY", "YX", "YY"];
+/// What the numbers in the table POLARIZATION mean, from 1 on. The class `Stokes` of casacore has them.
+const POLARIZATIONS: [&str; 32] = [
+    "I",
+    "Q",
+    "U",
+    "V",
+    "RR",
+    "RL",
+    "LR",
+    "LL",
+    "XX",
+    "XY",
+    "YX",
+    "YY",
+    "RX",
+    "RY",
+    "LX",
+    "LY",
+    "XR",
+    "XL",
+    "YR",
+    "YL",
+    "PP",
+    "PQ",
+    "QP",
+    "QQ",
+    "RCircular",
+    "LCircular",
+    "Linear",
+    "Ptotal",
+    "Plinear",
+    "PFtotal",
+    "PFlinear",
+    "Pangle",
+];
 
 pub fn open(path: &Path) -> Result<Observation> {
     let table = Table::open(path)?;
@@ -34,6 +67,7 @@ pub fn open(path: &Path) -> Result<Observation> {
     ask(path)?;
     let time = table.column("TIME")?;
     check_unit(&time, "s")?;
+    check_unit(&table.column("EXPOSURE")?, "s")?;
     check_unit(&table.column("UVW")?, "m")?;
     let (telescopes, directions) = (table.subtable("OBSERVATION")?, table.subtable("FIELD")?);
     let fields = Arc::new(Later::new(move || fields(&directions)));
@@ -120,12 +154,17 @@ fn reference(column: &Column) -> Option<&str> {
 }
 
 fn antennas(table: &Table) -> Result<Antennas> {
-    let (rows, position) = (Rows::Range(0..table.rows()), table.column("POSITION")?);
+    let (rows, position, diameter) = (
+        Rows::Range(0..table.rows()),
+        table.column("POSITION")?,
+        table.column("DISH_DIAMETER")?,
+    );
     check_unit(&position, "m")?;
+    check_unit(&diameter, "m")?;
     Ok(Antennas {
         names: texts(&table.column("NAME")?, &rows)?,
         positions: position.values(&rows)?,
-        diameters: table.column("DISH_DIAMETER")?.values(&rows)?,
+        diameters: diameter.values(&rows)?,
     })
 }
 
@@ -314,6 +353,9 @@ fn parts(table: &Table, fields: &Arc<Later<Vec<Field>>>) -> Result<Vec<Arc<Part>
     let (windows, setups) = (table.subtable("SPECTRAL_WINDOW")?, table.subtable("POLARIZATION")?);
     let names = DATA.iter().filter(|name| table.has_column(name));
     let data: Vec<_> = names.map(|name| name.to_string()).collect();
+    let (frequencies, widths) = (windows.column("CHAN_FREQ")?, windows.column("CHAN_WIDTH")?);
+    check_unit(&frequencies, "Hz")?;
+    check_unit(&widths, "Hz")?;
     let mut parts = Vec::new();
     for (number, (n, all)) in count_kinds(kinds.array::<i32>(&Rows::Range(0..table.rows()))?.numbers()) {
         let kind = u64::try_from(number)
@@ -330,7 +372,6 @@ fn parts(table: &Table, fields: &Arc<Later<Vec<Field>>>) -> Result<Vec<Arc<Part>
             Ok::<_, Error>(Rows::Range(place..place + 1))
         };
         let window = place("SPECTRAL_WINDOW_ID")?;
-        check_unit(&windows.column("CHAN_FREQ")?, "Hz")?;
         let codes = setups.column("CORR_TYPE")?.values::<i32>(&place("POLARIZATION_ID")?)?;
         let name = |&code: &i32| match usize::try_from(i64::from(code) - 1)
             .ok()
@@ -352,8 +393,8 @@ fn parts(table: &Table, fields: &Arc<Later<Vec<Field>>>) -> Result<Vec<Arc<Part>
         parts.push(Arc::new(Part {
             path: table.path().to_owned(),
             frequency_frame: frame.copied().unwrap_or_default().to_owned(),
-            frequencies: windows.column("CHAN_FREQ")?.values(&window)?,
-            channel_widths: windows.column("CHAN_WIDTH")?.values(&window)?,
+            frequencies: frequencies.values(&window)?,
+            channel_widths: widths.values(&window)?,
             polarizations: codes.iter().map(name).collect(),
             mixed_polarizations: Vec::new(),
             data: data.clone(),
@@ -612,4 +653,23 @@ fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8], threads: usize) ->
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Large results go to memory past the caches of most processors, and small ones do not.
+    #[test]
+    fn repeated_numbers_are_the_same_for_every_size() {
+        for (rows, n) in [(3, 1), (2000, 7), (3000, 5000)] {
+            let from: Vec<u8> = (0..rows * 8).map(|i| (i % 251) as u8).collect();
+            // The memory has to be in use before, or nothing goes past the caches.
+            let mut out = vec![1; from.len() * n];
+            repeat(&from, 8, n, &mut out, 4).unwrap();
+            for (from, out) in from.chunks(8).zip(out.chunks(8 * n)) {
+                assert!(out.chunks(8).all(|out| out == from), "{rows} rows, {n} times");
+            }
+        }
+    }
 }

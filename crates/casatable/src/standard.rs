@@ -438,6 +438,6 @@ impl StorageManager for Standard {
         self.sets[self.columns[column].set]
             .last_rows
             .first()
-            .map_or(1, |&last| last + 1)
+            .map_or(1, |&last| last.saturating_add(1))
     }
 }

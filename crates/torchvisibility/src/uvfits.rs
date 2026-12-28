@@ -88,6 +88,7 @@ fn read(path: &Path, file: Disk) -> Result<(Observation, u64)> {
             positions: positions(table)?,
             diameters: table
                 .numbers("DIAMETER")?
+                .filter(|(_, count)| *count == 1)
                 .map(|(numbers, _)| numbers)
                 .unwrap_or_default(),
         },
@@ -125,12 +126,14 @@ fn positions(table: &Table) -> Result<Vec<f64>> {
 }
 
 fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
-    let frame = |epoch: Option<f64>| match (main.text("RADESYS"), epoch) {
+    let name = main.text("RADESYS").or(main.text("RADECSYS"));
+    // Without a name, the FITS standard goes by the year, and takes ICRS for files that do not say anything.
+    let frame = |epoch: Option<f64>| match (name, epoch) {
         (Some(name), epoch) => crate::observation::frame(name, epoch),
-        (None, Some(1950.0)) => "B1950".to_owned(),
-        (None, Some(2000.0)) => "J2000".to_owned(),
-        // This is what the FITS standard says about files that do not say anything.
-        _ => "ICRS".to_owned(),
+        (None, None) => "ICRS".to_owned(),
+        (None, Some(..=0.0)) => String::new(),
+        (None, Some(..1984.0)) => crate::observation::frame("FK4", epoch),
+        (None, Some(_)) => crate::observation::frame("FK5", epoch),
     };
     if let Some(table) = sources {
         let (names, epochs) = (table.texts("SOURCE")?, table.numbers("EPOCH")?);

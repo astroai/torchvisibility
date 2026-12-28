@@ -147,19 +147,32 @@ def test_other_ways_to_write_it(server, encoding, tmp_path):
     assert_same(everything(far, [7, 3], slice(2)), everything(near, [7, 3], slice(2)))
 
 
+def in_time(server, trips, call):
+    """What `call` returns, if it takes less time than so many answers one after the other. Other tests need the processor
+    as well, so one of a few tries has to be quick enough."""
+    for _ in range(5):
+        server.take()
+        begin = time.perf_counter()
+        found = call()
+        took = time.perf_counter() - begin
+        if took < trips * server.delay:
+            return found
+    pytest.fail(f"it took {took:.2f} seconds, and one answer takes {server.delay}")
+
+
 def test_few_round_trips(server):
     address = link(server, SMALL)
     fsspec.filesystem("http")
     server.delay = 0.2
-    begin = time.perf_counter()
-    observation = tv.open(address)
-    # One for the descriptions, and one for all small arrays.
-    assert time.perf_counter() - begin < 3 * server.delay
+
+    def read():
+        part = tv.open(address).parts[0]
+        part.read(slice(3), quantities=part.quantities)
+        return part
+
+    # One for the descriptions, one for all small arrays, and one for the first rows.
+    part = in_time(server, 4, read)
     assert server.most > 20
-    begin = time.perf_counter()
-    part = observation.parts[0]
-    part.read(slice(3), quantities=part.quantities)
-    assert time.perf_counter() - begin < 2 * server.delay
     # The rest of the chunks is here now.
     server.take()
     part.read(slice(3, 6), quantities=part.quantities)
@@ -184,9 +197,7 @@ def test_few_round_trips_for_many_chunks(server, tmp_path, cores):
         os.sched_setaffinity(0, {min(before)})
     try:
         server.delay = 0.3
-        begin = time.perf_counter()
-        observation = tv.open(address)
-        assert time.perf_counter() - begin < 3 * server.delay
+        observation = in_time(server, 3, lambda: tv.open(address))
     finally:
         os.sched_setaffinity(0, before)
     assert len(observation.parts) == 3

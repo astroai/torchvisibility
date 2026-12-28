@@ -21,6 +21,17 @@ Visibilities keep the type of the file: `complex64` nearly always, `complex128` 
 integers, as HERA writes them, become `complex128`, because `complex64` cannot hold all of them exactly. Another type is
 yours if you ask for it: `dtypes={"vis": "complex64"}`.
 
+## The phases
+
+A source with the flux S, in the direction that is `l` to the east and `m` to the north of where the phases are zero, has
+the visibilities
+
+    vis = S * exp(+2i * pi * (u * l + v * m + w * (n - 1)) * frequency / c)        n = sqrt(1 - l**2 - m**2)
+
+with `u, v, w = uvw` in metres. This is what Measurement Sets have, whatever some descriptions of the format say about the
+sign. A test finds it in an observation of ALMA: only so do neighbouring pointings see the same clouds in the same places.
+Gains of antennas turn it into `g[antenna1] * vis * conj(g[antenna2])`.
+
 ## Rows
 
 A row is one pair of antennas at one time.
@@ -28,6 +39,8 @@ A row is one pair of antennas at one time.
 - A Measurement Set has rows in any order, and a part has those with the same `DATA_DESC_ID`, in the order of the file.
 - Version 4 has a grid of times and baselines, and rows go through it with the baselines first. The grid can have places
   that nobody observed. Their numbers are NaN, and **their flags are True here**, although the file does not flag them.
+- `part[rows]` takes a number, a slice, or numbers or booleans in a list or a tensor. A list with one number is still a
+  list, so the first axis stays. Booleans say of each row whether it is wanted, and there have to be as many as rows.
 
 ## Directions
 
@@ -44,6 +57,10 @@ they were at first.
 - XRADIO adds such an offset to longitude and latitude. So its files of version 4 can be up to half an arcsecond away from
   that for the outer pointings of a mosaic. `torchvisibility` gives what the file has.
 - **Measurement Set v4** and **UVH5** have a direction for each time. Rows with other times give an error.
+- **UVFITS and UVH5** can have a proper motion for a source, and where it seems to be at the time of the observation.
+  Neither is applied: `field_directions` is the place in the catalog.
+- If UVFITS does not name the frame, the year in `EPOCH` tells it, as the FITS standard says: `B1950` for 1950, `J2000` for
+  2000, `FK5 at 2015.25` for such a year, and `ICRS` if there is no year at all.
 - The ephemeris may not say its frame. CASA takes `APP` then, XRADIO `ICRS`, and `field_frames` is empty.
 - If there is no ephemeris, or it does not reach the time, reading `direction` is an error and `field_directions` is NaN.
   Everything else can be read. A damaged ephemeris is an error for all that is known about the fields.
@@ -95,4 +112,5 @@ These are errors that say what the file has, because the numbers would be wrong 
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes
   a new number only there, and does not see these rows itself without it;
 - fields that follow an ephemeris and have rates of their own, because CASA leaves the ephemeris out then;
-- UVH5 with polarizations of their own for each spectral window, or with antennas that are not on the Earth.
+- UVH5 with visibilities that are no complex numbers, with polarizations of their own for each spectral window, or with
+  antennas that are not on the Earth.

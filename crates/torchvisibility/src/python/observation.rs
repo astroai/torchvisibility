@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, DType, Element, pool};
+use bolide_base::{Array, DType, Element, Error, pool};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyEllipsis, PyTuple};
 
 use super::far::{Name, Source, away, name};
 use super::goal::Goal;
@@ -257,15 +257,24 @@ impl PyPart {
     }
 
     fn __getitem__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        const AXES: usize = 3;
         let keys: Vec<_> = match key.cast::<PyTuple>() {
             Ok(tuple) => tuple.iter().collect(),
             Err(_) => vec![key.clone()],
         };
-        if keys.len() > 3 {
+        let is_rest = |key: &&Bound<'_, PyAny>| key.is_instance_of::<PyEllipsis>();
+        let rest = keys.iter().filter(is_rest).count();
+        if rest > 1 || keys.len() - rest > AXES {
             return Err(PyIndexError::new_err("a part has rows, channels and polarizations"));
         }
-        let mut keys = keys.iter();
-        let (rows, channels, polarizations) = (keys.next(), keys.next(), keys.next());
+        // Three dots stand for all axes that nobody names.
+        let missing = AXES + rest - keys.len();
+        let mut keys = keys.iter().flat_map(|key| match is_rest(&key) {
+            true => vec![None; missing],
+            false => vec![Some(key)],
+        });
+        let mut next = || keys.next().flatten();
+        let (rows, channels, polarizations) = (next(), next(), next());
         self.read(
             py,
             rows,
@@ -335,6 +344,7 @@ impl PyPart {
                 usual.map(|(name, _)| name.to_string()).collect()
             }
         };
+        check_names(&names, dtypes, out)?;
         let threads = threads.unwrap_or_else(pool::available);
         let (mut made, mut givens) = (Vec::new(), Vec::new());
         for name in &names {
@@ -378,6 +388,7 @@ impl PyPart {
                 };
                 outputs.push((*quantity, *dtype, bytes));
             }
+            check_places(&outputs)?;
             part.read(&selection, outputs, threads)
         })?;
         let result = PyDict::new(py);
@@ -480,6 +491,41 @@ impl PyPart {
         }
         let (start, count) = (places.first().copied().unwrap_or(0), places.len());
         Ok((Span { start, count, step }, true))
+    }
+}
+
+/// Nothing that somebody asks for may be passed over, such as a name with a mistake in it.
+fn check_names(names: &[String], dtypes: Option<&Bound<'_, PyDict>>, out: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+    if let Some(twice) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
+        return Err(PyValueError::new_err(format!("{} is there twice", names[twice])));
+    }
+    for name in out.into_iter().flat_map(|out| out.keys()) {
+        let name = name.extract::<String>()?;
+        if !names.contains(&name) {
+            let text = format!("there is a tensor for {name}, which is not among the quantities");
+            return Err(PyValueError::new_err(text));
+        }
+    }
+    // Types can be the same for all files, also for those that do not have every quantity.
+    for name in dtypes.into_iter().flat_map(|dtypes| dtypes.keys()) {
+        let name = name.extract::<String>()?;
+        if !QUANTITIES.iter().any(|(other, _)| *other == name) {
+            return Err(PyValueError::new_err(format!(
+                "there is a type for {name}, which is no quantity"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Two results in the same memory would destroy each other, while several threads write to them.
+fn check_places(outputs: &[(Quantity, DType, &mut [u8])]) -> bolide_base::Result<()> {
+    let mut places: Vec<_> = outputs.iter().map(|(.., bytes)| bytes.as_ptr_range()).collect();
+    places.retain(|place| !place.is_empty());
+    places.sort_by_key(|place| place.start);
+    match places.windows(2).any(|pair| pair[1].start < pair[0].end) {
+        true => Err(Error::Argument("two of the tensors in out share their memory".into())),
+        false => Ok(()),
     }
 }
 

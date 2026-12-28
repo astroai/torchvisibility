@@ -1,13 +1,14 @@
 """Version 2 of the Measurement Set has to give what python-casacore finds in its tables."""
 
 import pickle
+import shutil
 
 import numpy as np
 import pytest
 import torch
 import torchvisibility as tv
+from casacore.tables import default_ms, makearrcoldesc, makescacoldesc, maketabdesc, taql
 from casacore.tables import table as open_table
-from casacore.tables import taql
 from conftest import corpus
 
 NAMES = "? I Q U V RR RL LR LL XX XY YX YY".split()
@@ -167,3 +168,224 @@ def test_jax(observation):
     np.testing.assert_array_equal(found["uvw"], expected["uvw"].astype("f4"))
     with jax.enable_x64(True):
         np.testing.assert_array_equal(part[:10]["uvw"], expected["uvw"])
+
+
+@pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
+def test_a_selection_is_a_measurement_set(observation, tmp_path):
+    """casacore writes only the numbers of the rows then, and the subtables are those of the whole."""
+    taql(
+        f"select from {observation} where ANTENNA1 == 2 or SCAN_NUMBER > 60 orderby ANTENNA2 giving {tmp_path}/some.ms"
+    )
+    assert not (tmp_path / "some.ms" / "ANTENNA").exists()
+    ours, theirs = tv.open(tmp_path / "some.ms", library="numpy"), open_table(str(tmp_path / "some.ms"), ack=False)
+    whole = tv.open(observation, library="numpy")
+    assert ours.antenna_names == whole.antenna_names and ours.field_names == whole.field_names
+    kinds = np.unique(theirs.getcol("DATA_DESC_ID"))
+    assert 0 < theirs.nrows() < sum(map(len, whole.parts)) and len(ours.parts) == len(kinds)
+    for kind, part in zip(kinds, ours.parts):
+        assert_same_part(part, taql(f"select from {tmp_path}/some.ms where DATA_DESC_ID == {kind}"))
+
+
+@pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
+def test_several_sets_in_a_row(observation, tmp_path):
+    """CASA calls this a Multi-MS. Its subtables are those of the first set, except for some that go on in the others."""
+    for name, scans in [("a.ms", "SCAN_NUMBER < 40"), ("b.ms", "SCAN_NUMBER >= 40")]:
+        taql(f"select from {observation} where {scans} giving {tmp_path}/{name} as plain")
+    both = [str(tmp_path / name) for name in ("a.ms", "b.ms")]
+    with open_table(both, ack=False, concatsubtables=["HISTORY"]) as theirs:
+        theirs.rename(str(tmp_path / "all.ms"))
+        history = theirs.getkeyword("HISTORY")
+    table = tv.Table(tmp_path / "all.ms")
+    texts = [tv.Table(f"{path}/HISTORY")["MESSAGE"].read() for path in both]
+    assert table.subtable("HISTORY")["MESSAGE"].read() == texts[0] + texts[1], history
+    ours, whole = tv.open(tmp_path / "all.ms", library="numpy"), tv.open(observation, library="numpy")
+    assert ours.antenna_names == whole.antenna_names and len(ours.parts) == len(whole.parts)
+    for one, other in zip(ours.parts, whole.parts):
+        found, expected = one.read(quantities=one.quantities), other.read(quantities=other.quantities)
+        for quantity, values in expected.items():
+            np.testing.assert_array_equal(found[quantity], values, err_msg=quantity)
+        rows = np.random.default_rng(1).permutation(len(one))[:300]
+        np.testing.assert_array_equal(one[rows]["vis"], expected["vis"][rows])
+
+
+@pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
+def test_what_an_observation_says_about_itself(observation):
+    ours = tv.open(observation, library="numpy")
+    assert repr(ours) == f"Observation({observation}, Measurement Set v2, EVLA, {len(ours.parts)} parts)"
+    part = ours.parts[0]
+    frequencies = f"{part.frequencies[0] / 1e6:.6f} to {part.frequencies[-1] / 1e6:.6f}"
+    assert repr(part) == f"Part({len(part)} rows, {part.shape[1]} channels from {frequencies} MHz, RR RL LR LL)"
+    assert part
+    for library in (None, "torch", "jax", "numpy"):
+        ours = tv.open(observation, library)
+        copy = pickle.loads(pickle.dumps(ours))
+        one, other = (each.parts[0].read(slice(1), quantities=["vis"])["vis"] for each in (ours, copy))
+        assert repr(copy) == repr(ours) and type(one) is type(other)
+
+
+def make(path, rows=60, channels=8, codes=(9, 12), endian="little", **others):
+    """A small set of one spectral window, with random numbers. `others` are values for columns, by their names."""
+    random = np.random.default_rng(5)
+    cell = (channels, len(codes))
+    tiles = {"dataManagerType": "TiledColumnStMan", "dataManagerGroup": "data", "option": 5, "shape": list(cell)}
+    data = makearrcoldesc("DATA", 0j, valuetype="complex", shape=list(cell), ndim=2)
+    data["desc"].update(tiles)
+    values = {
+        "DATA": random.normal(size=(rows, *cell, 2)).astype("f4").view("c8")[..., 0],
+        "FLAG": random.random((rows, *cell)) < 0.2,
+        "FLAG_ROW": random.random(rows) < 0.1,
+        "WEIGHT": random.random((rows, len(codes))).astype("f4"),
+        "UVW": random.normal(size=(rows, 3)) * 100,
+        "TIME": 5e9 + np.arange(rows) // 3,
+        "ANTENNA1": np.arange(rows) % 3 // 2,
+        "ANTENNA2": 1 + (np.arange(rows) % 3 + 1) // 2,
+        "FIELD_ID": np.arange(rows) % 2,
+    }
+    rows_of = {
+        "ANTENNA": {"NAME": ["A", "B", "C"], "POSITION": random.normal(size=(3, 3)), "DISH_DIAMETER": [13.5] * 3},
+        "DATA_DESCRIPTION": {"SPECTRAL_WINDOW_ID": [0], "POLARIZATION_ID": [0]},
+        "FIELD": {"NAME": ["one", "two"], "PHASE_DIR": np.array([[[0.1, 0.2]], [[0.3, 0.4]]]), "TIME": [5e9, 5e9]},
+        "OBSERVATION": {"TELESCOPE_NAME": ["TEST"]},
+        "POLARIZATION": {"CORR_TYPE": np.array([codes], "i4")},
+        "SPECTRAL_WINDOW": {
+            "CHAN_FREQ": 1e9 + 1e6 * np.arange(channels)[None],
+            "CHAN_WIDTH": np.full((1, channels), 1e6),
+        },
+    }
+    with default_ms(str(path), maketabdesc([data])) as table:
+        table.addrows(rows)
+        for name, value in (values | {name: value for name, value in others.items() if name in values}).items():
+            table.putcol(name, value)
+    for name, columns in rows_of.items():
+        with open_table(f"{path}/{name}", readonly=False, ack=False) as table:
+            table.addrows(len(next(iter(columns.values()))))
+            for column, value in columns.items():
+                table.putcol(column, others.get(f"{name}/{column}", value))
+    if endian == "big":
+        with open_table(str(path), ack=False) as table:
+            table.copy(f"{path}.big", deep=True, endian="big").close()
+        shutil.rmtree(path)
+        shutil.move(f"{path}.big", path)
+    return values
+
+
+@pytest.mark.parametrize("endian", ["little", "big"])
+def test_large_results_in_memory_of_the_caller(tmp_path, endian):
+    """These go past the caches of the processor, also when one weight becomes those of all channels."""
+    values = make(tmp_path / "a.ms", rows=800, channels=4000, endian=endian)
+    part = tv.open(tmp_path / "a.ms").parts[0]
+    out = {"vis": torch.ones(part.shape, dtype=torch.complex64), "weights": torch.ones(part.shape)}
+    out["flags"] = torch.ones(part.shape, dtype=torch.bool)
+    for threads in (1, 4):
+        part.read(out=out, threads=threads)
+        assert torch.equal(out["vis"], torch.from_numpy(values["DATA"]))
+        weights = torch.from_numpy(values["WEIGHT"])
+        assert torch.equal(out["weights"], weights[:, None].expand(part.shape))
+        assert torch.equal(out["flags"], torch.from_numpy(values["FLAG"] | values["FLAG_ROW"][:, None, None]))
+        for value in out.values():
+            value.zero_()
+
+
+def test_a_set_that_was_made_here(tmp_path):
+    values = make(tmp_path / "a.ms", codes=(1, 99))
+    ours = tv.open(tmp_path / "a.ms", library="numpy")
+    assert (ours.telescope, ours.antenna_names, ours.field_names) == ("TEST", ["A", "B", "C"], ["one", "two"])
+    assert ours.field_frames == ["J2000", "J2000"] and ours.parts[0].polarizations == ["I", "code 99"]
+    np.testing.assert_array_equal(ours.field_directions, [[0.1, 0.2], [0.3, 0.4]])
+    found = ours.parts[0].read(quantities=["vis", "field", "antenna1"])
+    np.testing.assert_array_equal(found["vis"], values["DATA"])
+    np.testing.assert_array_equal(found["field"], values["FIELD_ID"])
+
+
+def test_names_of_polarizations(tmp_path):
+    make(tmp_path / "a.ms", codes=range(1, 34))
+    names = "I Q U V RR RL LR LL XX XY YX YY RX RY LX LY XR XL YR YL PP PQ QP QQ RCircular LCircular Linear"
+    names += " Ptotal Plinear PFtotal PFlinear Pangle"
+    ours = tv.open(tmp_path / "a.ms").parts[0]
+    assert ours.polarizations == [*names.split(), "code 33"]
+    assert ours[:5, 2, ["RX", "RY"]]["vis"].shape == (5, 2)
+
+
+def of_column(path, name, change):
+    """Change the keywords of a column, as in `FIELD/PHASE_DIR`."""
+    table, _, column = f"/{name}".rpartition("/")
+    with open_table(f"{path}{table}", readonly=False, ack=False) as table:
+        keywords = table.getcolkeywords(column)
+        change(keywords)
+        table.putcolkeywords(column, keywords)
+
+
+@pytest.mark.parametrize(
+    ("column", "unit"),
+    [
+        ("UVW", "km"),
+        ("TIME", "d"),
+        ("EXPOSURE", "ms"),
+        ("SPECTRAL_WINDOW/CHAN_FREQ", "GHz"),
+        ("SPECTRAL_WINDOW/CHAN_WIDTH", "kHz"),
+        ("ANTENNA/DISH_DIAMETER", "cm"),
+        ("ANTENNA/POSITION", "km"),
+        ("FIELD/PHASE_DIR", "deg"),
+    ],
+)
+def test_other_units(tmp_path, column, unit):
+    """These numbers would be wrong without a word."""
+    make(tmp_path / "a.ms")
+    of_column(tmp_path / "a.ms", column, lambda keywords: keywords.update(QuantumUnits=[unit]))
+    with pytest.raises(NotImplementedError, match=f"{column.split('/')[-1]}: the unit is .*{unit}"):
+        assert tv.open(tmp_path / "a.ms").field_directions is None
+
+
+def test_frames_of_fields(tmp_path):
+    """The column can have one frame for all, or say which other column has them, as names or as numbers."""
+    path = tmp_path / "a.ms"
+    make(path)
+    with open_table(f"{path}/FIELD", readonly=False, ack=False) as table:
+        table.addcols(maketabdesc([makescacoldesc("NAMES", ""), makescacoldesc("CODES", 0)]))
+        table.putcol("NAMES", ["B1950", "ICRS"])
+        table.putcol("CODES", np.array([21, 7], "i4"))
+    codes = {"TabRefTypes": ["J2000", "ICRS", "AZEL"], "TabRefCodes": np.array([0, 21, 7], "u4")}
+    for about, frames in [
+        ({"Ref": "ICRS"}, ["ICRS", "ICRS"]),
+        ({"VarRefCol": "NAMES"}, ["B1950", "ICRS"]),
+        ({"VarRefCol": "CODES", **codes}, ["ICRS", "AZEL"]),
+        ({"VarRefCol": "CODES"}, ["", ""]),
+        ({}, ["", ""]),
+    ]:
+        of_column(
+            path,
+            "FIELD/PHASE_DIR",
+            lambda keywords, about=about: keywords.update(MEASINFO={"type": "direction", **about}),
+        )
+        assert tv.open(path).field_frames == frames
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"DATA_DESCRIPTION/SPECTRAL_WINDOW_ID": [3]}, "there is no row 3"),
+        ({"DATA_DESCRIPTION/POLARIZATION_ID": [-1]}, "POLARIZATION_ID is -1 in row 0"),
+        ({"OTHER": 7}, "row 5 has the data description 7, which is not there"),
+        ({"ORDER": 2}, "field 0 has 2 angles for its direction"),
+    ],
+)
+def test_contradictions(tmp_path, change, message):
+    make(tmp_path / "a.ms", **change)
+    if "OTHER" in change:
+        with open_table(str(tmp_path / "a.ms"), readonly=False, ack=False) as table:
+            table.putcell("DATA_DESC_ID", 5, 7)
+    if "ORDER" in change:
+        with open_table(f"{tmp_path}/a.ms/FIELD", readonly=False, ack=False) as table:
+            table.putcol("NUM_POLY", np.array([2, 0], "i4"))
+    with pytest.raises((OSError, ValueError), match=message):
+        assert tv.open(tmp_path / "a.ms").field_names is None
+
+
+def test_a_cell_that_nobody_has_written(tmp_path):
+    make(tmp_path / "a.ms")
+    with open_table(str(tmp_path / "a.ms"), readonly=False, ack=False) as table:
+        table.addrows(2)
+    part = tv.open(tmp_path / "a.ms").parts[0]
+    assert part[:60]["flags"].shape == (60, 8, 2)
+    with pytest.raises(OSError, match=r"column FLAG: (nobody has written the cell in row 61|row 61 has no value)"):
+        part[61:]

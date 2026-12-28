@@ -5,6 +5,24 @@ use serde_json::Value;
 
 use crate::error::{argument, damaged, unsupported};
 
+/// The types of numbers that Zarr has.
+const NUMBERS: [DType; 14] = [
+    DType::Bool,
+    DType::Int8,
+    DType::Int16,
+    DType::Int32,
+    DType::Int64,
+    DType::UInt8,
+    DType::UInt16,
+    DType::UInt32,
+    DType::UInt64,
+    DType::Float16,
+    DType::Float32,
+    DType::Float64,
+    DType::Complex64,
+    DType::Complex128,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Number(DType),
@@ -56,6 +74,7 @@ impl Kind {
 
     pub fn version_3(about: &Value) -> Result<Kind> {
         let name = about.as_str().or(about.get("name").and_then(Value::as_str));
+        let number = name.and_then(DType::named).filter(|dtype| NUMBERS.contains(dtype));
         let length = || {
             let length = about.pointer("/configuration/length_bytes").and_then(Value::as_u64);
             let length = length.filter(|length| (1..1 << 18).contains(length));
@@ -67,8 +86,7 @@ impl Kind {
             Some("fixed_length_utf32") => Kind::Letters(length()?.div_ceil(4)),
             Some("null_terminated_bytes") => Kind::Bytes(length()?),
             Some("string") => Kind::Text,
-            Some(name) if DType::named(name).is_some() => Kind::Number(DType::named(name).unwrap()),
-            _ => return Err(unsupported!("there is no type {about}")),
+            _ => Kind::Number(number.ok_or_else(|| unsupported!("there is no type {about}"))?),
         })
     }
 

@@ -355,7 +355,12 @@ impl Part {
             ("polarization", &selection.polarizations, self.polarizations.len()),
         ];
         for (name, span, length) in axes {
-            if span.count > 0 && (span.count - 1).saturating_mul(span.step).saturating_add(span.start) >= length {
+            let last = span
+                .count
+                .saturating_sub(1)
+                .saturating_mul(span.step)
+                .saturating_add(span.start);
+            if span.step == 0 || span.count > 0 && last >= length {
                 return Err(argument!("{span:?} is not inside of the {length} {name}s"));
             }
         }
@@ -403,5 +408,124 @@ impl Part {
             convert(array.bytes(), array.dtype(), out, dtype, threads)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows of a file in memory: every time is the number of its row, all fields are 1, and nothing else is there.
+    struct Rowwise;
+
+    impl Reader for Rowwise {
+        fn has(&self, quantity: Quantity, _data: usize) -> bool {
+            matches!(quantity, Quantity::Vis | Quantity::Time | Quantity::Field)
+        }
+
+        fn dtype(&self, quantity: Quantity, _data: usize) -> DType {
+            match quantity {
+                Quantity::Vis => DType::Complex64,
+                Quantity::Time => DType::Float64,
+                _ => DType::Int32,
+            }
+        }
+
+        fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, _threads: usize) -> Result<()> {
+            for (quantity, out) in outputs {
+                let size = out.len() / selection.rows.len();
+                for (i, out) in out.chunks_mut(size).enumerate() {
+                    match quantity {
+                        Quantity::Time => out.copy_from_slice(&(selection.rows.get(i) as f64).to_ne_bytes()),
+                        Quantity::Field => out.copy_from_slice(&1i32.to_ne_bytes()),
+                        _ => out.fill(0),
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn part() -> Part {
+        let field = |direction| Field {
+            name: "A".to_owned(),
+            direction,
+            frame: "ICRS".to_owned(),
+            motion: None,
+        };
+        Part {
+            path: PathBuf::new(),
+            frequencies: vec![1e9, 2e9, 3e9],
+            channel_widths: vec![1e9; 3],
+            frequency_frame: String::new(),
+            polarizations: vec!["XX".to_owned(), "YY".to_owned()],
+            mixed_polarizations: vec![],
+            data: vec!["DATA".to_owned()],
+            rows: 10,
+            fields: Arc::new(vec![field([1.0, 2.0]), field([3.0, 4.0])].into()),
+            reader: Box::new(Rowwise),
+        }
+    }
+
+    fn all(count: usize) -> Span {
+        Span {
+            start: 0,
+            count,
+            step: 1,
+        }
+    }
+
+    fn some(channels: Span) -> Selection<'static> {
+        Selection {
+            rows: Rows::Range(2..5),
+            channels,
+            polarizations: all(2),
+            data: 0,
+        }
+    }
+
+    #[test]
+    fn what_no_file_has_is_an_error_and_not_a_number() {
+        let (part, whole) = (part(), some(all(3)));
+        let read = |selection: &Selection, quantity, dtype, bytes: usize| {
+            let mut out = vec![0; bytes];
+            part.read(selection, vec![(quantity, dtype, &mut out)], 1).map(|()| out)
+        };
+        assert_eq!(part.shape(Quantity::Vis, &whole), [3, 3, 2]);
+        assert!(read(&whole, Quantity::Vis, DType::Complex64, 3 * 3 * 2 * 8).is_ok());
+        // Another size, something that is not there, and other visibilities than there are.
+        assert!(read(&whole, Quantity::Vis, DType::Complex64, 3 * 3 * 2 * 8 - 8).is_err());
+        assert!(!part.has(Quantity::Uvw, 0) && read(&whole, Quantity::Uvw, DType::Float64, 3 * 3 * 8).is_err());
+        let other = Selection {
+            data: 1,
+            ..whole.clone()
+        };
+        assert!(read(&other, Quantity::Time, DType::Float64, 3 * 8).is_err());
+        // Rows and channels that there are not.
+        let rows = Rows::Range(8..11);
+        assert!(read(&Selection { rows, ..whole }, Quantity::Time, DType::Float64, 3 * 8).is_err());
+        for (start, count, step) in [(0, 4, 1), (3, 1, 1), (1, 2, 2), (0, 2, 0), (1, 2, usize::MAX)] {
+            let channels = some(Span { start, count, step });
+            let bytes = 3 * count * 2 * 8;
+            let error = read(&channels, Quantity::Vis, DType::Complex64, bytes).unwrap_err();
+            assert!(error.to_string().contains("not inside of the 3 channels"), "{error}");
+        }
+    }
+
+    #[test]
+    fn directions_come_from_the_fields_in_any_type() {
+        let (part, whole) = (part(), some(all(3)));
+        let (mut directions, mut times) = (vec![0; 3 * 2 * 4], vec![0; 3 * 4]);
+        let outputs = vec![
+            (Quantity::Direction, DType::Float32, &mut *directions),
+            (Quantity::Time, DType::Float32, &mut *times),
+        ];
+        part.read(&whole, outputs, 1).unwrap();
+        let numbers = |bytes: &[u8]| -> Vec<f32> {
+            let each = bytes.as_chunks().0.iter();
+            each.map(|&bytes| f32::from_ne_bytes(bytes)).collect()
+        };
+        assert_eq!(numbers(&directions), [3.0, 4.0, 3.0, 4.0, 3.0, 4.0]);
+        assert_eq!(numbers(&times), [2.0, 3.0, 4.0]);
     }
 }

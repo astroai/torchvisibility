@@ -45,7 +45,19 @@ def test_same_as_measurement_set(observation):
         np.testing.assert_allclose(*places, atol=1e-6)
 
 
-def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas=6, **options):
+def make(
+    path,
+    rows=50,
+    bands=2,
+    setups=1,
+    channels=5,
+    first_antenna=1,
+    antennas=6,
+    leave_out=(),
+    epochs=None,
+    more_of_antennas=(),
+    **options,
+):
     """A file with everything that the real ones lack: many sources, setups of frequencies and large numbers."""
     numbers = np.arange(antennas) + first_antenna
     first, second = RANDOM.choice(numbers, rows), RANDOM.choice(numbers, rows)
@@ -72,6 +84,7 @@ def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas
         header.update({f"CTYPE{i}": name, f"CRVAL{i}": value, f"CDELT{i}": width, f"CRPIX{i}": reference})
     for i, (name, (_, scale, zero)) in enumerate(parameters.items(), 1):
         header.update({f"PTYPE{i}": name, f"PSCAL{i}": scale, f"PZERO{i}": zero})
+    of_antennas, sideband = options.pop("of_antennas", {}), options.pop("sideband", 1)
     header.update({"TELESCOP": "It's a test", "EPOCH": 2000.0} | options)
     stored = np.stack([value for value, *_ in parameters.values()], 1).astype(">f4")
     groups = np.concatenate([stored, data.reshape(rows, -1)], 1).astype(">f4").tobytes()
@@ -80,16 +93,18 @@ def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas
             fits.Column("ANNAME", "8A", array=[f"A{number}" for number in numbers]),
             fits.Column("STABXYZ", "3D", array=RANDOM.normal(size=(antennas, 3)) * 100),
             fits.Column("NOSTA", "1J", array=numbers),
+            *more_of_antennas,
         ],
         name="AIPS AN",
     )
     antenna.header.update({"ARRAYX": 5109342.0, "ARRAYY": 2005241.0, "ARRAYZ": -3239929.0, "TIMSYS": "IAT"})
+    antenna.header.update(of_antennas)
     frequency = fits.BinTableHDU.from_columns(
         [
             fits.Column("FRQSEL", "1J", array=np.arange(setups) + 1),
             fits.Column("IF FREQ", f"{bands}D", array=np.arange(setups * bands).reshape(setups, bands) * 1e7),
             fits.Column("CH WIDTH", f"{bands}E", array=np.full((setups, bands), 1e6)),
-            fits.Column("SIDEBAND", f"{bands}J", array=np.ones((setups, bands))),
+            fits.Column("SIDEBAND", f"{bands}J", array=np.full((setups, bands), sideband)),
         ],
         name="AIPS FQ",
     )
@@ -99,12 +114,13 @@ def make(path, rows=50, bands=2, setups=1, channels=5, first_antenna=1, antennas
             fits.Column("SOURCE", "16A", array=["3C286", "Cyg A"]),
             fits.Column("RAEPO", "1D", array=[202.78, 299.87]),
             fits.Column("DECEPO", "1D", array=[30.5, 40.7]),
-            fits.Column("EPOCH", "1D", array=[2000.0, 1950.0]),
+            fits.Column("EPOCH", "1D", array=epochs or [2000.0, 1950.0]),
         ],
         name="AIPS SU",
     )
     tables = io.BytesIO()
-    fits.HDUList([fits.PrimaryHDU(), antenna, frequency, source]).writeto(tables)
+    wanted = [table for table in (antenna, frequency, source) if table.name not in leave_out]
+    fits.HDUList([fits.PrimaryHDU(), *wanted]).writeto(tables)
     # astropy writes random groups in a way of its own, so only the tables are from there.
     path.write_bytes(header.tostring().encode() + groups + bytes(-len(groups) % 2880) + tables.getvalue()[2880:])
     values = {
@@ -164,3 +180,79 @@ def test_refusals(tmp_path):
     fits.PrimaryHDU(np.zeros((4, 4))).writeto(tmp_path / "image")
     with pytest.raises(NotImplementedError, match="random groups"):
         tv.open(tmp_path / "image")
+
+
+@pytest.mark.parametrize(
+    ("options", "frames"),
+    [
+        ({}, ["J2000", "B1950"]),
+        # A name of the frame comes before the year.
+        ({"RADESYS": "ICRS"}, ["ICRS", "ICRS"]),
+        ({"RADECSYS": "FK5"}, ["J2000", "FK5 at 1950"]),
+        # The FITS standard says which frame other years mean. Zero is no year.
+        ({"epochs": [1983.5, 2015.25]}, ["FK4 at 1983.5", "FK5 at 2015.25"]),
+        ({"epochs": [0.0, -1.0]}, ["", ""]),
+        ({"leave_out": ["AIPS SU"], "EPOCH": 1950.0}, ["B1950"]),
+        ({"leave_out": ["AIPS SU"], "EPOCH": None, "EQUINOX": 2000.0}, ["J2000"]),
+        ({"leave_out": ["AIPS SU"], "EPOCH": None}, ["ICRS"]),
+    ],
+)
+def test_frames_of_directions(tmp_path, options, frames):
+    make(tmp_path / "f", CRVAL6=30.0, CRVAL7=-45.0, OBJECT="3C286", **options)
+    observation = tv.open(tmp_path / "f", library="numpy")
+    assert observation.field_frames == frames
+    if len(frames) == 1:
+        assert observation.field_names == ["3C286"]
+        np.testing.assert_allclose(observation.field_directions, np.radians([[30, -45]]))
+        assert not observation.parts[0].read(quantities=["field"])["field"].any()
+
+
+@pytest.mark.parametrize(
+    ("name", "frame"),
+    zip(
+        "TOPOCENT GEOCENTR BARYCENT GALACTOC LOCALGRP CMBDIPOL SOURCE LSRK LSRD".split(),
+        "TOPO GEO BARY GALACTO LGROUP CMB REST LSRK LSRD".split(),
+    ),
+)
+def test_frames_of_frequencies(tmp_path, name, frame):
+    """FITS has other names than casacore."""
+    make(tmp_path / "f", SPECSYS=name)
+    assert {part.frequency_frame for part in tv.open(tmp_path / "f").parts} == {frame}
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "message"),
+    [
+        ({"leave_out": ["AIPS AN"]}, OSError, "no table AIPS AN"),
+        ({"leave_out": ["AIPS FQ"]}, OSError, "no table AIPS FQ with the frequencies of the 2 bands"),
+        ({"of_antennas": {"XYZHAND": "LEFT"}}, NotImplementedError, "left-handed"),
+        ({"sideband": -1}, NotImplementedError, "lower sideband"),
+        ({"BITPIX": 16, "GCOUNT": 100}, NotImplementedError, "32 bits with a decimal point"),
+        ({"CRVAL3": 9}, NotImplementedError, "no polarization with the number 9"),
+        ({"CTYPE3": "NOTHING"}, NotImplementedError, 'axis "NOTHING" with 2 values'),
+    ],
+)
+def test_files_that_say_something_else(tmp_path, options, error, message):
+    make(tmp_path / "f", **options)
+    with pytest.raises(error, match=message):
+        tv.open(tmp_path / "f")
+
+
+def test_columns_of_tables(tmp_path):
+    """FITS can scale the numbers of a column, and has whole numbers with 64 bits."""
+    for form, dtype, scaling in [
+        ("1B", "u1", {}),
+        ("1I", "u2", {"bzero": 32768}),
+        ("1K", "i8", {}),
+        ("1E", "f4", {"bscale": 2.0, "bzero": 1.5}),
+    ]:
+        diameters = np.array([1, 2, 3, 40, 200, 120], dtype)
+        make(tmp_path / "f", more_of_antennas=[fits.Column("DIAMETER", form, array=diameters, **scaling)])
+        assert fits.getheader(tmp_path / "f", "AIPS AN").get("TZERO4") == scaling.get("bzero")
+        np.testing.assert_array_equal(tv.open(tmp_path / "f", library="numpy").antenna_diameters, diameters)
+    # A column with bits or with several numbers is no diameter.
+    make(tmp_path / "f", more_of_antennas=[fits.Column("DIAMETER", "2E", array=np.ones((6, 2)))])
+    assert tv.open(tmp_path / "f").antenna_diameters is None
+    make(tmp_path / "f", more_of_antennas=[fits.Column("DIAMETER", "11X", array=np.ones((6, 11), bool))])
+    with pytest.raises(OSError, match="the column DIAMETER should hold numbers"):
+        tv.open(tmp_path / "f")

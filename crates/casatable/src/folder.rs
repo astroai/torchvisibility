@@ -1,12 +1,11 @@
 //! The files of a table.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use bolide_base::steady::steady;
-use bolide_base::{Error, Result};
+use bolide_base::{Error, Result, Version};
 use gather::{Disk, Origin};
 
 /// The files of one table, and the way to other tables.
@@ -41,6 +40,16 @@ pub struct Directory {
 /// The numbers of a folder, which its path leads to, and when somebody made it. Not every system knows that.
 type Identity = (u64, u64, Option<SystemTime>);
 
+fn identity(path: &Path) -> Option<Identity> {
+    let about = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let version = Version::of(&about);
+    // Here, these numbers cost another question.
+    #[cfg(not(unix))]
+    let version = Version::at(path).ok()?;
+    Some((version.device, version.inode, about.created().ok()))
+}
+
 impl Directory {
     pub fn new(path: impl Into<PathBuf>) -> Directory {
         Directory {
@@ -53,10 +62,9 @@ impl Directory {
     /// nothing to do with what is known about this one.
     fn check(&self) -> Result<()> {
         // Without a folder, there is no file either, and that error says more.
-        let Ok(about) = std::fs::metadata(&self.path) else {
+        let Some(now) = identity(&self.path) else {
             return Ok(());
         };
-        let now = (about.dev(), about.ino(), about.created().ok());
         if *self.first.get_or_init(|| now) == now {
             return Ok(());
         }

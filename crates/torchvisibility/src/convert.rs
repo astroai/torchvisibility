@@ -18,9 +18,9 @@ pub fn convert(from: &[u8], from_type: DType, to: &mut [u8], to_type: DType, thr
         (Float16, Float32) => &each::<2, 4>(|x| from_half(x).to_ne_bytes()),
         (Float16, Float64) => &each::<2, 8>(|x| f64::from(from_half(x)).to_ne_bytes()),
         (Int8 | UInt8, Bool) => &each::<1, 1>(is_any),
-        (UInt16, Bool) => &each::<2, 1>(is_any),
-        (UInt32, Bool) => &each::<4, 1>(is_any),
-        (UInt64, Bool) => &each::<8, 1>(is_any),
+        (Int16 | UInt16, Bool) => &each::<2, 1>(is_any),
+        (Int32 | UInt32, Bool) => &each::<4, 1>(is_any),
+        (Int64 | UInt64, Bool) => &each::<8, 1>(is_any),
         (Int32, Int64) => &each::<4, 8>(|x| i64::from(i32::from_ne_bytes(x)).to_ne_bytes()),
         _ => return Err(unsupported!("{} cannot become {}", from_type.name(), to_type.name())),
     };

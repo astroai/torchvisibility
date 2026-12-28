@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, DType, Error, pool};
 use casatable::{Column, DataType, Record, Rows, Section, Table, Value, Values};
-use pyo3::exceptions::PyKeyError;
+use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyEllipsis, PyList, PyTuple};
 
@@ -174,6 +174,12 @@ impl PyColumn {
         let goal = Goal::new(py, library, device)?;
         let (rows, is_single) = select::rows(rows, self.rows)?;
         if self.is_text() {
+            let is_whole =
+                |section: &Bound<'_, PyTuple>| section.iter().all(|item| item.is_instance_of::<PyEllipsis>());
+            if out.is_some() || !section.is_none_or(is_whole) {
+                let text = "text comes as a list. It takes rows, but no parts of cells, and no tensor for the result";
+                return Err(PyTypeError::new_err(text));
+            }
             return self.read_text(py, &rows, is_single);
         }
         let cell = py.detach(|| self.cell_shape(&rows))?;

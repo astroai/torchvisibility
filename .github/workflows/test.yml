@@ -1,0 +1,53 @@
+name: test
+
+# Not at a push. Tests run on CANFAR or on a machine of one's own first, and GitHub comes last.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v5
+      # Cargo gets bolide-base and torchhdf5 from their repositories, which are private. The token stays in a file of this
+      # job's machine.
+      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/".insteadOf https://github.com/astroai/
+        env:
+          TOKEN: ${{ secrets.ASTROAI_TOKEN }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --features torchvisibility/python -- -D warnings
+      # The oldest Rust that we promise.
+      - run: cargo +1.89 check --all-targets --features torchvisibility/python
+      - run: cargo test --release
+      - run: pip install '.[test]'
+      - run: ruff format --check && ruff check
+      - run: python tools/licences.py --check
+      # The public observations are too large to fetch them each time, so tests make their own files here.
+      - if: runner.os != 'Windows'
+        run: pytest -n 4
+      - if: runner.os == 'Windows'
+        run: pytest -n 4 tests/test_far.py tests/test_ms4.py tests/test_stubs.py tests/test_uvh5.py tests/test_zarr.py
+      - run: pip wheel --no-deps --wheel-dir dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist

@@ -148,6 +148,9 @@ struct Column {
     start: usize,
     count: usize,
     kind: u8,
+    /// Its numbers are `zero + scale * x`.
+    scale: f64,
+    zero: f64,
 }
 
 impl Table {
@@ -174,7 +177,14 @@ impl Table {
                 .filter(|&end| end <= row_size);
             let end = end.ok_or_else(|| damaged!("TFORM{i} = {form:?} is no type, or too long for a row"))?;
             if let (Some(name), Some(count)) = (header.text(&format!("TTYPE{i}")), count) {
-                columns.insert(name.to_uppercase(), Column { start, count, kind });
+                let column = Column {
+                    start,
+                    count,
+                    kind,
+                    scale: header.number(&format!("TSCAL{i}"))?.unwrap_or(1.0),
+                    zero: header.number(&format!("TZERO{i}"))?.unwrap_or(0.0),
+                };
+                columns.insert(name.to_uppercase(), column);
             }
             start = end;
         }
@@ -187,21 +197,23 @@ impl Table {
         })
     }
 
-    /// All numbers of a column as they are, and how many of them a row has. None if there is no such column.
+    /// All numbers of a column, and how many of them a row has. None if there is no such column.
     pub fn numbers(&self, name: &str) -> Result<Option<(Vec<f64>, usize)>> {
         let Some(&column) = self.columns.get(name) else {
             return Ok(None);
         };
         let size = width(column.kind).unwrap_or(1);
         let number = |bytes: &[u8]| {
-            Some(match column.kind {
+            let number = match column.kind {
                 b'B' => f64::from(bytes[0]),
                 b'I' => f64::from(i16::from_be_bytes(bytes.try_into().ok()?)),
                 b'J' => f64::from(i32::from_be_bytes(bytes.try_into().ok()?)),
+                b'K' => i64::from_be_bytes(bytes.try_into().ok()?) as f64,
                 b'E' => f64::from(f32::from_be_bytes(bytes.try_into().ok()?)),
                 b'D' => f64::from_be_bytes(bytes.try_into().ok()?),
                 _ => return None,
-            })
+            };
+            Some(column.zero + column.scale * number)
         };
         let cells = (0..self.rows).flat_map(|row| self.cell(row, column, size).chunks_exact(size));
         let numbers: Option<Vec<_>> = cells.map(number).collect();
