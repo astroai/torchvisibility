@@ -1,4 +1,4 @@
-"""Writes LICENSE-CRATES: the licences of all packages of other people that are compiled into the wheel.
+"""Writes LICENSE-CRATES: the licences of all code of other people that is compiled into the wheel.
 
 Run it when Cargo.lock has changed. `--check` only says whether the file is right.
 
@@ -27,7 +27,8 @@ def cargo(*arguments):
 
 
 def packages():
-    """What the wheel needs when it runs, on any system. Those from the same authors come from git, or are here."""
+    """What the wheel needs when it runs, on any system: the packages of other people, and the folders of those from the
+    same authors, which come from git or are next to this one."""
     wheel = ["--package=torchvisibility", "--features=python", "--target=all", "--edges=normal,no-proc-macro"]
     tree = cargo("tree", *wheel, "--prefix=none")
     needed = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
@@ -36,7 +37,9 @@ def packages():
     if len(linked) != len(needed):
         sys.exit("cargo tree and cargo metadata do not agree about the packages")
     theirs = [package for package in linked if (package["source"] or "").startswith("registry+")]
-    return sorted(theirs, key=lambda package: package["name"])
+    manifests = [pathlib.Path(package["manifest_path"]) for package in linked if package not in theirs]
+    ours = {next(folder for folder in file.parents if (folder / "LICENSE").is_file()) for file in manifests}
+    return sorted(theirs, key=lambda package: package["name"]), ours - {ROOT}
 
 
 def licence(package):
@@ -58,10 +61,14 @@ def licence(package):
 
 def notices():
     text = ABOUT
-    for package in packages():
+    theirs, ours = packages()
+    for package in theirs:
         name, texts = licence(package)
         text += f"\n{'=' * 78}\n{package['name']} {package['version']} ({name})\n{package['repository']}\n"
         text += "".join(f"{'-' * 78}\n\n{words.strip()}\n" for words in texts)
+    # Our own packages can have code that follows that of other people, and say so in such a file.
+    for file in sorted(file for folder in ours for file in folder.glob("LICENSE-*") if file.name != NOTICES.name):
+        text += f"\n{'=' * 78}\n{file.read_text('utf-8').strip()}\n"
     return text
 
 
