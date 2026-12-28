@@ -12,10 +12,10 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Element, Error, Result, pool, steady};
+use bolide_base::{Array, DType, Element, Error, Result, Source, pool, steady};
 use bolide_far::{FarFile, Store};
 use casatable::{Rows, Span};
-use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Remote, Request, Source, Values, whole};
+use torchhdf5::{Ask, Axis, Dataset, File, Group, Object, Place, Request, Values, whole};
 
 use crate::convert::convert;
 use crate::error::{damaged, unsupported};
@@ -65,31 +65,8 @@ pub fn open_from(store: Arc<dyn Store>, name: &Path, options: Options) -> Result
     if start != START {
         return Ok(None);
     }
-    let file = File::new(Place::Far(Arc::new(Afar(file))), None, how(options));
+    let file = File::new(Place::Far(Arc::new(file)), None, how(options));
     read(name, &file.map_err(|error| error.at(name.display()))?, None).map(Some)
-}
-
-/// A file on a server, for torchhdf5.
-struct Afar(FarFile);
-
-impl Source for Afar {
-    fn size(&self) -> u64 {
-        self.0.size()
-    }
-
-    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        self.0.read_at(out, at)
-    }
-}
-
-impl Remote for Afar {
-    fn read_many(&self, ranges: &[Range<u64>]) -> Result<Vec<Vec<u8>>> {
-        let bytes = self.0.ask(ranges)?.into_iter().map(|asked| match asked.wait()? {
-            Some(bytes) => Ok(bytes.get().to_vec()),
-            None => Err(Error::Missing("the file is not there any more".into())),
-        });
-        bytes.collect()
-    }
 }
 
 fn read(path: &Path, file: &Arc<File>, disk: Option<fs::File>) -> Result<Observation> {

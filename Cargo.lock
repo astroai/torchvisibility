@@ -447,22 +447,11 @@ name = "torchhdf5"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "bolide-codecs",
+ "bolide-far",
  "bolide-map",
- "libc",
- "torchhdf5-codecs",
-]
-
-[[package]]
-name = "torchhdf5-codecs"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
  "bolide-pack",
- "bzip2",
- "libdeflater",
- "lz4_flex",
- "snap",
- "zstd-safe",
+ "libc",
 ]
 
 [[package]]

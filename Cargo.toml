@@ -16,7 +16,7 @@ bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "673940746d1c
 bolide-far = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 bolide-gather = { git = "https://github.com/astroai/bolide", rev = "673940746d1c0276ffbc7c089ae534c5de3d8c53" }
 torchfits = { git = "https://github.com/astroai/torchfits", rev = "db213ee09f23d2f7f158ff13a3d224d0c7eafde9" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "fcd4a8465ddc8157fbcbb17931d9ca9e347d1d66" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "aedaea6938c3422cbb1b17763849f3d22d26af46" }
 casatable = { path = "crates/casatable" }
 zarray = { path = "crates/zarray" }
 # Lists that are mostly short, without a trip to the allocator.
