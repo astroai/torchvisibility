@@ -422,7 +422,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchfits"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
+source = "git+https://github.com/sfabbro/torchfits?rev=8eddc0d08674efdb797b31f5393834ef62449bf2#8eddc0d08674efdb797b31f5393834ef62449bf2"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -433,7 +433,7 @@ dependencies = [
 [[package]]
 name = "torchfits-compat"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
+source = "git+https://github.com/sfabbro/torchfits?rev=8eddc0d08674efdb797b31f5393834ef62449bf2#8eddc0d08674efdb797b31f5393834ef62449bf2"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -443,7 +443,7 @@ dependencies = [
 [[package]]
 name = "torchfits-tiles"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchfits?rev=04b0dd62d550fe33b7bc06136bd09c419782e942#04b0dd62d550fe33b7bc06136bd09c419782e942"
+source = "git+https://github.com/sfabbro/torchfits?rev=8eddc0d08674efdb797b31f5393834ef62449bf2#8eddc0d08674efdb797b31f5393834ef62449bf2"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=de0944407df13d328532bd031a3a34de7844a40c#de0944407df13d328532bd031a3a34de7844a40c"
+source = "git+https://github.com/astroai/torchhdf5?rev=bd695b2febf5b562bd59f452eb78001612e3f418#bd695b2febf5b562bd59f452eb78001612e3f418"
 dependencies = [
  "bolide-base",
  "bolide-codecs",

@@ -30,7 +30,9 @@ test = [
     "ruff",
     "s3fs",
     "torch",
-    "xradio",
+    # What it needs to convert a Measurement Set. Nobody has built that for Windows either.
+    "xradio[casacore]; platform_system != 'Windows'",
+    "xradio[zarr]; platform_system == 'Windows'",
     "zarr",
 ]
 

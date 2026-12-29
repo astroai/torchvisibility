@@ -125,7 +125,7 @@ for part in &observation.parts {
 
 It stands on [bolide](https://github.com/astroai/bolide) (arrays, threads, files on disks and servers, compression), and on
 the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and of
-[torchfits](https://github.com/astroai/torchfits) for the headers and tables of UVFITS.
+[torchfits](https://github.com/sfabbro/torchfits) 2.0 for the headers and tables of UVFITS.
 
 ## Work on it
 
@@ -140,7 +140,7 @@ the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and 
     python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
 
 `Cargo.toml` names one commit each of [bolide](https://github.com/astroai/bolide),
-[torchhdf5](https://github.com/astroai/torchhdf5) and [torchfits](https://github.com/astroai/torchfits). The last two have
+[torchhdf5](https://github.com/astroai/torchhdf5) and [torchfits](https://github.com/sfabbro/torchfits). The last two have
 to name the same commit of bolide. As long as they are private, cargo needs `CARGO_NET_GIT_FETCH_WITH_CLI=true` to fetch
 them with the login of git. To change them together with this library, clone them next to it, and write into
 `.cargo/config.toml` of the folder that has all four:
@@ -153,7 +153,7 @@ bolide-base = { path = "bolide/crates/bolide-base" }
 [patch."https://github.com/astroai/torchhdf5"]
 torchhdf5 = { path = "torchhdf5" }
 
-[patch."https://github.com/astroai/torchfits"]
+[patch."https://github.com/sfabbro/torchfits"]
 torchfits = { path = "torchfits/rust/fits" }
 ```
 

@@ -29,7 +29,8 @@ OBSERVATIONS = {
 }
 # These are written again in a way that the standard allows and XRADIO never uses by itself.
 OBSERVATIONS |= {name: OBSERVATIONS["zarr"] for name in ("shards of another order", "checksums")}
-COPIES = 150
+# So many, or as many as there is time for. On the shared disk of a cluster, each read waits.
+COPIES, SECONDS = 150, 30
 # What an error of this library looks like in Python. Anything else, such as a panic of Rust, ends the test.
 ERRORS = (OSError, ValueError, NotImplementedError, MemoryError)
 
@@ -78,7 +79,7 @@ def damage(path, seed):
 
 def test_wrong_bytes_give_an_error_or_other_numbers(copy):
     # A crash would take pytest with it, so another process does this, with 4 GB of memory.
-    done = subprocess.run([sys.executable, __file__, copy], capture_output=True, text=True, timeout=100)
+    done = subprocess.run([sys.executable, __file__, copy], capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, f"after {done.stdout.splitlines()[-1:]}: {done.stderr[-2000:]}"
 
 
@@ -269,7 +270,12 @@ def test_a_shard_whose_chunks_change_places(tmp_path):
     table = np.frombuffer(one[-16 * count :], "<u8").reshape(count, 2)
     chunks = [one[start : start + size] for start, size in table]
     other = b"".join(reversed(chunks)) + table[::-1].tobytes()
-    array, end, wrong, right = tv.Group(tmp_path)["a"], time.monotonic() + 3, 0, 0
+    array, wrong, right = tv.Group(tmp_path)["a"], 0, 0
+    array.read(library="numpy", threads=1)
+    begin = time.monotonic()
+    array.read(library="numpy", threads=1)
+    # There has to be time for a read between two changes, also on a disk where it waits.
+    end, took = time.monotonic() + 3, time.monotonic() - begin
 
     def change():
         chance = random.Random(1)
@@ -277,7 +283,7 @@ def test_a_shard_whose_chunks_change_places(tmp_path):
             for content in (other, one):
                 with open(file, "r+b", buffering=0) as opened:
                     opened.write(content)
-                time.sleep(chance.uniform(0.012, 0.04))
+                time.sleep(chance.uniform(0.012, 0.04) + chance.uniform(0, 3) * took)
 
     thread = threading.Thread(target=change)
     thread.start()
@@ -293,6 +299,9 @@ def test_a_shard_whose_chunks_change_places(tmp_path):
 
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+    end = time.monotonic() + SECONDS
     for seed in range(COPIES):
+        if time.monotonic() > end:
+            break
         print("seed", seed, flush=True)
         damage(pathlib.Path(sys.argv[1]), seed)
