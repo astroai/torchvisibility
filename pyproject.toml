@@ -21,6 +21,8 @@ test = [
     "fsspec[http]",
     "h5py",
     "jax",
+    # For pyuvdata. Without this limit, the newest NumPy comes with a numba or a pyuvdata that is too old for it.
+    "numba>=0.61",
     "numpy",
     "pytest",
     "pytest-xdist",
