@@ -86,7 +86,9 @@ it allows, and compared with XRADIO 1.4.0 for each:
 - Weights without polarizations are repeated for each of them.
 
 `tv.Group(part.path)` has what lies beside the visibilities: pointings, the weather, calibrations of the system, and
-elements of phased arrays. The numbers are as in the file.
+elements of phased arrays. The numbers are as in the file. Those that a file calls `datetime64` or `timedelta64` come as
+int64, and `variable.time` says what they count, such as `datetime64[ns]`. Where there is no time, they are the smallest
+int64.
 
 ## Weights
 

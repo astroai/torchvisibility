@@ -105,6 +105,24 @@ def test_all_types_and_random_parts(tmp_path, version, compressor):
             same(variable[key], array[key])
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_times(tmp_path, version):
+    """They are whole numbers here, and somebody has to know of what."""
+    for i, name in enumerate(["datetime64[ns]", "timedelta64[s]", "datetime64[D]", "datetime64[10ms]"]):
+        values = np.array([0, -5, 2**62, np.iinfo("i8").min]).astype(name)
+        zarr.create_array(tmp_path / f"{i}.zarr/x", data=values, zarr_format=version)
+        zarr.open_group(tmp_path / f"{i}.zarr", mode="a", zarr_format=version)
+        variable = tv.Group(tmp_path / f"{i}.zarr")["x"]
+        assert (variable.time, variable.dtype) == (name, "int64")
+        same(variable[...], values.view("i8"))
+        np.testing.assert_array_equal(variable.read(library="numpy").view(variable.time), values)
+
+
+def test_what_is_no_time(tmp_path):
+    write(tmp_path / "a.zarr", 3, numbers("<i8", (5,)), (5,), "nothing")
+    assert tv.Group(tmp_path / "a.zarr")["values"].time is None
+
+
 @pytest.mark.parametrize(("version", "compressor"), CASES)
 def test_large_chunks(tmp_path, version, compressor):
     """Chunks with many blocks, of which some are not needed."""

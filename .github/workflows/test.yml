@@ -23,8 +23,8 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-      # Cargo gets bolide, torchhdf5 and torchfits from their repositories, and some of these are private. The token stays
-      # in a file of this job's machine.
+      # Cargo gets bolide, torchfits, torchhdf5 and torchzarr from their repositories, and some of these are private. The
+      # token stays in a file of this job's machine.
       - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/".insteadOf https://github.com/astroai/
         env:
           TOKEN: ${{ secrets.ASTROAI_TOKEN }}

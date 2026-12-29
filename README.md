@@ -154,6 +154,9 @@ torchhdf5 = { path = "torchhdf5" }
 
 [patch."https://github.com/sfabbro/torchfits"]
 torchfits = { path = "torchfits/rust/fits" }
+
+[patch."https://github.com/astroai/torchzarr"]
+torchzarr = { path = "torchzarr" }
 ```
 
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.

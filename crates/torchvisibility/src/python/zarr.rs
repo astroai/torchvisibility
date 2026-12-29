@@ -116,6 +116,12 @@ impl PyVariable {
         }
     }
 
+    /// What the numbers are if they stand for times or durations, such as `datetime64[ns]`.
+    #[getter]
+    fn time(&self) -> Option<&str> {
+        self.0.time.as_deref()
+    }
+
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, &self.0.shape)
