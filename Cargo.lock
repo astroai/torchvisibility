@@ -481,7 +481,7 @@ dependencies = [
 [[package]]
 name = "torchzarr"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchzarr?rev=95d81e52da83b070ea9aed4b23bccaebe1cccaab#95d81e52da83b070ea9aed4b23bccaebe1cccaab"
+source = "git+https://github.com/astroai/torchzarr?rev=0c7b4ee912bd774aae406373d43192dbbdd68bc2#0c7b4ee912bd774aae406373d43192dbbdd68bc2"
 dependencies = [
  "bolide-base",
  "bolide-codecs",
