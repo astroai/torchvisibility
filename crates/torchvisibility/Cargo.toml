@@ -20,7 +20,7 @@ bolide-gather.workspace = true
 casatable.workspace = true
 torchfits.workspace = true
 torchhdf5.workspace = true
-zarray.workspace = true
+torchzarr.workspace = true
 pyo3 = { workspace = true, optional = true }
 
 [lints]

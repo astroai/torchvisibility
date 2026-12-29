@@ -5,7 +5,7 @@ use bolide_base::{Array, pool};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyOSError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
-use zarray::{Group, Kind, Value};
+use torchzarr::{Group, Kind, Value};
 
 use super::far::{Name, Source, away, name};
 use super::goal::Goal;
@@ -54,17 +54,17 @@ impl PyGroup {
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         enum Found {
             Group(Group),
-            Array(zarray::Array),
+            Array(Box<torchzarr::Array>),
             Nothing,
         }
         let find = || match self.0.has(name) {
             false => Ok(Found::Nothing),
             true if self.0.has_group(name) => self.0.group(name).map(Found::Group),
-            true => self.0.array(name).map(Found::Array),
+            true => self.0.array(name).map(|array| Found::Array(Box::new(array))),
         };
         match away(py, find)? {
             Found::Group(group) => Ok(Py::new(py, PyGroup(group))?.into_any()),
-            Found::Array(array) => Ok(Py::new(py, PyVariable(array))?.into_any()),
+            Found::Array(array) => Ok(Py::new(py, PyVariable(*array))?.into_any()),
             Found::Nothing => {
                 let text = format!("{} has nothing with the name {name}", self.0.path().display());
                 Err(PyKeyError::new_err(text))
@@ -98,7 +98,7 @@ impl PyGroup {
 
 /// An array in a group. `variable[...]` reads from it, as from a tensor.
 #[pyclass(frozen, name = "Variable", module = "torchvisibility")]
-pub struct PyVariable(zarray::Array);
+pub struct PyVariable(torchzarr::Array);
 
 #[pymethods]
 impl PyVariable {
@@ -214,7 +214,7 @@ impl PyVariable {
     }
 }
 
-fn dictionary<'py>(py: Python<'py>, map: &zarray::Map) -> PyResult<Bound<'py, PyDict>> {
+fn dictionary<'py>(py: Python<'py>, map: &torchzarr::Map) -> PyResult<Bound<'py, PyDict>> {
     let made = PyDict::new(py);
     for (name, value) in map {
         made.set_item(name, object(py, value)?)?;

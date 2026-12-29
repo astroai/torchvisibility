@@ -85,8 +85,8 @@ impl Number for i64 {
 }
 
 /// The same part of an axis, for arrays of Zarr.
-pub fn span(span: casatable::Span) -> zarray::Span {
-    zarray::Span {
+pub fn span(span: casatable::Span) -> torchzarr::Span {
+    torchzarr::Span {
         start: span.start,
         count: span.count,
         step: span.step,

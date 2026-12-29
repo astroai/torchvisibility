@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bolide_base::{DType, Result, pool, slow};
 use bolide_far::Asked;
 use bolide_gather::{meanwhile, repeat};
-use zarray::{Array, Group, Map, Span, Value};
+use torchzarr::{Array, Group, Map, Span, Value};
 
 use crate::convert::{convert, span};
 use crate::error::{damaged, unsupported};

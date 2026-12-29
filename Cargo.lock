@@ -475,7 +475,21 @@ dependencies = [
  "pyo3",
  "torchfits",
  "torchhdf5",
- "zarray",
+ "torchzarr",
+]
+
+[[package]]
+name = "torchzarr"
+version = "0.1.0"
+source = "git+https://github.com/astroai/torchzarr?rev=95d81e52da83b070ea9aed4b23bccaebe1cccaab#95d81e52da83b070ea9aed4b23bccaebe1cccaab"
+dependencies = [
+ "bolide-base",
+ "bolide-codecs",
+ "bolide-far",
+ "bolide-gather",
+ "crc32c",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -497,19 +511,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "zarray"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "bolide-codecs",
- "bolide-far",
- "bolide-gather",
- "crc32c",
- "serde",
- "serde_json",
 ]
 
 [[package]]
