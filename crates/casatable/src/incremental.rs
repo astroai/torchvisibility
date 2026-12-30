@@ -14,6 +14,7 @@ use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager};
 use crate::error::{damaged, unsupported};
 use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
+use crate::table::Table;
 
 const HEADER: u64 = 512;
 
@@ -220,11 +221,11 @@ impl Incremental {
 }
 
 impl StorageManager for Incremental {
-    fn rows(&self) -> u64 {
-        self.first_rows.last().copied().unwrap_or(0)
+    fn rows(&self) -> Option<u64> {
+        Some(self.first_rows.last().copied().unwrap_or(0))
     }
 
-    fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
+    fn shape(&self, _table: &Table, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         if !self.is_indirect(column) {
             return Ok(self.columns[column].shape.clone());
         }
@@ -234,7 +235,7 @@ impl StorageManager for Incremental {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
+    fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
         let Some(out) = goal.memory() else {
             self.ask(rows);
             return Ok(());
@@ -278,7 +279,7 @@ impl StorageManager for Incremental {
         })
     }
 
-    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
+    fn strings(&self, _table: &Table, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
         if self.is_indirect(column) {
             let arrays = self.arrays()?;
             let strings = |(i, start)| match start {
@@ -314,7 +315,7 @@ impl StorageManager for Incremental {
         Ok(all)
     }
 
-    fn rows_together(&self, _column: usize) -> u64 {
+    fn rows_together(&self, _table: &Table, _column: usize) -> u64 {
         self.first_rows.get(1).copied().unwrap_or(1).max(1)
     }
 }

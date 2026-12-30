@@ -18,6 +18,7 @@ import torchvisibility as tv
 import zarr
 import zarr.codecs
 from conftest import DATA
+from test_dysco import compress
 from variants_ms4 import ENCODINGS, write
 
 RASG = DATA / "rasg" / "visibility_data"
@@ -29,6 +30,7 @@ OBSERVATIONS = {
 }
 # These are written again in a way that the standard allows and XRADIO never uses by itself.
 OBSERVATIONS |= {name: OBSERVATIONS["zarr"] for name in ("shards of another order", "checksums")}
+OBSERVATIONS |= {"dysco": OBSERVATIONS["table"]}
 # So many, or as many as there is time for. On the shared disk of a cluster, each read waits.
 COPIES, SECONDS = 150, 30
 # What an error of this library looks like in Python. Anything else, such as a panic of Rust, ends the test.
@@ -43,6 +45,8 @@ def copy(request, tmp_path):
     target = tmp_path / path.name
     if request.param in ENCODINGS:
         write(path, request.param, target)
+    elif request.param == "dysco":
+        compress(path, target)
     else:
         shutil.copytree(path, target) if path.is_dir() else shutil.copy(path, target)
     return target
@@ -84,7 +88,8 @@ def test_wrong_bytes_give_an_error_or_other_numbers(copy):
 
 
 def test_a_missing_end_is_an_error(copy):
-    file = max(files(copy), key=lambda file: file.stat().st_size)
+    dysco = copy / "table.f9"  # smaller than others with tiles that nobody has filled
+    file = dysco if dysco.exists() else max(files(copy), key=lambda file: file.stat().st_size)
     read_everything(copy)
     with open(file, "r+b") as opened:
         opened.truncate(file.stat().st_size * 2 // 3)

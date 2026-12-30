@@ -15,6 +15,7 @@ use crate::description::{ColumnDescription, Manager};
 use crate::error::damaged;
 use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
 use crate::record::DataType;
+use crate::table::Table;
 
 /// Buckets start behind the header.
 const HEADER: u64 = 512;
@@ -366,12 +367,12 @@ impl Set {
 }
 
 impl StorageManager for Standard {
-    fn rows(&self) -> u64 {
+    fn rows(&self) -> Option<u64> {
         let ends = self.sets.iter().filter_map(|set| set.last_rows.last());
-        ends.max().map_or(0, |&last| last.saturating_add(1))
+        Some(ends.max().map_or(0, |&last| last.saturating_add(1)))
     }
 
-    fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
+    fn shape(&self, _table: &Table, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         let column = &self.columns[column];
         if column.description.is_direct {
             return Ok(column.description.shape.clone());
@@ -389,7 +390,7 @@ impl StorageManager for Standard {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
+    fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
         let column = &self.columns[column];
         let encoding = encoding(column.description.dtype, self.context.is_big)?;
         if !column.description.is_array || column.description.is_direct {
@@ -407,7 +408,7 @@ impl StorageManager for Standard {
         self.arrays()?.read(|i| rows.get(i), &starts, encoding, section, out)
     }
 
-    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
+    fn strings(&self, _table: &Table, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
         let column = &self.columns[column];
         let description = &column.description;
         if !description.is_array && description.max_length > 0 {
@@ -435,7 +436,7 @@ impl StorageManager for Standard {
         places.iter().enumerate().map(strings).collect()
     }
 
-    fn rows_together(&self, column: usize) -> u64 {
+    fn rows_together(&self, _table: &Table, column: usize) -> u64 {
         self.sets[self.columns[column].set]
             .last_rows
             .first()

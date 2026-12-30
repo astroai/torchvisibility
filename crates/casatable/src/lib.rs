@@ -17,6 +17,8 @@ mod aips;
 mod arrays;
 mod cells;
 mod description;
+mod distribution;
+mod dysco;
 mod error;
 mod folder;
 mod incremental;

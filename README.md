@@ -107,7 +107,7 @@ group["weather_xds/TEMPERATURE"][...]
 | crate | what it does |
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
-| `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
+| `casatable` | tables of casacore, with standard, incremental, tiled and Dysco storage managers |
 
 ```rust,no_run
 use torchvisibility::Observation;
@@ -162,5 +162,5 @@ torchzarr = { path = "torchzarr" }
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
 
 [docs/speed.md](docs/speed.md) says how fast it is: on average about 7 times as fast as casacore, 4.5 times as fast
-as arcae and 10 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) describes
-the tiled columns of casacore, which no other document does.
+as arcae and 10 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) and
+[docs/dysco.md](docs/dysco.md) describe files of casacore that no other document does.

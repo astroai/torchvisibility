@@ -10,6 +10,7 @@ use bolide_gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
+use crate::dysco::Dysco;
 use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
 use crate::incremental::Incremental;
@@ -76,6 +77,7 @@ impl Bound {
                 "TiledShapeStMan" | "TiledColumnStMan" | "TiledCellStMan" => {
                     Box::new(Tiled::open(context, manager, columns, &self.hypercolumns)?)
                 }
+                "DyscoStMan" => Box::new(Dysco::open(context, columns)?),
                 kind => {
                     return Err(unsupported!(
                         "it is written with {kind}, which this version does not read"
@@ -92,8 +94,8 @@ fn checked(rows: u64, managers: &[Bound]) -> Result<u64> {
     let mut problem = None;
     for manager in managers {
         match manager.open().map(|open| open.rows()) {
-            Ok(found) if found == rows => return Ok(rows),
-            Ok(found) if found > rows => {
+            Ok(Some(found)) if found == rows => return Ok(rows),
+            Ok(Some(found)) if found > rows => {
                 return Err(damaged!(
                     "table.dat says that there are {rows} rows, but table.f{} has {found}. The right number should be in \
                      table.lock, which is empty or lost",
@@ -424,7 +426,7 @@ impl Column {
         }
         self.follow(row, &|column, row| {
             let (manager, place) = column.bound()?;
-            let shape = manager.shape(place, row)?;
+            let shape = manager.shape(&column.table, place, row)?;
             // Everything after this can count on numbers that make sense.
             shape.iter().try_for_each(|shape| volume(shape).map(|_| ()))?;
             Ok(shape)
@@ -546,7 +548,7 @@ impl Column {
         match &self.table.0.content {
             Content::Plain(_) => {
                 let (manager, place) = self.bound().map_err(|error| self.explain(error))?;
-                Ok(manager.rows_together(place).max(1))
+                Ok(manager.rows_together(&self.table, place).max(1))
             }
             _ => Ok(1),
         }
@@ -567,7 +569,7 @@ impl Column {
         if let Content::Plain(_) = &self.table.0.content {
             let read = || {
                 let (manager, place) = self.bound()?;
-                manager.read(place, rows, section, goal)
+                manager.read(&self.table, place, rows, section, goal)
             };
             return read().map_err(|error| self.explain(error));
         }
@@ -623,7 +625,7 @@ impl Column {
         if let Content::Plain(_) = &self.table.0.content {
             let read = || {
                 let (manager, place) = self.bound()?;
-                manager.strings(place, rows)
+                manager.strings(&self.table, place, rows)
             };
             return read().map_err(|error| self.explain(error));
         }

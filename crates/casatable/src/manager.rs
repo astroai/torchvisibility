@@ -10,28 +10,30 @@ use crate::cells::{Rows, Section};
 use crate::error::{argument, unsupported};
 use crate::folder::Folder;
 use crate::record::DataType;
+use crate::table::Table;
 
 /// Reads the columns of one storage manager. Columns are counted within it.
 ///
 /// What it knows from its files is right for as long as nobody changes these. [`Table`](crate::Table) makes another one
-/// after that.
+/// after that. It does not keep the table, which it gets with each question, for those that also need other columns.
 pub(crate) trait StorageManager: Send + Sync {
-    /// So many rows have a place in its files. There can be more of them, which share what the last one has.
-    fn rows(&self) -> u64;
+    /// So many rows have a place in its files. There can be more of them, which share what the last one has. Not every
+    /// manager writes down how many there are.
+    fn rows(&self) -> Option<u64>;
 
     /// The shape of the cell in a row, or nothing where nobody wrote one. Only columns of arrays are asked.
-    fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
+    fn shape(&self, table: &Table, column: usize, row: u64) -> Result<Option<Vec<usize>>>;
 
     /// Read a section of every cell into memory that has room for exactly that. All cells need the shape that the
     /// section is about. A scalar is a cell without axes. With another goal, it does that as far as it knows where the
     /// bytes are.
-    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()>;
+    fn read(&self, table: &Table, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()>;
 
     /// The strings of every cell.
-    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;
+    fn strings(&self, table: &Table, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;
 
     /// So many rows are written next to each other. Threads should not share them.
-    fn rows_together(&self, column: usize) -> u64;
+    fn rows_together(&self, table: &Table, column: usize) -> u64;
 }
 
 /// Where a storage manager has its files.

@@ -19,6 +19,8 @@ torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "8eddc0d08674e
 torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "bd695b2febf5b562bd59f452eb78001612e3f418" }
 torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "0c7b4ee912bd774aae406373d43192dbbdd68bc2" }
 casatable = { path = "crates/casatable" }
+# The error function and the gamma function, for Dysco.
+libm = "0.2"
 # Lists that are mostly short, without a trip to the allocator.
 smallvec = { version = "1.15", features = ["const_generics"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }

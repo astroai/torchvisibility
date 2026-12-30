@@ -18,6 +18,7 @@ use crate::description::{ColumnDescription, Manager, shape};
 use crate::error::{damaged, unsupported};
 use crate::manager::{Context, StorageManager, encoding};
 use crate::record::{Record, Value, Values};
+use crate::table::Table;
 
 /// Something for each axis. Cells hardly ever have more than three, and the rows are one more.
 type Axes<T> = SmallVec<[T; 4]>;
@@ -373,15 +374,15 @@ impl Cube {
 }
 
 impl StorageManager for Tiled {
-    fn rows(&self) -> u64 {
-        self.rows
+    fn rows(&self) -> Option<u64> {
+        Some(self.rows)
     }
 
-    fn shape(&self, _column: usize, row: u64) -> Result<Option<Vec<usize>>> {
+    fn shape(&self, _table: &Table, _column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         self.find(row)?.0.map(|cube| cube.cell(self.ndim)).transpose()
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
+    fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
         let place_in_tile = self.order[column].ok_or_else(|| unsupported!("it is a coordinate of tiles"))?;
         let (encoding, size) = (self.encodings[column], section.len());
         let bytes = encoding.size() * size;
@@ -429,11 +430,11 @@ impl StorageManager for Tiled {
         Ok(())
     }
 
-    fn strings(&self, _column: usize, _rows: &Rows) -> Result<Vec<Vec<String>>> {
+    fn strings(&self, _table: &Table, _column: usize, _rows: &Rows) -> Result<Vec<Vec<String>>> {
         Err(unsupported!("tiles have no strings"))
     }
 
-    fn rows_together(&self, _column: usize) -> u64 {
+    fn rows_together(&self, _table: &Table, _column: usize) -> u64 {
         // Cubes of one table have tiles of about the same height.
         self.cubes
             .iter()
