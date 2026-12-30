@@ -453,20 +453,20 @@ fn direction(kind: &str, angles: [f64; 2]) -> [f64; 2] {
 fn older_field(catalog: &Header, name: String) -> Result<(i64, Field)> {
     let text = catalog.text(&name)?.unwrap_or_default();
     let wrong = || damaged!("the entry of {name} in the catalog of phase centers is {text:?}");
-    let about: zarray::Value = text.parse().map_err(|_| wrong())?;
+    let about: torchzarr::Value = text.parse().map_err(|_| wrong())?;
     let number = |key: &str| {
         let value = about.get(key)?;
         value.as_f64().or_else(|| value.as_array()?.first()?.as_f64())
     };
     let all = |key: &str| {
-        let values = about.get(key).and_then(zarray::Value::as_array);
+        let values = about.get(key).and_then(torchzarr::Value::as_array);
         values
             .into_iter()
             .flatten()
             .filter_map(|value| value.as_f64())
             .collect::<Vec<_>>()
     };
-    let word = |key: &str| about.get(key).and_then(zarray::Value::as_str).unwrap_or_default();
+    let word = |key: &str| about.get(key).and_then(torchzarr::Value::as_str).unwrap_or_default();
     let angles = ["cat_lon", "cat_lat"].map(|key| number(key).unwrap_or(f64::NAN));
     let field = Field {
         direction: direction(word("cat_type"), angles),

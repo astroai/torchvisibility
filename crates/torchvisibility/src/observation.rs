@@ -7,7 +7,7 @@ use bolide_base::lock::Once;
 use bolide_base::{Array, DType, File, Result, Source, steady};
 use bolide_far::Store;
 use casatable::{Rows, Span};
-use zarray::Group;
+use torchzarr::Group;
 
 use crate::convert::convert;
 use crate::error::{argument, damaged, unsupported};

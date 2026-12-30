@@ -105,6 +105,24 @@ def test_all_types_and_random_parts(tmp_path, version, compressor):
             same(variable[key], array[key])
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_times(tmp_path, version):
+    """They are whole numbers here, and somebody has to know of what."""
+    for i, name in enumerate(["datetime64[ns]", "timedelta64[s]", "datetime64[D]", "datetime64[10ms]"]):
+        values = np.array([0, -5, 2**62, np.iinfo("i8").min]).astype(name)
+        zarr.create_array(tmp_path / f"{i}.zarr/x", data=values, zarr_format=version)
+        zarr.open_group(tmp_path / f"{i}.zarr", mode="a", zarr_format=version)
+        variable = tv.Group(tmp_path / f"{i}.zarr")["x"]
+        assert (variable.time, variable.dtype) == (name, "int64")
+        same(variable[...], values.view("i8"))
+        np.testing.assert_array_equal(variable.read(library="numpy").view(variable.time), values)
+
+
+def test_what_is_no_time(tmp_path):
+    write(tmp_path / "a.zarr", 3, numbers("<i8", (5,)), (5,), "nothing")
+    assert tv.Group(tmp_path / "a.zarr")["values"].time is None
+
+
 @pytest.mark.parametrize(("version", "compressor"), CASES)
 def test_large_chunks(tmp_path, version, compressor):
     """Chunks with many blocks, of which some are not needed."""
@@ -463,11 +481,11 @@ def test_values_of_chunks_that_nobody_wrote(tmp_path, version, dtype, fill, valu
         (2, {"dtype": "<i4", "fill_value": 7.5}, "the value 7.5 of empty chunks is no int32"),
         (2, {"dtype": "|u1", "fill_value": 256}, "the value 256 of empty chunks is no uint8"),
         (2, {"dtype": "<i8", "fill_value": 1e300}, "of empty chunks is no int64"),
-        (2, {"dtype": "<U4", "fill_value": "none"}, 'empty text is "none"'),
+        (2, {"dtype": "<U4", "fill_value": "nothing"}, "empty text is"),
         (2, {"dtype": "<f16"}, 'there is no type "<f16"'),
         (2, {"dtype": "=f4"}, 'there is no type "=f4"'),
         (2, {"dtype": "é"}, 'there is no type "é"'),
-        (2, {"dtype": "<M8[ns]"}, "there is no type"),
+        (2, {"dtype": "<M9[ns]"}, "there is no type"),
         (2, {"dtype": [["a", "<f4"]]}, "the values have the type"),
         (2, {"dtype": "|O"}, "objects of Python"),
         (2, {"chunks": [1, 0]}, r"chunks of \[1, 0\] do not fill \[2, 2\]"),

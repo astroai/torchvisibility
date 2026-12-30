@@ -102,13 +102,12 @@ group["weather_xds/TEMPERATURE"][...]
 
 ## Rust
 
-`crates/` has three crates that need no Python:
+`crates/` has two crates that need no Python:
 
 | crate | what it does |
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
 | `casatable` | tables of casacore, with standard, incremental and tiled storage managers |
-| `zarray` | arrays of Zarr 2 and 3, also in shards and on servers, with Blosc, Zstandard, LZ4, gzip, zlib and bzip2 |
 
 ```rust,no_run
 use torchvisibility::Observation;
@@ -155,6 +154,9 @@ torchhdf5 = { path = "torchhdf5" }
 
 [patch."https://github.com/sfabbro/torchfits"]
 torchfits = { path = "torchfits/rust/fits" }
+
+[patch."https://github.com/astroai/torchzarr"]
+torchzarr = { path = "torchzarr" }
 ```
 
 With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of what you commit.
