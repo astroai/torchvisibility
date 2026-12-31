@@ -250,6 +250,22 @@ impl Table {
         self.0.columns.iter().any(|column| column.name == name)
     }
 
+    /// Somebody will open these subtables soon, or this table if the name is empty, and read all but the tiles. If that
+    /// takes a while, ask for everything at once.
+    pub fn prepare(&self, tables: &[&str]) {
+        self.0.folder.prepare(tables);
+    }
+
+    /// The names of all folders in the folder of this table. A few of them can be tables that no keyword names.
+    pub fn folders(&self) -> Result<Vec<String>> {
+        self.0.folder.folders()
+    }
+
+    /// Open a table in the folder of this one.
+    pub fn inner(&self, name: &str) -> Result<Table> {
+        Table::open_in(self.0.folder.other(&format!("././{name}"))?)
+    }
+
     /// Open the table that a keyword of this one names, such as `ANTENNA`.
     pub fn subtable(&self, name: &str) -> Result<Table> {
         match &self.0.content {
@@ -295,6 +311,10 @@ impl Table {
     }
 
     fn steady_by<T>(&self, mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
+        if self.is_far() {
+            // Then whatever reads asks for its next parts as well.
+            slow::expect_very_slow();
+        }
         let mut last = self.has_fresh().then(|| self.renewals());
         let once = || {
             if let Some(last) = last {
@@ -323,6 +343,12 @@ impl Table {
     fn has_fresh(&self) -> bool {
         let mut any = false;
         self.each_with_files(&mut |table, _| any |= table.folder.fresh() > table.forgotten.load(SeqCst));
+        any
+    }
+
+    fn is_far(&self) -> bool {
+        let mut any = false;
+        self.each_with_files(&mut |table, _| any |= table.folder.is_far());
         any
     }
 

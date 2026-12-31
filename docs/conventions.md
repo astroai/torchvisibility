@@ -110,7 +110,6 @@ These are errors that say what the file has, because the numbers would be wrong 
 - UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
 - storage managers that are hardly used: `StManAipsIO`, `MultiFile`, `Adios2`;
 - Zarr with other filters than `shuffle`, or with several compressors after another;
-- Measurement Sets of version 2 and UVFITS on a server;
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes
   a new number only there, and does not see these rows itself without it;
 - fields that follow an ephemeris and have rates of their own, because CASA leaves the ephemeris out then;

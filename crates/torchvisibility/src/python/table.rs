@@ -1,14 +1,15 @@
 //! `Table` and `Column`: any table of casacore.
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, DType, Error, pool};
-use casatable::{Column, DataType, Record, Rows, Section, Table, Value, Values};
+use casatable::{Column, DataType, Far, Folder, Record, Rows, Section, Table, Value, Values};
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyEllipsis, PyList, PyTuple};
 
+use super::far::{Name, Source, away, name};
 use super::goal::Goal;
 use super::select;
 
@@ -19,13 +20,22 @@ pub struct PyTable(Table);
 #[pymethods]
 impl PyTable {
     #[new]
-    fn new(py: Python<'_>, path: PathBuf) -> PyResult<PyTable> {
-        Ok(PyTable(py.detach(|| Table::open(path))?))
+    fn new(path: &Bound<'_, PyAny>) -> PyResult<PyTable> {
+        let source = Source::of(path)?;
+        let table = away(path.py(), || match source {
+            Source::Disk(path) => Table::open(path),
+            Source::Far(store, name) => {
+                let folder = Far::new(store, name);
+                folder.prepare(&[""]);
+                Table::open_in(Arc::new(folder))
+            }
+        });
+        Ok(PyTable(table?))
     }
 
     #[getter]
-    fn path(&self) -> PathBuf {
-        self.0.path().to_owned()
+    fn path(&self) -> Name {
+        name(self.0.path())
     }
 
     /// The names of the columns.
@@ -46,7 +56,7 @@ impl PyTable {
     }
 
     fn subtable(&self, py: Python<'_>, name: &str) -> PyResult<PyTable> {
-        Ok(PyTable(py.detach(|| self.0.subtable(name))?))
+        Ok(PyTable(away(py, || self.0.subtable(name))?))
     }
 
     fn __getitem__(&self, name: &str) -> PyResult<PyColumn> {
@@ -125,7 +135,7 @@ impl PyColumn {
 
     /// The shape of the cell in a row, or None if nobody wrote it.
     fn shape<'py>(&self, py: Python<'py>, row: u64) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let shape = py.detach(|| self.column.shape(row))?;
+        let shape = away(py, || self.column.shape(row))?;
         shape.map(|shape| PyTuple::new(py, shape)).transpose()
     }
 
@@ -182,7 +192,7 @@ impl PyColumn {
             }
             return self.read_text(py, &rows, is_single);
         }
-        let cell = py.detach(|| self.cell_shape(&rows))?;
+        let cell = away(py, || self.cell_shape(&rows))?;
         let (spans, stays) = select::spans(section, &cell)?;
         let section = Section::new(&cell, spans)?;
         let counts = section.counts();
@@ -193,10 +203,10 @@ impl PyColumn {
             let mut view = View::of(out)?;
             select::check_out(&view, dtype, &shape)?;
             let bytes = view.bytes_mut()?;
-            py.detach(|| self.column.read(&rows, &section, bytes, threads))?;
+            away(py, || self.column.read(&rows, &section, bytes, threads))?;
             return Ok(out.clone().unbind());
         }
-        let array = py.detach(|| {
+        let array = away(py, || {
             let mut array = Array::new(dtype, &shape)?;
             self.column.read(&rows, &section, array.bytes_mut(), threads)?;
             Ok::<_, Error>(array)
@@ -234,7 +244,7 @@ impl PyColumn {
 
     /// A string for each row, or a list of them if the cells are arrays. PyTorch and JAX have no tensors of strings.
     fn read_text(&self, py: Python<'_>, rows: &Rows, is_single: bool) -> PyResult<Py<PyAny>> {
-        let cells = py.detach(|| self.column.strings(rows))?;
+        let cells = away(py, || self.column.strings(rows))?;
         let cells = if self.is_array() {
             cells.into_pyobject(py)?
         } else {

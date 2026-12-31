@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use bolide_base::slow::Timed;
-use bolide_base::{DType, Error, File, Result, Source, pool, slow, stores};
-use casatable::{Column, Rows, Section, Table, Value, Values};
+use bolide_base::{DType, Error, Result, pool, slow, stores};
+use bolide_far::Store;
+use casatable::{Column, Far, Folder, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
 use crate::motion::{Ephemeris, Motion};
@@ -17,8 +17,6 @@ use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Re
 
 /// Columns with visibilities. The first of them is what an instrument has measured.
 const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
-/// Before anything is read, no more bytes than this are asked for from a file.
-const SMALL: u64 = 1 << 20;
 const DAY: f64 = 86400.0;
 /// What the numbers in the table POLARIZATION mean, from 1 on. The class `Stokes` of casacore has them.
 const POLARIZATIONS: [&str; 32] = [
@@ -56,15 +54,41 @@ const POLARIZATIONS: [&str; 32] = [
     "Pangle",
 ];
 
+/// The tables that are read before any data, and the one with the fields.
+const TABLES: [&str; 7] = [
+    "",
+    "ANTENNA",
+    "DATA_DESCRIPTION",
+    "FIELD",
+    "OBSERVATION",
+    "POLARIZATION",
+    "SPECTRAL_WINDOW",
+];
+
 pub fn open(path: &Path) -> Result<Observation> {
     let table = Table::open(path)?;
+    // By now, it is known how long this disk takes to answer.
+    table.prepare(&TABLES);
+    read(path, &table)
+}
+
+/// Open what a store has, if that is a table.
+pub fn open_from(store: Arc<dyn Store>, name: &Path) -> Result<Option<Observation>> {
+    let folder = Far::new(store, name);
+    folder.prepare(&TABLES);
+    if !folder.is_there()? {
+        return Ok(None);
+    }
+    read(name, &Table::open_in(Arc::new(folder))?).map(Some)
+}
+
+fn read(path: &Path, table: &Table) -> Result<Observation> {
     if !table.has_column("DATA_DESC_ID") || !table.has_column("UVW") {
         return Err(unsupported!(
             "{}: this is a table of casacore, but no Measurement Set. `Table` reads it",
             path.display()
         ));
     }
-    ask(path)?;
     let time = table.column("TIME")?;
     check_unit(&time, "s")?;
     check_unit(&table.column("EXPOSURE")?, "s")?;
@@ -81,44 +105,9 @@ pub fn open(path: &Path) -> Result<Observation> {
         antennas: antennas(&table.subtable("ANTENNA")?)?,
         scan_names: Vec::new(),
         time_scale: reference(&time).unwrap_or("UTC").to_owned(),
-        parts: parts(&table, &fields)?,
+        parts: parts(table, &fields)?,
         fields,
     })
-}
-
-/// If files may be far away, ask the system for all small ones that are needed before any data, and those with the fields.
-fn ask(path: &Path) -> Result<()> {
-    if !slow::may_be_very_slow() {
-        return Ok(());
-    }
-    let mut files = Vec::new();
-    for table in [
-        "",
-        "ANTENNA",
-        "DATA_DESCRIPTION",
-        "FIELD",
-        "OBSERVATION",
-        "POLARIZATION",
-        "SPECTRAL_WINDOW",
-    ] {
-        let entries = std::fs::read_dir(path.join(table)).into_iter().flatten().flatten();
-        // Tiles have the data, and all other files say where they are.
-        let is_small = |name: &str| name.starts_with("table.") && !name.contains("_TSM");
-        let entries = entries.filter(|entry| entry.file_name().to_str().is_some_and(is_small));
-        files.extend(entries.map(|entry| entry.path()));
-    }
-    let ask = |i: usize| {
-        if let Ok(file) = File::open(&files[i]).map(Timed) {
-            let size = file.size();
-            file.prepare(0..size.min(SMALL));
-            // Behind the numbers of a large file, its last part says where they are.
-            if size > SMALL {
-                file.prepare((size - SMALL / 8).max(SMALL)..size);
-            }
-        }
-        Ok(())
-    };
-    slow::wait_for_all(files.len(), ask).map(drop)
 }
 
 /// The text in each of these rows.
@@ -245,10 +234,7 @@ fn moving(field: Field, ephemeris: &Result<(Arc<Ephemeris>, String)>, start: f64
 /// Where something was at some times, and the frame of these directions. The table for it lies among the files of FIELD.
 fn ephemeris(table: &Table, number: i32) -> Result<(Arc<Ephemeris>, String)> {
     let start = format!("EPHEM{number}_");
-    let entries = std::fs::read_dir(table.path()).map_err(|error| Error::io(table.path(), &error))?;
-    let names = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok());
+    let names = table.folders()?.into_iter();
     let name = names
         .filter(|name| name.starts_with(&start) && name.ends_with(".tab"))
         .min();
@@ -256,7 +242,7 @@ fn ephemeris(table: &Table, number: i32) -> Result<(Arc<Ephemeris>, String)> {
         let path = table.path().display();
         Error::Missing(format!("{path}: there is no table {start}*.tab with an ephemeris"))
     })?;
-    let table = Table::open(table.path().join(name))?;
+    let table = table.inner(&name)?;
     let read = || {
         let (longitudes, latitudes) = (angles(&table, "RA")?, angles(&table, "DEC")?);
         let directions: Vec<_> = longitudes.into_iter().zip(latitudes).map(|(a, b)| [a, b]).collect();
@@ -572,12 +558,21 @@ impl Reading {
             }
         }
         let mut is_asked = false;
-        while let Some((quantity, section, out)) = large.pop_front() {
+        let mut ask = |large: &VecDeque<(Quantity, Section, &mut [u8])>| {
             if slow::is_slow() && !std::mem::replace(&mut is_asked, true) {
                 for (quantity, section, _) in large.iter().chain(&small) {
                     self.column(*quantity, selection.data).ask(rows, section);
+                    if *quantity == Quantity::Flags {
+                        self.row_flags.ask(rows, &Section::all(&[]));
+                    }
                 }
             }
+        };
+        if large.is_empty() {
+            ask(&large);
+        }
+        while let Some((quantity, section, out)) = large.pop_front() {
+            ask(&large);
             let column = self.column(quantity, selection.data);
             self.read_one(quantity, column, rows, &section, out, threads)?;
         }

@@ -20,6 +20,7 @@ mod description;
 mod distribution;
 mod dysco;
 mod error;
+mod far;
 mod folder;
 mod incremental;
 mod manager;
@@ -30,6 +31,7 @@ mod tiled;
 
 pub use cells::{Rows, Section, Span};
 pub use description::ColumnDescription;
+pub use far::Far;
 pub use folder::{Directory, Folder};
 pub use record::{DataType, Record, Value, Values};
 pub use table::{Column, Table};

@@ -249,7 +249,7 @@ impl Observation {
             let n = file.size().min(80) as usize;
             file.read_at(&mut start[..n], 0)?;
         }
-        if start.starts_with(b"SIMPLE  =") {
+        if start.starts_with(uvfits::START) {
             return uvfits::open(path);
         }
         if start.starts_with(uvh5::START) {
@@ -258,32 +258,52 @@ impl Observation {
         Err(unknown(path))
     }
 
-    /// Open what is not on a disk of this machine: a Measurement Set v4, or a file in UVH5. It has to stay as it is for as
-    /// long as it is open. `name` says where it is.
+    /// Open what is not on a disk of this machine. It has to stay as it is for as long as it is open. `name` says where
+    /// it is.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>, options: Options) -> Result<Observation> {
         let name = name.into();
         // Every question takes a while, so begin with what the name says. A signature can be behind it.
         let ending = name.extension().and_then(|ending| ending.to_str()?.split('?').next());
-        let is_file = matches!(ending, Some("uvh5" | "h5" | "hdf5"));
-        if is_file && let Some(observation) = uvh5::open_from(store.clone(), &name, options)? {
-            return Ok(observation);
-        }
-        let group = Group::find_from(store.clone(), &name);
-        if let Ok(Some(group)) = &group {
-            return ms4::open(group);
-        }
-        // Some servers say that nobody may read what is not there, so an error can also mean that this is one file.
-        let file = if is_file {
-            None
-        } else {
-            uvh5::open_from(store, &name, options)?
+        let likely = match ending.unwrap_or_default().to_lowercase().as_str() {
+            "ms" => Some(Format::Table),
+            "uvh5" | "h5" | "hdf5" => Some(Format::Uvh5),
+            "uvfits" | "uvf" | "fits" => Some(Format::Uvfits),
+            _ => None,
         };
-        match (file, group) {
-            (Some(observation), _) => Ok(observation),
-            (None, Err(error)) => Err(error),
-            (None, Ok(_)) => Err(unknown(&name)),
+        let others = [Format::Zarr, Format::Table, Format::Uvh5, Format::Uvfits];
+        let mut problem = None;
+        for format in likely
+            .into_iter()
+            .chain(others.into_iter().filter(|&other| Some(other) != likely))
+        {
+            let found = match format {
+                Format::Table => ms2::open_from(store.clone(), &name)?,
+                Format::Uvh5 => uvh5::open_from(store.clone(), &name, options)?,
+                Format::Uvfits => uvfits::open_from(store.clone(), &name)?,
+                Format::Zarr => match Group::find_from(store.clone(), &name) {
+                    Ok(group) => group.map(|group| ms4::open(&group)).transpose()?,
+                    // Some servers say that nobody may read what is not there, so this can still be one file.
+                    Err(error) => {
+                        problem = Some(error);
+                        None
+                    }
+                },
+            };
+            if let Some(observation) = found {
+                return Ok(observation);
+            }
         }
+        Err(problem.unwrap_or_else(|| unknown(&name)))
     }
+}
+
+/// What a store can have.
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Table,
+    Zarr,
+    Uvh5,
+    Uvfits,
 }
 
 fn unknown(path: &Path) -> bolide_base::Error {

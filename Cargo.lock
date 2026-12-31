@@ -76,6 +76,7 @@ name = "casatable"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "bolide-far",
  "bolide-gather",
  "libm",
  "smallvec",

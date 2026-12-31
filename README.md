@@ -74,14 +74,14 @@ observation keeps the rows that it had when it was opened, so open it again to s
 
 ## Servers
 
-Measurement Sets of version 4 and files of UVH5 can stay where they are:
+Observations of every format can stay where they are:
 
 ```py
 observation = tv.open("s3://bucket/observation.ps.zarr")  # or https://, gs:// and all others that fsspec knows
 observation = tv.open(fsspec.get_mapper("s3://bucket/observation.ps.zarr", profile="mine"))  # with options
 ```
 
-`pip install torchvisibility[remote]` adds fsspec, and s3fs or gcsfs are for these clouds. Only the chunks that a read
+`pip install torchvisibility[remote]` adds fsspec, and s3fs or gcsfs are for these clouds. Only the parts that a read
 needs travel, many at the same time, and ahead of time. What is open must not change there: nobody could notice.
 
 ## Tables and stores
