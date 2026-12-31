@@ -281,3 +281,137 @@ sha256 = "be0d5fa7386c6f1f3ff9a40ad65e7aa4a5d43e6088acc519c952f5e0bbe6fdb3"
 telescope = "ALMA"
 kind = "ms4"
 
+# From the tests of the software of ASTRON: LOFAR, AARTFAAC and others, https://support.astron.nl/software/ci_data/.
+
+[[file]]
+name = "L2089151_SAP000_SB200_uv.MS"
+url = "https://support.astron.nl/software/ci_data/preprocessing/hba_lofarstman.tar.gz"
+sha256 = "15ff6e7353a0922839a859b1ef5fd2c08ef4c986eeaf7ce61277bdda35ece2bc"
+telescope = "LOFAR"
+kind = "raw"
+
+[[file]]
+name = "L2089147_SAP000_SB100_uv.MS"
+url = "https://support.astron.nl/software/ci_data/preprocessing/lba_lofarstman.tar.gz"
+sha256 = "4eb609e5a7a108bea8d30d0ff1bbd66e3bef52a8d3898ab9339592354a92021c"
+telescope = "LOFAR"
+kind = "raw"
+
+[[file]]
+name = "LOFAR_3C196.ms"
+url = "https://support.astron.nl/software/ci_data/wsclean/LOFAR_3C196.ms.tar.bz2"
+sha256 = "f834f4eefb2ceffc09194791744c53ebc5154e947a5437a8ea42d259ccdd5fc3"
+telescope = "LOFAR"
+kind = "ms2"
+
+[[file]]
+name = "L258627-one-timestep.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/L258627-one-timestep.tar.bz2"
+sha256 = "f10b4f15f9e8ac8070c2dc21665e10e38000a970412d82b958790988d47f22b8"
+telescope = "LOFAR"
+kind = "ms2"
+
+[[file]]
+name = "lba.MS"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/lba.MS.tar.bz2"
+sha256 = "508d1d81e3fba4478e29c0d5bc0139415126dd83e5b102069f34468b98b1caa8"
+telescope = "LOFAR"
+kind = "ms2"
+
+[[file]]
+name = "L667520_SB001_uv.MS"
+url = "https://support.astron.nl/software/ci_data/linc/test_data.tar.gz"
+sha256 = "1b71efbcd8aa7be92f5f4b99ac666abde80dcc73b10038553bccc74c0429be03"
+telescope = "LOFAR"
+kind = "ms2"
+
+[[file]]
+name = "aartfaac.MS"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/aartfaac.MS.tgz"
+sha256 = "fcdef9fe5c024728fbff8e9391e4745d09fa0d65c34a1bfa11eb466fc4c8501e"
+telescope = "AARTFAAC"
+kind = "ms2"
+
+[[file]]
+name = "AARTFAAC_6_LBA_MOCK.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/AARTFAAC_6_LBA_MOCK.ms.tar.gz"
+sha256 = "8d7f93ce089b3a29c4d0ee8b367d27a821175d0626793b16be1643ee9bcdc6a5"
+telescope = "AARTFAAC"
+kind = "ms2"
+
+[[file]]
+name = "MWA_BDA_MOCK.ms"
+url = "https://support.astron.nl/software/ci_data/wsclean/MWA_BDA_MOCK.ms.tar.bz2"
+sha256 = "cc249aa62771d14d163e2a5d90fbb6110c57c13bba07b762acad875a64a15f41"
+telescope = "MWA"
+kind = "ms2"
+
+[[file]]
+name = "MWA-single-timeslot.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/MWA-single-timeslot.tar.bz2"
+sha256 = "39cb9f656582c97f403883e1befe50745d8a86c4ce4dfee55d087f437a46e5dc"
+telescope = "MWA"
+kind = "ms2"
+
+[[file]]
+name = "ska-low-sim-averaged.ms"
+url = "https://support.astron.nl/software/ci_data/wsclean/ska-low-sim-averaged.tar.gz"
+sha256 = "79f723f2165456d715e3019893f1a6701ef92cf9e106c4ea251c95be567215c5"
+telescope = "SKA-Low"
+kind = "ms2"
+
+[[file]]
+name = "OSKAR-single-timeslot.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/OSKAR-single-timeslot.tar.bz2"
+sha256 = "a0350198a91756cd6d4af7d815b750b914aed96cdc4d2d66b34ef84324aadd34"
+telescope = "OSKAR"
+kind = "ms2"
+
+[[file]]
+name = "SKA_MID_SIM_MOCK.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/SKA_MID_SIM-1channel-1timestep.tar.bz2"
+sha256 = "df45b3de10179bb96d8fbf214e02fc84e083b59de9c363e516766525d3af8836"
+telescope = "SKA-Mid"
+kind = "ms2"
+
+[[file]]
+name = "meerkat_test.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/meerkat_test.tar.gz"
+sha256 = "22f0dff467f8613eecfa7077d0761be0177ae7fd827e10b8b728613294e6f340"
+telescope = "MeerKAT"
+kind = "ms2"
+
+[[file]]
+name = "GMRT_MOCK.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/GMRT_MOCK.tar.bz2"
+sha256 = "5286b6f19f226ed97a8198438edcc3c5b09481376ac134135dd595107dc39fc3"
+telescope = "GMRT"
+kind = "ms2"
+
+[[file]]
+name = "ovro_lwa.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/lwa-ovro.MS.tar.bz2"
+sha256 = "00fe64e49688fe0ad120849a7b3e1c76850eb446d56c46b5841da43822789dd9"
+telescope = "OVRO-LWA"
+kind = "ms2"
+
+[[file]]
+name = "JVLA-MultiBand-S1_C5-minimal.ms"
+url = "https://support.astron.nl/software/ci_data/wsclean/JVLA-MultiBand-S1_C5-minimal.ms.tar.bz2"
+sha256 = "7c8d41b5ff59c8736b1223e6b855a96e410f27fb4be05d179c8292fdb78cdc7e"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "small-vla-set.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/small-vla-set.tar.bz2"
+sha256 = "7dd857e91f310037c8b0f5a255a6ea8925190258206a65ee9dea7bd8ebd484f0"
+telescope = "VLA"
+kind = "ms2"
+
+[[file]]
+name = "screen_test.ms"
+url = "https://support.astron.nl/software/ci_data/EveryBeam/screentest_ms.tar.gz"
+sha256 = "81f6772a9ddb223d604b251ac5d1e0bea6603dd3fdbba8fc6689207c70a2f752"
+telescope = "LOFAR"
+kind = "ms2"

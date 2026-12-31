@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import urllib.request
@@ -25,6 +26,16 @@ def files():
         return tomllib.load(file)["file"]
 
 
+def unpack(packed, folder):
+    """Both kinds of archives refuse names that lead out of the folder."""
+    if zipfile.is_zipfile(packed):
+        with zipfile.ZipFile(packed) as archive:
+            archive.extractall(folder)
+    else:
+        with tarfile.open(packed) as archive:
+            archive.extractall(folder, filter="data")
+
+
 def fetch(entry):
     """Nothing appears under its final name before it is complete and its checksum is right."""
     target = FOLDER / entry["name"]
@@ -33,7 +44,7 @@ def fetch(entry):
     FOLDER.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=FOLDER) as scratch:
         scratch = pathlib.Path(scratch)
-        packed, digest = scratch / "packed.zip", hashlib.sha256()
+        packed, digest = scratch / "packed", hashlib.sha256()
         request = urllib.request.Request(entry["url"], headers={"User-Agent": "Wget/1.16 (linux-gnu)"})
         with urllib.request.urlopen(request, timeout=120) as answer, open(packed, "wb") as out:
             while block := answer.read(1 << 20):
@@ -41,9 +52,8 @@ def fetch(entry):
                 out.write(block)
         if digest.hexdigest() != entry["sha256"]:
             raise ValueError(f"{entry['name']}: the checksum is {digest.hexdigest()}, not {entry['sha256']}")
-        with zipfile.ZipFile(packed) as archive:
-            archive.extractall(scratch / "content")  # it refuses names that lead out of the folder
-        content = scratch / "content" / entry["name"]
+        unpack(packed, scratch / "content")
+        content = scratch / "content" / entry.get("inside", entry["name"])
         if not content.exists():
             found = ", ".join(sorted(path.name for path in (scratch / "content").iterdir()))
             raise ValueError(f"{entry['name']}: the archive holds {found}")

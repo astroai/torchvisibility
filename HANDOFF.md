@@ -14,13 +14,14 @@ how to work on it, and [docs/conventions.md](docs/conventions.md) what the numbe
 - Writing: into parts, columns and tables that are there, new tables, new files in all four formats, and observations
   from tensors ([docs/writing.md](docs/writing.md)).
 - Nearly all storage managers of casacore ([docs/storage.md](docs/storage.md)), such as Dysco and Sisco. The tables of
-  `tests/casacore_engines.zip` come from `tests/casacore_engines.cc`, because python-casacore cannot make them.
+  `tests/casacore_engines.zip` come from `tests/casacore_engines.cc`, because python-casacore cannot make them. `tests/lofar.zip` comes from `tests/test_lofar.py` itself, which needs the plugin of
+  the LOFAR software for that ([source](https://git.astron.nl/mirror/lofar-astron/LofarStMan)).
 - Measurement Sets v2 on servers, gains and phases that one can differentiate
   ([docs/functional.md](docs/functional.md)), and `device=` for JAX.
 
 ## Build and test
 
-    python tools/corpus.py                      # 49 public observations, 2 GB
+    python tools/corpus.py                      # 60 public observations, 2.2 GB
     pip install maturin && maturin develop --release && pytest -n 4
     cargo test --release && cargo clippy --all-targets --features torchvisibility/python
 

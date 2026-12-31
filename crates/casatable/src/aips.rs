@@ -5,7 +5,8 @@ use bolide_base::Result;
 
 use crate::error::damaged;
 
-/// The first four bytes of every outermost object.
+/// The first four bytes of every outermost object. It is also the length of an object from a program that could not go back
+/// to write the right one.
 const MAGIC: u32 = 0xbebe_bebe;
 
 #[derive(Clone)]
@@ -20,7 +21,7 @@ pub struct AipsIo<'a> {
 #[must_use]
 pub struct Object {
     pub version: u32,
-    end: usize,
+    end: Option<usize>,
 }
 
 macro_rules! numbers {
@@ -107,11 +108,14 @@ impl<'a> AipsIo<'a> {
             at: start,
             ..self.clone()
         };
-        let length = again.u32()? as usize;
-        let end = start
-            .checked_add(length)
-            .filter(|&end| end <= self.bytes.len() && end >= self.at + 4);
-        let end = end.ok_or_else(|| damaged!("the object {name} is longer than its file"))?;
+        let end = match again.u32()? {
+            MAGIC => None,
+            length => {
+                let end = start.checked_add(length as usize);
+                let end = end.filter(|&end| end <= self.bytes.len() && end >= self.at + 4);
+                Some(end.ok_or_else(|| damaged!("the object {name} is longer than its file"))?)
+            }
+        };
         self.depth += 1;
         Ok(Object {
             version: self.u32()?,
@@ -121,12 +125,8 @@ impl<'a> AipsIo<'a> {
 
     /// Everything in an object has been read. Its length tells whether that was understood in the way it was meant.
     pub fn end(&mut self, object: Object) -> Result<()> {
-        if self.at != object.end {
-            return Err(damaged!(
-                "an object ends at byte {}, and not at {}",
-                self.at,
-                object.end
-            ));
+        if let Some(end) = object.end.filter(|&end| end != self.at) {
+            return Err(damaged!("an object ends at byte {}, and not at {end}", self.at));
         }
         self.depth -= 1;
         Ok(())

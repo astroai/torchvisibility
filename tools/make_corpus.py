@@ -1,4 +1,5 @@
-"""Writes corpus.toml from the manifest of toolviper: the public files that the tests and benchmarks read.
+"""Writes the first part of corpus.toml from the manifest of toolviper: the public files that the tests and benchmarks
+read. The files that do not come from there follow it in corpus.toml, and have to stay.
 
 python tools/make_corpus.py manifest.json > corpus.toml
 """

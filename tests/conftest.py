@@ -13,9 +13,9 @@ DATA = pathlib.Path(os.environ.get("TORCHVISIBILITY_DATA", "~/.cache/torchvisibi
 
 
 def corpus():
-    """The names of all public observations, whether they are here or not."""
+    """The names of all public observations that casacore reads, whether they are here or not."""
     with open(pathlib.Path(__file__).parent.parent / "corpus.toml", "rb") as file:
-        return [entry["name"] for entry in tomllib.load(file)["file"]] + ["rasg"]
+        return [entry["name"] for entry in tomllib.load(file)["file"] if entry["kind"] != "raw"] + ["rasg"]
 
 
 @pytest.fixture

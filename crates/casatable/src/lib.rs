@@ -27,6 +27,7 @@ mod far;
 mod folder;
 mod incremental;
 mod lock;
+mod lofar;
 mod manager;
 mod put;
 mod record;

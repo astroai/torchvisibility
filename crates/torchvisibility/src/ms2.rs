@@ -445,6 +445,7 @@ struct Reading {
     /// Whether there is a weight for each channel, and not only for each polarization.
     has_channel_weights: bool,
     has_weights: bool,
+    has_uvw: bool,
     uvw: Column,
     time: Column,
     integration_time: Column,
@@ -478,6 +479,7 @@ impl Reading {
             })?,
             has_channel_weights,
             has_weights,
+            has_uvw: !table.column("UVW")?.is_left_out()?,
             uvw: table.column("UVW")?,
             time: table.column("TIME")?,
             integration_time: table.column("EXPOSURE")?,
@@ -507,7 +509,11 @@ impl Reading {
 
 impl Reader for Reading {
     fn has(&self, quantity: Quantity, _data: usize) -> bool {
-        quantity != Quantity::Weights || self.has_weights
+        match quantity {
+            Quantity::Weights => self.has_weights,
+            Quantity::Uvw => self.has_uvw,
+            _ => true,
+        }
     }
 
     fn has_channel_weights(&self) -> bool {

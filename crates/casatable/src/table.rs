@@ -19,6 +19,7 @@ use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
 use crate::incremental::Incremental;
 use crate::lock::{Locked, rows_in_lock};
+use crate::lofar::{LOFAR, Lofar};
 use crate::manager::{Context, Lazy, StorageManager};
 use crate::record::{Record, Value};
 use crate::sisco::Sisco;
@@ -95,6 +96,7 @@ impl Bound {
                 "UvwStMan" => Box::new(Uvw::open(context, columns)?),
                 "StokesIStMan" => Box::new(StokesI::open(context, columns)?),
                 SISCO => Box::new(Sisco::open(context, columns)?),
+                LOFAR => Box::new(Lofar::open(context, columns)?),
                 "ForwardColumnEngine" => Box::new(Forward::open(context, columns, None)?),
                 "ForwardColumnIndexedRowEngine" => {
                     let mut fields = self.keywords.fields.iter();
@@ -232,10 +234,16 @@ impl Table {
             manager,
         };
         let managers: Vec<_> = plain.managers.into_iter().map(bind).collect();
-        let rows = match lock {
-            Some(rows) => rows,
-            None => checked(plain.rows, &managers).map_err(|error| error.at(folder.path().display()))?,
+        // A correlator adds rows without a word to the table, and only its own files say how many there are.
+        let mut added = managers.iter().filter(|bound| bound.manager.kind == LOFAR);
+        let added = added.try_fold(None, |most, bound| Ok(most.max(bound.open()?.rows())));
+        let rows = match (added, lock) {
+            (Err(error), _) => Err(error),
+            (Ok(Some(added)), lock) => Ok(added.max(lock.unwrap_or(plain.rows))),
+            (Ok(None), Some(rows)) => Ok(rows),
+            (Ok(None), None) => checked(plain.rows, &managers),
         };
+        let rows = rows.map_err(|error: Error| error.at(folder.path().display()))?;
         let content = Content::Plain(managers);
         Ok(Inner {
             keywords: (*keywords).clone(),
@@ -573,6 +581,11 @@ impl Column {
     /// Whether the values are in another table, which this one names.
     pub(crate) fn is_forwarded(&self) -> Result<bool> {
         self.has_manager(&|kind| kind.starts_with("ForwardColumn"))
+    }
+
+    /// Whether these are the coordinates of baselines in files of the LOFAR correlator, which does not write them.
+    pub fn is_left_out(&self) -> Result<bool> {
+        Ok(self.description().name == "UVW" && self.has_manager(&|kind| kind == LOFAR)?)
     }
 
     /// The shape of the cell in a row, with the slowest axis first. A scalar has no axes. Without a shape, nobody wrote

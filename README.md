@@ -134,7 +134,7 @@ the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and 
 
 ## Work on it
 
-    python tools/corpus.py          # fetches 49 public observations, 2 GB, to $TORCHVISIBILITY_DATA
+    python tools/corpus.py          # fetches 60 public observations, 2.2 GB, to $TORCHVISIBILITY_DATA
     python tools/make_ms4.py        # converts them to version 4 with xradio
     python tests/variants_ms4.py SET FOLDER  # writes one of these in all ways that the standard allows
     maturin develop --release

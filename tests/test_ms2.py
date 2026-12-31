@@ -20,7 +20,7 @@ def sets_in(folder):
     return sorted(path for path in tables if "UVW" in tv.Table(path))
 
 
-@pytest.mark.parametrize("observation", [name for name in corpus() if ".ms" in name] + ["rasg"], indirect=True)
+@pytest.mark.parametrize("observation", [name for name in corpus() if ".ms" in name.lower()] + ["rasg"], indirect=True)
 def test_real_sets(observation):
     for path in sets_in(observation):
         assert_same_set(path)
