@@ -14,7 +14,7 @@ license = "MIT"
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
 bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
 bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "e9f95600e82e8a18c24baf3e38102a9d7a05428d" }
+torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "62f9507942ea93d9a348af7438a69e15b2227fc7" }
 torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "68be78c0017654ddb99dc8b89d2419d23069f1ac" }
 torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "9858d11b4a99cbacd4255abe33df7419a8728bd5" }
 casatable = { path = "crates/casatable" }

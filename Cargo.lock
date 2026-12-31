@@ -615,7 +615,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchfits"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=e9f95600e82e8a18c24baf3e38102a9d7a05428d#e9f95600e82e8a18c24baf3e38102a9d7a05428d"
+source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -626,7 +626,7 @@ dependencies = [
 [[package]]
 name = "torchfits-compat"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=e9f95600e82e8a18c24baf3e38102a9d7a05428d#e9f95600e82e8a18c24baf3e38102a9d7a05428d"
+source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -636,7 +636,7 @@ dependencies = [
 [[package]]
 name = "torchfits-tiles"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=e9f95600e82e8a18c24baf3e38102a9d7a05428d#e9f95600e82e8a18c24baf3e38102a9d7a05428d"
+source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
 dependencies = [
  "bolide-base",
  "bolide-map",
