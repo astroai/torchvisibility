@@ -203,7 +203,7 @@ impl StorageManager for Whole {
         };
         match starts.get(row as usize) {
             Some(0) => Ok(None),
-            Some(&start) => Ok(Some(self.arrays()?.shape(start)?.0)),
+            Some(&start) => Ok(Some(self.arrays()?.shape(start, column.dtype)?)),
             None => Err(damaged!("the file has no row {row}")),
         }
     }

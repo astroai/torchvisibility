@@ -1,5 +1,6 @@
 //! The module `torchvisibility._core`.
 
+mod dysco;
 mod far;
 mod observation;
 mod select;
@@ -15,6 +16,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     module.add_class::<observation::PyObservation>()?;
     module.add_class::<observation::PyPart>()?;
+    module.add_class::<dysco::PyDysco>()?;
     module.add_function(wrap_pyfunction!(observation::part, module)?)?;
     module.add_class::<table::PyTable>()?;
     module.add_class::<table::PyColumn>()?;

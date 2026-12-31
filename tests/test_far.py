@@ -634,7 +634,7 @@ def test_damaged_answers(server, path):
     """Bytes that are wrong or missing give an error, or the same numbers."""
     address, near = link(server, path), everything(tv.open(path))
     # One file takes a few questions, and the others many.
-    rng, chance = random.Random(3), 0.2 if path == UVFITS else 0.02
+    rng, chance = random.Random(3), 0.1 if path == UVFITS else 0.02
 
     def change(path, times, body):
         if not body or rng.random() > chance:

@@ -339,6 +339,8 @@ def test_the_old_way_to_say_a_frame(tmp_path):
 @pytest.mark.parametrize(
     ("options", "error", "message"),
     [
+        ({"leave_out": ["AIPS AN"]}, OSError, "no table AIPS AN with the antennas"),
+        ({"channels": 0}, OSError, "axis 4 is empty"),
         ({"leave_out": ["AIPS FQ"]}, OSError, "no table AIPS FQ with the frequencies of the 2 bands"),
         ({"of_antennas": {"XYZHAND": "LEFT"}}, NotImplementedError, "left-handed"),
         ({"sideband": -1}, NotImplementedError, "lower sideband"),
@@ -361,9 +363,10 @@ def test_files_that_say_something_else(tmp_path, options, error, message):
 
 @pytest.mark.parametrize("one_by_one", [False, True])
 def test_no_table_of_antennas(tmp_path, one_by_one):
-    """GILDAS writes no table of antennas, so there are only their numbers."""
+    """GILDAS writes no tables at all, so antennas only have their numbers."""
     path = tmp_path / "f.uvfits"
-    make(path, first_antenna=250, leave_out=["AIPS AN"], one_by_one=one_by_one, TIMESYS="IAT")
+    nothing = ["AIPS AN", "AIPS FQ", "AIPS SU"]
+    make(path, bands=1, first_antenna=250, leave_out=nothing, one_by_one=one_by_one, TIMESYS="IAT")
     observation = tv.open(path, library="numpy")
     groups = fits.getdata(path)
     if one_by_one:
@@ -377,6 +380,11 @@ def test_no_table_of_antennas(tmp_path, one_by_one):
     row = observation.parts[0].read(quantities=["antenna1", "antenna2"])
     names = np.array(observation.antenna_names)
     np.testing.assert_array_equal(names[np.stack([row["antenna1"], row["antenna2"]])].astype(int), pairs)
+    # If something is behind the visibilities, there was more, and somebody has cut it off.
+    with open(path, "ab") as file:
+        file.write(b"XTENS")
+    with pytest.raises(OSError, match="no table AIPS AN"):
+        tv.open(path)
 
 
 @pytest.mark.parametrize("hand", [None, "RIGHT", "LEFT"])

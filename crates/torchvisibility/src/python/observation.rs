@@ -10,6 +10,7 @@ use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 
+use super::dysco::PyDysco;
 use super::far::{Name, Source, away, name};
 use super::select;
 use super::table::Mode;
@@ -187,8 +188,11 @@ impl PyObservation {
     ///     overwrite: whether it takes the place of an observation that is there.
     ///     data: which visibilities, by their name in `Part.data`. Without this it is all of them for Measurement Sets, and
     ///         the first ones for the other formats, which have room for one.
+    ///     compress: a `Dysco` to round visibilities, and weights that every channel has, in a Measurement Set v2. Those that
+    ///         are flagged are not kept.
     ///     threads: at most so many.
-    #[pyo3(signature = (path, format=None, *, overwrite=false, data=None, threads=None))]
+    #[pyo3(signature = (path, format=None, *, overwrite=false, data=None, compress=None, threads=None))]
+    #[allow(clippy::too_many_arguments)]
     fn write(
         &self,
         py: Python<'_>,
@@ -196,6 +200,7 @@ impl PyObservation {
         format: Option<&str>,
         overwrite: bool,
         data: Option<&str>,
+        compress: Option<PyRef<'_, PyDysco>>,
         threads: Option<usize>,
     ) -> PyResult<()> {
         let found = match format {
@@ -210,6 +215,7 @@ impl PyObservation {
             format,
             replaces: overwrite,
             threads: threads.unwrap_or_else(pool::available),
+            rounded: compress.map(|dysco| [dysco.vis, dysco.weights]),
         };
         away(py, || match data {
             Some(name) => self.observation.with_data(name)?.write(path, how),

@@ -206,10 +206,12 @@ impl Section {
 
 /// Values in a cell of this shape. A damaged file can ask for more than a number can hold.
 pub(crate) fn volume(shape: &[usize]) -> Result<usize> {
+    // Also if an axis is empty, the others have to be possible, because a tensor has steps along them.
     let volume = shape
         .iter()
-        .try_fold(1usize, |all, &n| all.checked_mul(n))
-        .filter(|&n| n <= isize::MAX as usize >> 8);
+        .try_fold(1usize, |all, &n| all.checked_mul(n.max(1)))
+        .filter(|&n| n <= isize::MAX as usize >> 8)
+        .map(|n| if shape.contains(&0) { 0 } else { n });
     volume.ok_or_else(|| damaged!("no cell can have the shape {shape:?}"))
 }
 
@@ -233,5 +235,14 @@ mod tests {
             assert!(section(span(0, 4, 1), wrong).is_err(), "{wrong:?}");
         }
         assert!(Section::new(&[4, 3], vec![span(0, 4, 1)]).is_err());
+    }
+
+    #[test]
+    fn cells_of_a_possible_size() {
+        assert_eq!(volume(&[]).unwrap(), 1);
+        assert_eq!(volume(&[4, 0, 3]).unwrap(), 0);
+        for wrong in [[1 << 31, 1 << 31, 0], [0, 1 << 31, 1 << 31], [1 << 31, 1 << 31, 4]] {
+            assert!(volume(&wrong).is_err(), "{wrong:?}");
+        }
     }
 }

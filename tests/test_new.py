@@ -408,6 +408,61 @@ def test_tensors_of_several_parts_become_a_measurement_set_v2(tmp_path):
         assert np.reshape(kinds, (5, 2)).tolist()[0] in (["R", "L"], ["X", "Y"])
 
 
+def test_rounded_visibilities(tmp_path):
+    """Dysco keeps what is not flagged, in a third of the room."""
+    given = [tensors(rows=600, channels=32), tensors(rows=195, channels=32)]
+    given[1]["time"] += 1e4
+    for part in given:
+        # Strong interference that is flagged takes nothing away from the others.
+        part["vis"][part["flags"]] *= 1e6
+        part["weights"][:] = part["weights"][..., :1]
+    observation(given).write(tmp_path / "a.ms", compress=tv.Dysco())
+    table = tv.Table(tmp_path / "a.ms")
+    assert table["DATA"].manager == table["WEIGHT_SPECTRUM"].manager == "DyscoStMan"
+    (part,), start = tv.open(tmp_path / "a.ms", "numpy").parts, 0
+    for wanted in given:
+        found, flags = part[start : start + len(wanted["time"])], wanted["flags"]
+        start += len(flags)
+        np.testing.assert_array_equal(found["flags"], flags)
+        assert np.isnan(found["vis"][flags]).all()
+        lost = np.abs(found["vis"] - wanted["vis"])[~flags]
+        assert lost.max() < 0.05 and np.sqrt(np.mean(lost**2)) < 0.004
+        np.testing.assert_allclose(found["weights"], wanted["weights"], atol=1.5 / 4000)
+    # Some rows in any order. All others stay as they are.
+    (part,) = tv.open(tmp_path / "a.ms", "numpy", mode="r+").parts
+    before = part[:]["vis"]
+    part[[7, 300, 11]] = {"vis": 0.6 + 0.8j}
+    after = part[:]["vis"]
+    np.testing.assert_allclose(after[[7, 300, 11]], 0.6 + 0.8j, atol=0.01)
+    others = np.setdiff1d(np.arange(len(part)), [7, 300, 11])
+    np.testing.assert_array_equal(after[others], before[others])
+
+
+def test_what_dysco_cannot_have(tmp_path):
+    made = observation([tensors()])
+    with pytest.raises(NotImplementedError, match="only a Measurement Set v2"):
+        made.write(tmp_path / "a.uvh5", compress=tv.Dysco())
+    with pytest.raises(NotImplementedError, match="files of their own"):
+        observation([tensors(), tensors(channels=3)]).write(tmp_path / "a.ms", compress=tv.Dysco())
+    with pytest.raises(ValueError, match="with itself are .* too strong"):
+        part = tensors(rows=600)
+        part["vis"][part["antenna1"] == part["antenna2"]] *= 1000
+        observation([part]).write(tmp_path / "a.ms", compress=tv.Dysco(normalization="AF"))
+    assert not list(tmp_path.iterdir())
+    for wrong in (
+        {"bits": 5},
+        {"weight_bits": 0},
+        {"normalization": "FA"},
+        {"distribution": "Normal"},
+        {"truncation": 0},
+    ):
+        with pytest.raises(ValueError):
+            tv.Dysco(**wrong)
+    with pytest.raises(ValueError, match="degrees of freedom"):
+        tv.Dysco(distribution="StudentT")
+    assert repr(tv.Dysco(8)) == 'Dysco(8, 12, normalization="RF", distribution="TruncatedGaussian", truncation=2.5)'
+
+
 @pytest.mark.parametrize("ending", JOINED)
 def test_parts_share_their_rows(ending, tmp_path):
     """What one part does not have has a flag and no weight, in every way in which parts can differ."""

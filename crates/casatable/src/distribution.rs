@@ -7,8 +7,9 @@ use bolide_base::Result;
 
 use crate::error::damaged;
 
+/// How often Dysco expects numbers of each size.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Distribution {
+pub enum Distribution {
     Gaussian,
     Uniform,
     StudentT {
@@ -25,7 +26,7 @@ const WIDTH: f32 = 1.732_050_8;
 
 impl Distribution {
     /// The values in order. They are the same on both sides of 0, and `n` is odd.
-    pub fn values(self, n: usize) -> Result<Vec<f32>> {
+    pub(crate) fn values(self, n: usize) -> Result<Vec<f32>> {
         let half = n / 2;
         let probability = |i: usize| (i as f64 + 0.5) / n as f64;
         let mut values = vec![0.0; n];

@@ -44,6 +44,19 @@ cleaned = some.replace({"flags": flags})
 observation.with_parts([cleaned]).write("cleaned.ms")
 ```
 
+## Smaller files
+
+Visibilities are mostly noise, and need no 32 bits. [Dysco](dysco.md) rounds them to a few, as LOFAR and the MWA do, and
+casacore reads that:
+
+```python
+observation.write("small.ms", compress=tv.Dysco())  # 10 bits for each number, and 12 for weights
+```
+
+All parts need the same channels and polarizations. Visibilities that are flagged are gone, and polarizations share the
+smallest of their weights. With `add_column`, a single column of a table is rounded:
+`table.add_column("MODEL_DATA", like="DATA", compress=tv.Dysco(bits=8))`.
+
 ## Into a file that is there
 
 With `mode="r+"`, numbers go into the place of those in the file. This works for Measurement Sets of both versions and for

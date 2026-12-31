@@ -5,44 +5,113 @@
 //! distribution](Distribution). The product of both is the visibility. docs/dysco.md has the format in words.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use bolide_base::Result;
+use bolide_base::{Array, DType, Result, pool};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin};
 
 use crate::cells::{Rows, Section, Span, volume};
 use crate::description::ColumnDescription;
 use crate::distribution::Distribution;
-use crate::error::{damaged, unsupported};
-use crate::manager::{Context, StorageManager, other_shape};
+use crate::error::{argument, damaged, unsupported};
+use crate::manager::{Context, Edit, StorageManager, other_shape};
+use crate::put::collect;
 use crate::record::DataType;
+use crate::rounding::{Chance, Normalization, Symbols, Visibilities};
 use crate::table::Table;
+
+/// How a new column of DyscoStMan is rounded. Columns with float32 are weights, and only need the bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dysco {
+    pub bits: u8,
+    pub distribution: Distribution,
+    pub normalization: Normalization,
+}
+
+impl Dysco {
+    /// Whether DyscoStMan has something like this.
+    pub fn check(&self) -> Result<()> {
+        if !BITS.contains(&self.bits) {
+            return Err(argument!(
+                "Dysco has one of {BITS:?} bits for a number, and not {}",
+                self.bits
+            ));
+        }
+        self.distribution
+            .values(3)
+            .map(drop)
+            .map_err(|error| argument!("{error}"))
+    }
+}
+
+/// The rows that share their factors in a new column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Together {
+    pub rows: usize,
+    /// One more than the largest number of an antenna.
+    pub antennas: usize,
+}
+
+/// The only column that has weights.
+const WEIGHTS: &str = "WEIGHT_SPECTRUM";
+/// Factors take room as well, so that at least about so many rows share them.
+const LEAST_ROWS: usize = 32;
+/// More bytes than these are never rounded together.
+const LARGEST_BLOCK: usize = 1 << 28;
+
+impl Together {
+    /// Rows of one time, field and kind of data are next to each other, and there are about as many as in the longest of
+    /// such runs. `same` has something for each row that all of these have in common. The cells have this shape.
+    ///
+    /// casacore cannot read a last block that has room for more rows than the table has. So all of them have to be full.
+    pub fn new<T: PartialEq>(same: impl IntoIterator<Item = T>, antennas: [&[i32]; 2], shape: &[usize]) -> Together {
+        let (mut rows, mut longest, mut run, mut last) = (0usize, 0, 0, None);
+        for one in same.into_iter().map(Some) {
+            run = if one == last { run + 1 } else { 1 };
+            (rows, longest, last) = (rows + 1, longest.max(run), one);
+        }
+        let antennas = antennas.into_iter().flatten().copied().max().unwrap_or(-1);
+        let most = LARGEST_BLOCK / shape.iter().fold(8usize, |all, &n| all.saturating_mul(n)).max(1);
+        let wanted = longest.max(LEAST_ROWS) as f64;
+        let small = (1..=rows.isqrt()).filter(|&part| rows.is_multiple_of(part));
+        let parts = small.flat_map(|part| [part, rows / part]).filter(|&part| part <= most);
+        let far = |part: &usize| (*part as f64 / wanted).ln().abs();
+        Together {
+            rows: parts.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(1),
+            antennas: (antennas + 1) as usize,
+        }
+    }
+
+    /// The same for the rows of a table, which has to have the columns that a Measurement Set has for this.
+    pub fn of(table: &Table, shape: &[usize]) -> Result<Together> {
+        let all = Rows::Range(0..table.rows());
+        let whole = |name: &str| table.column(name)?.values::<i32>(&all);
+        let (times, fields) = (table.column("TIME")?.values::<f64>(&all)?, whole("FIELD_ID")?);
+        let kinds = whole("DATA_DESC_ID")?;
+        let same = times.iter().map(|time| time.to_bits()).zip(fields).zip(kinds);
+        Ok(Together::new(same, [&whole("ANTENNA1")?, &whole("ANTENNA2")?], shape))
+    }
+}
 
 /// So many bytes of the file are read before they are unpacked, or a little more.
 const TOGETHER: usize = 1 << 20;
+/// The bits that a number can have.
+const BITS: [u8; 8] = [2, 3, 4, 6, 8, 10, 12, 16];
 /// Numbers are unpacked in groups. Such a group has as many bytes as a number has bits.
 const GROUP: usize = 8;
 /// If somebody wants a smaller part of the channels than this, only that part of a row is read.
 const FEW: usize = 4;
 
-/// What the factors of visibilities belong to.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Normalization {
-    /// Each channel, and each of the two antennas.
-    Antennas,
-    /// Each channel, and each row.
-    Rows,
-    /// Each row, whatever the polarization is.
-    WholeRows,
-}
-
+#[derive(Clone)]
 enum Content {
     /// The values that the numbers stand for.
-    Visibilities(Vec<f32>),
+    Visibilities(Symbols),
     /// Numbers are parts of the largest weight in the block. All polarizations have the same.
     Weights,
 }
 
+#[derive(Clone)]
 struct Column {
     content: Content,
     channels: usize,
@@ -61,9 +130,19 @@ impl Column {
             Content::Weights => 1,
         }
     }
+
+    /// The number that stands for zero.
+    fn zero(&self) -> u16 {
+        match &self.content {
+            Content::Visibilities(symbols) => (symbols.values.len() / 2 - 1) as u16,
+            Content::Weights => 0,
+        }
+    }
 }
 
-pub(crate) struct Dysco {
+#[derive(Clone)]
+pub(crate) struct Blocks {
+    context: Context,
     source: Arc<dyn Origin>,
     /// Where the first block starts.
     start: u64,
@@ -97,6 +176,78 @@ impl Header<'_> {
     }
 }
 
+/// The file of a new column without any values, up to its first block, and the bytes that it has with all blocks.
+pub(crate) fn new_file(
+    name: &str,
+    how: Dysco,
+    dtype: DataType,
+    shape: &[usize],
+    together: Together,
+    rows: u64,
+) -> Result<(Vec<u8>, u64)> {
+    let [channels, polarizations] = *shape else {
+        return Err(argument!(
+            "DyscoStMan has cells with channels and polarizations, and none with the shape {shape:?}"
+        ));
+    };
+    if (name == WEIGHTS) != (dtype == DataType::Float) {
+        return Err(argument!(
+            "casacore demands that the weights in DyscoStMan are called {WEIGHTS}, and are the only column of float32"
+        ));
+    }
+    how.check()?;
+    volume(shape)?;
+    let block_rows = together.rows.max(1);
+    let (width, factors) = match (dtype, how.normalization) {
+        (DataType::Float, _) => (1, 1),
+        (DataType::Complex, Normalization::Antennas) => {
+            (2 * polarizations, polarizations * (channels + together.antennas))
+        }
+        (DataType::Complex, Normalization::Rows) => (2 * polarizations, polarizations * (channels + block_rows)),
+        (DataType::Complex, Normalization::WholeRows) => (2 * polarizations, block_rows),
+        _ => {
+            return Err(argument!(
+                "DyscoStMan has columns of complex64 for visibilities, and of float32 for weights"
+            ));
+        }
+    };
+    let numbers = (block_rows * channels * width).checked_mul(how.bits.into());
+    let block_bytes = numbers.and_then(|bits| u32::try_from(bits.div_ceil(8) + 4 * factors).ok());
+    let block_bytes =
+        block_bytes.ok_or_else(|| argument!("a single row of the shape {shape:?} is too large for DyscoStMan"))?;
+    // casacore has some room between the headers of columns and the first block.
+    let (manager, column) = (b"DyscoStMan", 12);
+    let columns_at = 52 + manager.len() as u32;
+    let start = columns_at + 2 * column;
+    let mut bytes = Vec::new();
+    for word in [start, columns_at, 1, manager.len() as u32] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.extend(manager);
+    for word in [block_rows as u32, together.antennas as u32, block_bytes, 1] {
+        bytes.extend(word.to_le_bytes());
+    }
+    let (distribution, nu, end) = match how.distribution {
+        Distribution::Gaussian => (0, 0.0, 0.0),
+        Distribution::Uniform => (1, 0.0, 0.0),
+        Distribution::StudentT { nu } => (2, nu, 0.0),
+        Distribution::TruncatedGaussian { end } => (3, 0.0, end),
+    };
+    let normalization = match how.normalization {
+        Normalization::Antennas => 0,
+        Normalization::Rows => 1,
+        Normalization::WholeRows => 2,
+    };
+    bytes.extend([how.bits, how.bits, distribution, normalization]);
+    bytes.extend([nu, end].map(f64::to_le_bytes).concat());
+    for word in [column, block_bytes, together.antennas as u32] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.resize(start as usize, 0);
+    let blocks = rows.div_ceil(block_rows as u64);
+    Ok((bytes, u64::from(start) + blocks * u64::from(block_bytes)))
+}
+
 /// Rows that follow each other in a block.
 struct Piece {
     block: u64,
@@ -107,8 +258,8 @@ struct Piece {
     to: usize,
 }
 
-impl Dysco {
-    pub fn open(context: Context, columns: &[Arc<ColumnDescription>]) -> Result<Dysco> {
+impl Blocks {
+    pub fn open(context: Context, columns: &[Arc<ColumnDescription>]) -> Result<Blocks> {
         const LONGEST: u64 = 1 << 20;
         let source = context.open("")?;
         let bytes = source.read_range(0..source.size().min(LONGEST))?;
@@ -140,7 +291,8 @@ impl Dysco {
         if n != columns.len() {
             return Err(damaged!("it has {n} columns, but the table gives it {}", columns.len()));
         }
-        let mut dysco = Dysco {
+        let mut dysco = Blocks {
+            context,
             source,
             start: start.into(),
             block_bytes: block_bytes.into(),
@@ -192,21 +344,18 @@ impl Dysco {
                 "the column {name} of DyscoStMan has no fixed number of channels and polarizations"
             ));
         };
-        if !matches!(bits, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 16) {
+        if !BITS.map(usize::from).contains(&bits) {
             return Err(damaged!("DyscoStMan has {bits} bits for a value"));
         }
         volume(&[channels, polarizations])?;
         let (content, factors) = match description.dtype {
-            // The last number stands for all values that are not finite.
             DataType::Complex => {
-                let mut values = distribution.values((1 << bits) - 1)?;
-                values.push(f32::NAN);
                 let factors = match self.normalization {
                     Normalization::Antennas => polarizations.saturating_mul(channels + self.antennas),
                     Normalization::Rows => polarizations.saturating_mul(channels + self.block_rows),
                     Normalization::WholeRows => self.block_rows,
                 };
-                (Content::Visibilities(values), factors)
+                (Content::Visibilities(Symbols::new(distribution, bits)?), factors)
             }
             DataType::Float => (Content::Weights, 1),
             other => return Err(unsupported!("DyscoStMan has the column {name} with the type {other:?}")),
@@ -251,7 +400,7 @@ impl Dysco {
 
 /// What has to be read to make some pieces, and where it is in the memory for them.
 struct Reading<'a> {
-    dysco: &'a Dysco,
+    dysco: &'a Blocks,
     column: &'a Column,
     /// The numbers that somebody wants of each row, from the first channel to the last one.
     numbers: (usize, usize),
@@ -380,6 +529,31 @@ fn unpack_groups<const BITS: usize>(bytes: &[u8], out: &mut [u16]) {
     }
 }
 
+/// The way back.
+fn pack_groups<const BITS: usize>(numbers: &[u16], out: &mut [u8]) {
+    for (numbers, out) in numbers.as_chunks::<GROUP>().0.iter().zip(out.as_chunks_mut::<BITS>().0) {
+        let word = numbers
+            .iter()
+            .rev()
+            .fold(0u128, |word, &number| word << BITS | u128::from(number));
+        out.copy_from_slice(&word.to_le_bytes()[..BITS]);
+    }
+}
+
+fn pack(bits: usize, numbers: &[u16], out: &mut [u8]) {
+    match bits {
+        2 => pack_groups::<2>(numbers, out),
+        3 => pack_groups::<3>(numbers, out),
+        4 => pack_groups::<4>(numbers, out),
+        6 => pack_groups::<6>(numbers, out),
+        8 => pack_groups::<8>(numbers, out),
+        10 => pack_groups::<10>(numbers, out),
+        12 => pack_groups::<12>(numbers, out),
+        16 => pack_groups::<16>(numbers, out),
+        _ => unreachable!("`open` has refused {bits} bits"),
+    }
+}
+
 fn unpack(bits: usize, bytes: &[u8], out: &mut [u16]) {
     match bits {
         2 => unpack_groups::<2>(bytes, out),
@@ -394,7 +568,7 @@ fn unpack(bits: usize, bytes: &[u8], out: &mut [u16]) {
     }
 }
 
-impl StorageManager for Dysco {
+impl StorageManager for Blocks {
     /// The last block has room for rows that nobody has written.
     fn rows(&self) -> Option<u64> {
         None
@@ -460,13 +634,88 @@ impl StorageManager for Dysco {
             let mut bytes = vec![0; reading.size];
             reading.gather(Goal::Read(&mut bytes))?;
             match &column.content {
-                Content::Visibilities(values) => {
+                Content::Visibilities(symbols) => {
+                    let values = &symbols.values;
                     self.visibilities(table, column, values, rows, section, numbers, &bytes, &places, out)?;
                 }
                 Content::Weights => weights(column, section, numbers, &bytes, &places, out),
             }
         }
         Ok(())
+    }
+
+    fn write(
+        &self,
+        table: &Table,
+        place: usize,
+        rows: &Rows,
+        section: &Section,
+        values: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let column = &self.columns[place];
+        let shape = [column.channels, column.polarizations];
+        if section.shape != shape {
+            return Err(other_shape(rows.get(0), &shape, &section.shape));
+        }
+        // The rows of each block, and where their values are. If there are two for the same row, the later one counts.
+        let mut blocks: BTreeMap<u64, BTreeMap<usize, usize>> = BTreeMap::new();
+        for piece in self.pieces(rows)? {
+            let these = (0..piece.count).map(|i| (piece.row + i, piece.to + i));
+            blocks.entry(piece.block).or_default().extend(these);
+        }
+        let blocks: Vec<_> = blocks.into_iter().collect();
+        let Some(&(last, _)) = blocks.last() else { return Ok(()) };
+        let size = self.end(last + 1)?;
+        let block_bytes = usize::try_from(self.block_bytes).unwrap_or(usize::MAX).max(1);
+        let at_once = (TOGETHER * 16 / block_bytes).clamp(threads.max(1), 1 << 12);
+        for blocks in blocks.chunks(at_once) {
+            // Somebody who has a file open to change it cannot read it at the same time.
+            let now = Blocks {
+                source: self.context.open("")?,
+                ..self.clone()
+            };
+            let write =
+                |(block, rows): &(u64, BTreeMap<usize, usize>)| now.block(table, place, *block, rows, section, values);
+            let ready = pool::map_each(blocks.iter().collect(), threads, write)?;
+            let pieces: Vec<_> = ready.iter().map(|(at, bytes)| (*at, bytes.as_slice())).collect();
+            if now.source.size() < size {
+                self.context.grow("", now.source.size(), size)?;
+            }
+            self.context.write("", &pieces)?;
+        }
+        Ok(())
+    }
+
+    /// New rows are zero. Those in a block that is there have some numbers already.
+    fn extend(&self, _table: &Table, rows: Range<u64>, _shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        let Some(block) = rows.start.checked_div(self.block_rows as u64) else {
+            // The first values decide how many rows a block has.
+            return Ok(None);
+        };
+        let (first, start) = ((rows.start % self.block_rows as u64) as usize, self.end(block)?);
+        let size = self.source.size();
+        if first > 0 && start + self.block_bytes <= size {
+            for column in &self.columns {
+                let bytes = self.source.read_range(self.place(column, block)?)?;
+                let (factors, numbers) = bytes.split_at(4 * column.factors);
+                let mut factors = factors.to_vec();
+                let mut numbers = self.unpack_all(column, numbers);
+                numbers[first * column.channels * column.width()..].fill(column.zero());
+                let own = match (&column.content, self.normalization) {
+                    (Content::Weights, _) | (_, Normalization::Antennas) => factors.len(),
+                    (_, Normalization::Rows) => 4 * column.polarizations * (column.channels + first),
+                    (_, Normalization::WholeRows) => 4 * first,
+                };
+                factors[own..].fill(0);
+                let bytes = [factors, self.pack_all(column, &mut numbers)].concat();
+                self.context.write("", &[(self.place(column, block)?.start, &bytes)])?;
+            }
+        }
+        let whole = self.end(rows.start.div_ceil(self.block_rows as u64))?.min(size);
+        let size = self.end(rows.end.div_ceil(self.block_rows as u64))?;
+        self.context.grow("", whole, size)?;
+        Ok(None)
     }
 
     fn strings(&self, _table: &Table, _column: usize, _rows: &Rows) -> Result<Vec<Vec<String>>> {
@@ -509,7 +758,7 @@ fn places_in(span: Span) -> impl Iterator<Item = usize> + Clone {
     (span.start..).step_by(span.step).take(span.count)
 }
 
-impl Dysco {
+impl Blocks {
     #[allow(clippy::too_many_arguments)]
     fn visibilities(
         &self,
@@ -599,6 +848,166 @@ impl Dysco {
         Ok(())
     }
 
+    /// The first byte behind so many blocks.
+    fn end(&self, blocks: u64) -> Result<u64> {
+        let end = blocks
+            .checked_mul(self.block_bytes)
+            .and_then(|bytes| bytes.checked_add(self.start));
+        end.ok_or_else(|| damaged!("there cannot be {blocks} blocks"))
+    }
+
+    /// The bytes of a column in a block.
+    fn place(&self, column: &Column, block: u64) -> Result<Range<u64>> {
+        let start = self.end(block)? + column.offset;
+        Ok(start..start + self.bytes(column).unwrap_or_default())
+    }
+
+    /// All numbers in a block, and some behind them.
+    fn unpack_all(&self, column: &Column, bytes: &[u8]) -> Vec<u16> {
+        let groups = (self.block_rows * column.channels * column.width()).div_ceil(GROUP);
+        let mut bytes = bytes.to_vec();
+        bytes.resize(groups * column.bits, 0);
+        let mut numbers = vec![0; groups * GROUP];
+        unpack(column.bits, &bytes, &mut numbers);
+        numbers
+    }
+
+    fn pack_all(&self, column: &Column, numbers: &mut [u16]) -> Vec<u8> {
+        let count = self.block_rows * column.channels * column.width();
+        numbers[count..].fill(0);
+        let mut bytes = vec![0; numbers.len() / GROUP * column.bits];
+        pack(column.bits, numbers, &mut bytes);
+        bytes.truncate((count * column.bits).div_ceil(8));
+        bytes
+    }
+
+    /// Everything of a column in a block with new values in some of its rows, and the place for it in the file. `rows` says
+    /// which ones, and where their values are.
+    fn block(
+        &self,
+        table: &Table,
+        place: usize,
+        block: u64,
+        rows: &BTreeMap<usize, usize>,
+        section: &Section,
+        values: &[u8],
+    ) -> Result<(u64, Vec<u8>)> {
+        let column = &self.columns[place];
+        let range = self.place(column, block)?;
+        let (dtype, cell) = match column.content {
+            Content::Visibilities(_) => (DType::Complex64, 2),
+            Content::Weights => (DType::Float32, 1),
+        };
+        let first = block * self.block_rows as u64;
+        let there = table.rows().saturating_sub(first).min(self.block_rows as u64);
+        let all = Rows::Range(first..first + there);
+        let is_whole = rows.len() as u64 == there && *section == Section::all(&section.shape);
+        // Complex numbers are pairs here.
+        let shape = [there as usize, column.channels, column.polarizations, cell];
+        let mut whole = Array::new(DType::Float32, &shape)?;
+        // Behind the end of the file, nobody has written anything.
+        let old = match range.end <= self.source.size() && !is_whole {
+            true => Some(self.source.read_range(range.clone())?),
+            false => None,
+        };
+        match &old {
+            Some(_) => self.read(
+                table,
+                place,
+                &all,
+                &Section::all(&section.shape),
+                Goal::Read(whole.bytes_mut()),
+            )?,
+            None => whole.bytes_mut().fill(0),
+        }
+        let encoding = Encoding::Plain {
+            size: dtype.size(),
+            swapped: None,
+        };
+        let row_values = column.channels * column.polarizations;
+        for (&row, &from) in rows {
+            let to = section.block(0, (row * row_values) as u64, from * section.len(), 1);
+            collect(values, &to, encoding, 0, whole.bytes_mut());
+        }
+        let values = whole.numbers::<f32>();
+        let mut numbers = match &old {
+            Some(old) => self.unpack_all(column, &old[4 * column.factors..]),
+            None => self.unpack_all(column, &[]),
+        };
+        let row_numbers = column.channels * column.width();
+        if old.is_none() {
+            numbers.fill(column.zero());
+        }
+        let old_factors: Option<Vec<f32>> = old.map(|old| {
+            let factors = old[..4 * column.factors].as_chunks().0.iter();
+            factors.map(|&factor| f32::from_le_bytes(factor)).collect()
+        });
+        let every = (0..there as usize).collect::<Vec<_>>();
+        let changed: Vec<usize> = rows.keys().copied().collect();
+        let mut factors;
+        match &column.content {
+            Content::Visibilities(symbols) => {
+                let pairs = match self.normalization {
+                    Normalization::Antennas => self.pairs(table, &all)?,
+                    _ => Vec::new(),
+                };
+                let all = Visibilities {
+                    normalization: self.normalization,
+                    channels: column.channels,
+                    polarizations: column.polarizations,
+                    values: &values[..cell * row_values * there as usize],
+                    antennas: self.antennas,
+                    pairs: &pairs,
+                };
+                factors = all.fit(symbols)?;
+                factors.resize(column.factors, 0.0);
+                if changed.len() < there as usize && all.are_lost(symbols, &factors, &changed)? {
+                    let (n, first) = (self.block_rows, block * self.block_rows as u64);
+                    return Err(argument!(
+                        "row {} and others would lose most of their bits, because stronger ones have the same factors. \
+                         Write all rows from {first} to {} at once, and in the same way every {n} rows",
+                        first + changed[0] as u64,
+                        first + there
+                    ));
+                }
+                let kept = old_factors.and_then(|old| all.keep(symbols, &old, &factors, &changed));
+                let to_do = if kept.is_some() { changed } else { every };
+                factors = kept.unwrap_or(factors);
+                for row in to_do {
+                    let mut chance = Chance((first + row as u64) << 16 | place as u64);
+                    let out = &mut numbers[row * row_numbers..][..row_numbers];
+                    all.numbers(symbols, &factors, row, &mut chance, out);
+                }
+            }
+            Content::Weights => {
+                let weight = |channel: &[f32]| channel.iter().copied().fold(f32::INFINITY, f32::min);
+                let weights: Vec<f32> = values.chunks_exact(column.polarizations).map(weight).collect();
+                if let Some(wrong) = values.iter().find(|weight| !(weight.is_finite() && **weight >= 0.0)) {
+                    return Err(argument!("DyscoStMan has no weight {wrong}, only numbers from 0 on"));
+                }
+                let largest = weights.iter().copied().fold(0.0, f32::max);
+                // The others stay as they are, unless that makes the new ones less exact.
+                let kept = old_factors
+                    .map(|old| old[0])
+                    .filter(|&old| largest <= old && old <= 2.0 * largest);
+                let to_do = if kept.is_some() { changed } else { every };
+                let factor = kept.unwrap_or(largest);
+                let last = f64::from((1u32 << column.bits) - 1);
+                for row in to_do {
+                    let out = &mut numbers[row * row_numbers..][..row_numbers];
+                    for (out, &weight) in out.iter_mut().zip(&weights[row * row_numbers..]) {
+                        *out = (f64::from(weight) / f64::from(factor) * last).round() as u16;
+                    }
+                }
+                factors = vec![factor];
+            }
+        }
+        let factors = factors.iter().flat_map(|factor| factor.to_le_bytes());
+        let mut bytes: Vec<u8> = factors.collect();
+        bytes.extend(self.pack_all(column, &mut numbers));
+        Ok((range.start, bytes))
+    }
+
     /// The two antennas of these rows. They are in other columns of the table.
     fn pairs(&self, table: &Table, rows: &Rows) -> Result<Vec<[usize; 2]>> {
         let antennas = |name: &str| {
@@ -667,6 +1076,9 @@ mod tests {
             let mut found = vec![0; 40];
             unpack(bits, &bytes, &mut found);
             assert_eq!(found, numbers, "{bits} bits");
+            let mut again = vec![0xff; bytes.len()];
+            pack(bits, &numbers, &mut again);
+            assert_eq!(again, bytes, "{bits} bits");
         }
     }
 }

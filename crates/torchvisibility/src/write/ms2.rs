@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use bolide_base::{DType, Result, pool};
-use casatable::{Cells, DataType, NewColumn, NewTable, Record, Rows, Section, Value, Values};
+use casatable::{Cells, DataType, Dysco, NewColumn, NewTable, Record, Rows, Section, Together, Value, Values};
 
 use super::{Piece, Small, Still, Writing, is_real, receptor_types, receptors, rows_at_once};
 use crate::error::{argument, unsupported};
@@ -57,15 +57,22 @@ pub fn write(observation: &Observation, path: &Path, how: Writing) -> Result<()>
             kinds,
         });
     }
-    let table = main(observation, &parts, &columns, &still, &setups)?;
+    let together = together(&parts, how)?;
+    let table = main(observation, &parts, &columns, &still, &setups, together)?;
     let draft = table.create(path, how.replaces)?;
     let table = draft.table()?;
     let mut first = 0;
     for prepared in &parts {
-        let numbers = &prepared.small.rows;
-        for (i, numbers) in numbers.chunks(rows_at_once(prepared.part)).enumerate() {
-            let start = first + (i * rows_at_once(prepared.part)) as u64;
-            let rows = Rows::Range(start..start + numbers.len() as u64);
+        let mut left = prepared.small.rows.as_slice();
+        while !left.is_empty() {
+            let mut count = rows_at_once(prepared.part);
+            if let Some((_, Together { rows, .. })) = together {
+                // Rows that are rounded together are also written together.
+                count = count.next_multiple_of(rows) - (first % rows as u64) as usize;
+            }
+            let numbers;
+            (numbers, left) = left.split_at(count.min(left.len()));
+            let rows = Rows::Range(first..first + numbers.len() as u64);
             let shape = [prepared.part.channels(), prepared.part.polarizations.len()];
             let put = |name: &str, shape: &[usize], bytes: &[u8]| {
                 table
@@ -78,7 +85,10 @@ pub fn write(observation: &Observation, path: &Path, how: Writing) -> Result<()>
                 } else {
                     DType::Complex64
                 };
-                let piece = Piece::read(prepared.part, numbers, data, [dtype, DType::Float32], how.threads)?;
+                let mut piece = Piece::read(prepared.part, numbers, data, [dtype, DType::Float32], how.threads)?;
+                if how.rounded.is_some() {
+                    piece.forget_flagged();
+                }
                 put(name, &shape, piece.vis.bytes())?;
                 if data > 0 {
                     continue;
@@ -92,10 +102,37 @@ pub fn write(observation: &Observation, path: &Path, how: Writing) -> Result<()>
                     put(SPECTRUM, &shape, piece.weights.bytes())?;
                 }
             }
+            first += numbers.len() as u64;
         }
-        first += numbers.len() as u64;
     }
     draft.publish()
+}
+
+/// How to round visibilities and weights, and how many rows together.
+type Rounding = ([Dysco; 2], Together);
+
+fn together(parts: &[Prepared], how: Writing) -> Result<Option<Rounding>> {
+    let Some(rounded) = how.rounded else { return Ok(None) };
+    let shape = |part: &Prepared| [part.part.channels(), part.part.polarizations.len()];
+    let first = shape(&parts[0]);
+    if let Some(other) = parts.iter().map(shape).find(|other| *other != first) {
+        return Err(unsupported!(
+            "Dysco has the same channels and polarizations in all rows, and there are parts with {first:?} and {other:?}. \
+             Write them into files of their own"
+        ));
+    }
+    let rows = parts.iter().flat_map(|part| {
+        let times = part.small.time.iter().map(|time| time.to_bits());
+        times.zip(&part.fields).zip(&part.kinds)
+    });
+    let antennas = [0, 1].map(|i| {
+        let all = parts.iter().flat_map(|part| &part.small.antennas[i]);
+        all.copied().collect::<Vec<_>>()
+    });
+    Ok(Some((
+        rounded,
+        Together::new(rows, [&antennas[0], &antennas[1]], &first),
+    )))
 }
 
 /// Visibilities without an imaginary part have a column of their own.
@@ -385,6 +422,7 @@ fn main<'a>(
     data: &[&str],
     still: &Still,
     setups: &Setups,
+    rounding: Option<Rounding>,
 ) -> Result<NewTable> {
     let clock = observation.time_scale.as_str();
     let rows: usize = parts.iter().map(|part| part.small.len()).sum();
@@ -406,6 +444,19 @@ fn main<'a>(
         });
         let shapes = shapes.collect();
         NewColumn::new(name, Cells::Tiles { dtype, ndim, shapes })
+    };
+    let large = |name: &str, dtype| match rounding {
+        // Visibilities of a single dish are no weights.
+        Some(([vis, weights], together)) if name != REAL => {
+            let cells = Cells::Rounded {
+                dtype,
+                shape: vec![parts[0].part.channels(), parts[0].part.polarizations.len()],
+                how: if name == SPECTRUM { weights } else { vis },
+                together,
+            };
+            NewColumn::new(name, cells)
+        }
+        _ => tiled(name, dtype, 2, |cell| cell.to_vec()),
     };
     let mut columns = vec![
         with_frame(
@@ -452,10 +503,10 @@ fn main<'a>(
         } else {
             DataType::Complex
         };
-        columns.push(tiled(name, dtype, 2, |cell| cell.to_vec()));
+        columns.push(large(name, dtype));
     }
     if parts.iter().any(|part| part.part.has_channel_weights()) {
-        columns.push(tiled(SPECTRUM, DataType::Float, 2, |cell| cell.to_vec()));
+        columns.push(large(SPECTRUM, DataType::Float));
     }
     let mut keywords = Record::default();
     keywords.set("MS_VERSION", Value::Scalar(DataType::Float, Values::Float(vec![2.0])));

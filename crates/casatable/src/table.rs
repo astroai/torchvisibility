@@ -13,7 +13,7 @@ use crate::cells::{Rows, Section, volume};
 use crate::compact::{AntennaPairs, StokesI, Uvw};
 use crate::create::{Cells, NewColumn, storage};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile};
-use crate::dysco::Dysco;
+use crate::dysco;
 use crate::engines::{self, Engine, Forward};
 use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
@@ -90,7 +90,7 @@ impl Bound {
                 "TiledShapeStMan" | "TiledColumnStMan" | "TiledCellStMan" | "TiledDataStMan" => {
                     Box::new(Tiled::open(context, manager, columns, &self.hypercolumns)?)
                 }
-                "DyscoStMan" => Box::new(Dysco::open(context, columns)?),
+                "DyscoStMan" => Box::new(dysco::Blocks::open(context, columns)?),
                 "StManAipsIO" => Box::new(Whole::open(context, columns)?),
                 "AntennaPairStMan" => Box::new(AntennaPairs::open(context, columns)?),
                 "UvwStMan" => Box::new(Uvw::open(context, columns)?),
@@ -562,6 +562,9 @@ impl Table {
         let column = table.column(&new.name)?;
         match &new.cells {
             Cells::Same { shape, values, .. } if !values.is_empty() => {
+                column.write_locked(&Rows::Range(0..rows), &Section::all(shape), values, threads)?;
+            }
+            Cells::Rounded { shape, .. } if !values.is_empty() => {
                 column.write_locked(&Rows::Range(0..rows), &Section::all(shape), values, threads)?;
             }
             Cells::Tiles { shapes, dtype, .. } if !values.is_empty() => {

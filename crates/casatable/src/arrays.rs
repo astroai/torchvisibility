@@ -40,8 +40,23 @@ impl ArrayFile {
         }
     }
 
+    /// The shape of an array with numbers of this type, or with strings.
+    pub fn shape(&self, start: u64, dtype: DataType) -> Result<Vec<usize>> {
+        let (shape, start) = self.head(start)?;
+        // casacore writes the last byte of an array as soon as there is a shape, so a shape without one is damaged. New
+        // rows get the shape of the last one, and must not fill the disk with something that nobody has asked for.
+        let n = volume(&shape)?;
+        let bytes = match dtype {
+            DataType::Bool => n.div_ceil(8),
+            DataType::String => n * 4,
+            _ => n * encoding(dtype, self.is_big)?.size(),
+        };
+        check(&(start..start.saturating_add(bytes as u64)), self.source.size())?;
+        Ok(shape)
+    }
+
     /// The shape of an array, and the byte where its values start.
-    pub fn shape(&self, start: u64) -> Result<(Vec<usize>, u64)> {
+    fn head(&self, start: u64) -> Result<(Vec<usize>, u64)> {
         // Hardly any array has more than four axes.
         let first = if self.is_counted { 1 } else { 0 };
         let left = self.source.size().saturating_sub(start);
@@ -98,7 +113,7 @@ impl ArrayFile {
                     .enumerate()
                     .all(|(i, &n)| self.number(head, first + i) as usize == n);
             if !is_same {
-                return Err(other_shape(rows(i), &self.shape(start)?.0, &section.shape));
+                return Err(other_shape(rows(i), &self.head(start)?.0, &section.shape));
             }
             let sharers = if self.is_counted { self.number(head, 0) } else { 1 };
             add(
@@ -187,7 +202,7 @@ impl ArrayFile {
     }
 
     pub fn strings(&self, start: u64) -> Result<Vec<String>> {
-        let (shape, start) = self.shape(start)?;
+        let (shape, start) = self.head(start)?;
         let n = volume(&shape)?;
         let length = n
             .checked_mul(4)

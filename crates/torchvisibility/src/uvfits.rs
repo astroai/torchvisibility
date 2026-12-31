@@ -183,6 +183,7 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
     let print = steady::print(&(groups.file.print(), &antennas, &frequencies, &sources));
     let (all, numbers) = match antennas.len() {
+        0 if !groups.is_alone => return Err(damaged!("there is no table AIPS AN with the antennas")),
         0 if !has_any(["ANTENNA1", "BASELINE"]) => return Err(damaged!("nothing says which antennas there are")),
         0 => antennas_of_rows(&groups)?,
         _ => all_antennas(&antennas, false)?,
@@ -286,7 +287,7 @@ fn all_antennas(tables: &[(Table, Arc<Hdu>)], mirrored: bool) -> Result<(Antenna
     Ok((antennas, places))
 }
 
-/// GILDAS writes files without a table of antennas. Then nobody knows more about them than their numbers in the rows.
+/// GILDAS writes files without any tables. Then nobody knows more about the antennas than their numbers in the rows.
 fn antennas_of_rows(groups: &Groups) -> Result<(Antennas, Numbers)> {
     let numbers = groups.file.steady(|file| {
         let mut numbers = BTreeSet::new();
@@ -310,8 +311,9 @@ fn antennas_of_rows(groups: &Groups) -> Result<(Antennas, Numbers)> {
     ))
 }
 
-/// So many rows say whether the positions of antennas are mirrored.
-const WITNESSES: u64 = 32;
+/// So many rows say whether the positions of antennas are mirrored: some next to each other, at a few times.
+const WITNESSES: u64 = 8;
+const TIMES: u64 = 4;
 
 /// Old files of VLBI count the second axis of positions to the west, and do not say so. But uvw is the difference of two
 /// positions as the source sees it, so it fits only one of both ways. If it fits neither, the positions stay as they are.
@@ -320,9 +322,11 @@ fn is_mirrored(observation: &Observation) -> Result<bool> {
     let Some(part) = observation.parts.first().filter(|part| part.rows > 0) else {
         return Ok(false);
     };
-    let count = WITNESSES.min(part.rows);
+    // In a short file, some of them are the same.
+    let rows = (0..TIMES).flat_map(|i| (0..WITNESSES).map(move |next| i * part.rows / TIMES + next));
+    let rows: Vec<u64> = rows.filter(|&row| row < part.rows).collect();
     let selection = Selection {
-        rows: Rows::List((0..count).map(|i| i * part.rows / count).collect()),
+        rows: Rows::List(rows.into()),
         channels: Span::first(1),
         polarizations: Span::first(1),
         data: 0,
@@ -665,6 +669,8 @@ struct Groups {
     channels: Axis,
     polarizations: Axis,
     bands: Axis,
+    /// Whether the file ends with them. One that is cut off somewhere in its tables does not.
+    is_alone: bool,
 }
 
 impl Groups {
@@ -694,6 +700,9 @@ impl Groups {
         let (mut found, mut step) = (HashMap::new(), NUMBER);
         for (i, &length) in main.axes.iter().enumerate().skip(1) {
             let length = usize::try_from(length).map_err(|_| too_large())?;
+            if length == 0 {
+                return Err(damaged!("there are no visibilities, because axis {} is empty", i + 1));
+            }
             let number = |name| number(main, &format!("{name}{}", i + 1));
             let name = text(main, &format!("CTYPE{}", i + 1)).unwrap_or_default();
             let axis = Axis {
@@ -720,7 +729,8 @@ impl Groups {
         let end = (size as u64)
             .checked_mul(count)
             .and_then(|size| size.checked_add(start));
-        if end.ok_or_else(too_large)? > file.size() {
+        let end = end.ok_or_else(too_large)?;
+        if end > file.size() {
             return Err(damaged!("the data after byte {start} are cut off"));
         }
         let mut axis = |name: &str| found.remove(name).ok_or_else(|| damaged!("there is no axis {name}"));
@@ -740,6 +750,7 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
+            is_alone: end.checked_next_multiple_of(BLOCK) == Some(file.size()),
             file,
         })
     }

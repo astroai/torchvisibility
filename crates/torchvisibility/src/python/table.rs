@@ -13,6 +13,7 @@ use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySlice, PyTuple};
 
+use super::dysco::PyDysco;
 use super::far::{Name, Source, away, name};
 use super::select;
 use super::values::{Given, numbers};
@@ -226,8 +227,10 @@ impl PyTable {
     ///     comment: what it is.
     ///     keywords: numbers, strings, lists and dictionaries by their names.
     ///     replace: whether it takes the place of a column that is there.
+    ///     compress: a `Dysco` to round visibilities or weights to a few bits.
     ///     threads: at most so many.
-    #[pyo3(signature = (name, values=None, *, like=None, comment=None, keywords=None, replace=false, threads=None))]
+    #[pyo3(signature = (name, values=None, *, like=None, comment=None, keywords=None, replace=false, compress=None,
+                        threads=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_column(
         &self,
@@ -238,6 +241,7 @@ impl PyTable {
         comment: Option<&str>,
         keywords: Option<&Bound<'_, PyDict>>,
         replace: bool,
+        compress: Option<PyRef<'_, PyDysco>>,
         threads: Option<usize>,
     ) -> PyResult<PyColumn> {
         self.mode.check()?;
@@ -271,6 +275,10 @@ impl PyTable {
                 None
             }
         };
+        let dtype = match (&compress, &given) {
+            (Some(_), Some(given)) => Some(PyDysco::dtype(dtype.unwrap_or(given.dtype()))),
+            _ => dtype,
+        };
         let given = match (given, dtype) {
             (Some(given), Some(dtype)) => {
                 let shape = given.shape().to_vec();
@@ -284,6 +292,9 @@ impl PyTable {
                 *here = data_type(dtype)?;
             }
             _ => (),
+        }
+        if let Some(dysco) = &compress {
+            column.cells = dysco.cells(column.cells, &table)?;
         }
         let table = away(py, || {
             let values = given.as_ref().map(Given::bytes).transpose()?.unwrap_or_default();

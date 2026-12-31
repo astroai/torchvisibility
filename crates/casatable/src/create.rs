@@ -14,6 +14,7 @@ use bolide_base::{Error, Result, publish};
 use crate::aips::Writer;
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager, new_table};
+use crate::dysco::{Dysco, Together, new_file};
 use crate::error::argument;
 use crate::lock::new_lock;
 use crate::record::{DataType, Record, Value};
@@ -59,6 +60,14 @@ pub enum Cells {
         dtype: DataType,
         ndim: usize,
         shapes: Vec<(u64, Option<Vec<usize>>)>,
+    },
+    /// Every row has an array of this shape, with channels and polarizations, which DyscoStMan rounds to a few bits.
+    /// Before somebody writes it, it is zero.
+    Rounded {
+        dtype: DataType,
+        shape: Vec<usize>,
+        how: Dysco,
+        together: Together,
     },
     /// Every row has a small array of any shape, or nothing.
     Any {
@@ -110,7 +119,9 @@ impl NewColumn {
     pub(crate) fn description(&self) -> ColumnDescription {
         let (dtype, ndim, shape, is_array) = match &self.cells {
             Cells::Same { dtype, shape, .. } if shape.is_empty() => (*dtype, None, None, false),
-            Cells::Same { dtype, shape, .. } => (*dtype, Some(shape.len()), Some(shape.clone()), true),
+            Cells::Same { dtype, shape, .. } | Cells::Rounded { dtype, shape, .. } => {
+                (*dtype, Some(shape.len()), Some(shape.clone()), true)
+            }
             Cells::Tiles { dtype, ndim, .. } => (*dtype, Some(*ndim), None, true),
             Cells::Any { dtype, ndim, .. } => (*dtype, *ndim, None, true),
             Cells::Strings(_) => (DataType::String, None, None, false),
@@ -129,8 +140,9 @@ impl NewColumn {
         }
     }
 
-    pub(crate) fn is_tiled(&self) -> bool {
-        matches!(self.cells, Cells::Tiles { .. })
+    /// Whether it has a storage manager of its own.
+    fn is_large(&self) -> bool {
+        matches!(self.cells, Cells::Tiles { .. } | Cells::Rounded { .. })
     }
 
     /// Whether there is something for each of so many rows, and it has the size that it should have.
@@ -152,6 +164,8 @@ impl NewColumn {
                     && shapes.iter().all(|(_, shape)| shape.as_ref().is_none_or(is_right));
                 (shapes.iter().map(|(rows, _)| rows).sum(), is_right)
             }
+            // Whoever writes the header checks the shape.
+            Cells::Rounded { .. } => (rows, true),
             Cells::Any { dtype, ndim, values } => {
                 let mut is_right = true;
                 for (shape, values) in values.iter().flatten() {
@@ -193,7 +207,22 @@ pub(crate) fn storage(
     columns: &[(usize, &NewColumn)],
 ) -> Result<Manager> {
     let (kind, notes) = match columns {
-        [(_, column)] if column.is_tiled() => ("TiledShapeStMan", tiled(folder, number, rows, is_big, column)?),
+        [(_, column)] => match &column.cells {
+            Cells::Tiles { .. } => ("TiledShapeStMan", tiled(folder, number, rows, is_big, column)?),
+            Cells::Rounded {
+                dtype,
+                shape,
+                how,
+                together,
+            } => {
+                let (header, size) = new_file(&column.name, *how, *dtype, shape, *together, rows)?;
+                let file = create(folder, format!("table.f{number}"))?;
+                file.write(&header, 0)?;
+                file.grow(size)?;
+                ("DyscoStMan", Vec::new())
+            }
+            _ => ("StandardStMan", standard(folder, number, rows, is_big, columns)?),
+        },
         _ => ("StandardStMan", standard(folder, number, rows, is_big, columns)?),
     };
     Ok(Manager {
@@ -268,7 +297,7 @@ fn standard(folder: &Path, number: u32, rows: u64, is_big: bool, columns: &[(usi
             // The place of an array in the other file, and that of a string in a bucket.
             Cells::Any { .. } => 64,
             Cells::Strings(_) | Cells::Texts { .. } => 96,
-            Cells::Tiles { .. } => unreachable!("tiles have a storage manager of their own"),
+            Cells::Tiles { .. } | Cells::Rounded { .. } => unreachable!("they have a storage manager of their own"),
         })
     };
     let bits = columns
@@ -376,7 +405,7 @@ fn standard(folder: &Path, number: u32, rows: u64, is_big: bool, columns: &[(usi
                 places.push((i, starts));
             }
             Cells::Same { .. } => (),
-            Cells::Tiles { .. } => unreachable!("tiles have a storage manager of their own"),
+            Cells::Tiles { .. } | Cells::Rounded { .. } => unreachable!("they have a storage manager of their own"),
         }
     }
     if !arrays.is_empty()
@@ -596,7 +625,7 @@ impl NewTable {
                 return Err(argument!("there are two columns with the name {}", column.name));
             }
         }
-        let (tiled, others): (Vec<_>, Vec<_>) = self.columns.iter().enumerate().partition(|column| column.1.is_tiled());
+        let (tiled, others): (Vec<_>, Vec<_>) = self.columns.iter().enumerate().partition(|column| column.1.is_large());
         let groups = (!others.is_empty()).then_some(others).into_iter();
         let groups = groups.chain(tiled.into_iter().map(|column| vec![column]));
         let managers = groups

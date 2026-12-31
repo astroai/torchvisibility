@@ -31,7 +31,8 @@ move.
 
 - [Coming from another library](docs/coming-from.md): what casacore, pyuvdata and XRADIO call it, and what it is here
 - [Training](docs/training.md): batches, processes, GPUs, JAX
-- [Writing](docs/writing.md): new files, other numbers in a file, observations from tensors
+- [Writing](docs/writing.md): new files, smaller ones with Dysco, other numbers in a file, new rows, observations from
+  tensors
 - [Servers](docs/servers.md): observations that stay in a cloud
 - [Phases, gains and polarizations](docs/functional.md): a model of an observation that one can differentiate
 - Examples: [an image of the sky](examples/image.py), [a network that finds interference](examples/learn_flags.py), [the
@@ -134,7 +135,7 @@ the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and 
 
 ## Work on it
 
-    python tools/corpus.py          # fetches 60 public observations, 2.2 GB, to $TORCHVISIBILITY_DATA
+    python tools/corpus.py          # fetches 68 public files and those of RASG, 2.1 GB, to $TORCHVISIBILITY_DATA
     python tools/make_ms4.py        # converts them to version 4 with xradio
     python tests/variants_ms4.py SET FOLDER  # writes one of these in all ways that the standard allows
     maturin develop --release

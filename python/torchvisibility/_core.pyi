@@ -29,6 +29,20 @@ class Array:
     def __dlpack__(self, **options: Any) -> Any: ...
     def __dlpack_device__(self) -> tuple[int, int]: ...
 
+class Dysco:
+    """Visibilities and weights in a few bits."""
+
+    def __new__(
+        cls,
+        bits: int = 10,
+        weight_bits: int = 12,
+        *,
+        normalization: Literal["RF", "AF", "Row"] = "RF",
+        distribution: Literal["TruncatedGaussian", "Gaussian", "Uniform", "StudentT"] = "TruncatedGaussian",
+        truncation: float = 2.5,
+        nu: float | None = None,
+    ) -> Dysco: ...
+
 class Observation:
     """A file with visibilities, or a folder of files, in any format that this library knows."""
 
@@ -58,6 +72,7 @@ class Observation:
         *,
         overwrite: bool = False,
         data: str | None = None,
+        compress: Dysco | None = None,
         threads: int | None = None,
     ) -> None: ...
     @property
@@ -180,6 +195,7 @@ class Table:
         comment: str | None = None,
         keywords: Mapping[str, Any] | None = None,
         replace: bool = False,
+        compress: Dysco | None = None,
         threads: int | None = None,
     ) -> Column: ...
     def add_rows(

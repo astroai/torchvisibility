@@ -228,6 +228,24 @@ def test_rows_that_cannot_be(tmp_path):
     assert_same(ours, theirs)
 
 
+@pytest.mark.parametrize("manager", BUCKETS)
+def test_a_damaged_shape_does_not_fill_the_disk(tmp_path, manager):
+    """New rows are like the last one, whose array has to be in the file."""
+    columns = [describe("X", "float", 2, manager), describe("B", "bool", 2, manager)]
+    path, _ = ours_and_theirs(tmp_path, columns, 2, lambda there: there.putcell("X", 1, np.ones((3, 2), "f4")))
+    with open_table(str(path), readonly=False, ack=False) as there:
+        there.putcell("B", 1, np.ones((3, 3), bool))
+    assert tv.Table(path)["X"].shape(1) == (3, 2) and tv.Table(path)["B"].shape(1) == (3, 3)
+    (file,) = path.glob("*.f?i")
+    size = file.stat().st_size
+    right = b"".join(n.to_bytes(4, "little") for n in (2, 2, 3))
+    assert file.read_bytes().count(right) == 1
+    file.write_bytes(file.read_bytes().replace(right, right[:7] + b"\x01" + right[8:]))
+    with pytest.raises(OSError, match="column X"):
+        tv.Table(path, "r+").add_rows(1)
+    assert len(tv.Table(path)) == 2 and file.stat().st_size == size
+
+
 def test_somebody_was_interrupted(tmp_path):
     """Then the files have more rows than the table, and the next ones take their place."""
     before = 50

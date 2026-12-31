@@ -190,6 +190,7 @@ impl Standard {
         values: &[u8],
         threads: usize,
     ) -> Result<()> {
+        self.check_bucket(column)?;
         let mut blocks = Vec::new();
         self.each_block(column, rows, section, |block| {
             blocks.push(block);
@@ -216,6 +217,35 @@ impl Standard {
         let fixed = column.description.shape.as_deref().unwrap_or_default();
         if column.description.is_array && *fixed != section.shape {
             return Err(other_shape(rows.get(0), fixed, &section.shape));
+        }
+        Ok(())
+    }
+
+    /// Whether a bucket has room for the cells of a column in all of its rows. What does not fit would be written over the
+    /// next column.
+    fn check_bucket(&self, column: &Column) -> Result<()> {
+        let about = &column.description;
+        let bits = match about.dtype {
+            DataType::String if !about.is_array && about.max_length > 0 => Some(about.max_length as u64 * 8),
+            DataType::String => Some(12 * 8),
+            _ if about.is_array && !about.is_direct => Some(8 * 8),
+            dtype => {
+                let shape = about.shape.as_deref().filter(|_| about.is_array).unwrap_or_default();
+                let bits = match encoding(dtype, self.context.is_big)? {
+                    Encoding::Bits => 1,
+                    Encoding::Plain { size, .. } => size as u64 * 8,
+                };
+                (volume(shape)? as u64).checked_mul(bits)
+            }
+        };
+        let end = bits
+            .and_then(|bits| bits.checked_mul(self.sets[column.set].rows_in_bucket))
+            .and_then(|bits| column.offset.checked_add(bits.div_ceil(8)));
+        if end.is_none_or(|end| end > self.header.bucket_bytes.into()) {
+            return Err(damaged!(
+                "the cells of the column {} do not fit into a bucket",
+                about.name
+            ));
         }
         Ok(())
     }
@@ -631,7 +661,7 @@ impl StorageManager for Standard {
         }
         match self.starts(column, &Rows::Range(row..row + 1))?[0] {
             0 => Ok(None),
-            start => Ok(Some(self.arrays()?.shape(start)?.0)),
+            start => Ok(Some(self.arrays()?.shape(start, column.description.dtype)?)),
         }
     }
 
@@ -668,6 +698,9 @@ impl StorageManager for Standard {
     }
 
     fn extend(&self, _table: &Table, rows: Range<u64>, shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        for column in &self.columns {
+            self.check_bucket(column)?;
+        }
         let mut new = Standard {
             context: self.context.clone(),
             source: self.source.clone(),

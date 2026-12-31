@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use bolide_base::{Array, DType, Error, Result};
-use casatable::{Rows, Span};
+use casatable::{Dysco, Rows, Span};
 
 use crate::error::{argument, unsupported};
 use crate::motion::Motion;
@@ -30,6 +30,8 @@ pub struct Writing {
     /// Whether it takes the place of something that is there.
     pub replaces: bool,
     pub threads: usize,
+    /// How to round visibilities, and weights, if somebody wants a smaller file.
+    pub rounded: Option<[Dysco; 2]>,
 }
 
 impl Observation {
@@ -47,6 +49,12 @@ impl Observation {
             ));
         }
         let path = path.as_ref();
+        if how.rounded.is_some() && how.format != Format::MeasurementSet2 {
+            return Err(unsupported!(
+                "only a Measurement Set v2 can have its visibilities in Dysco, and this is to be {}",
+                how.format.name()
+            ));
+        }
         match how.format {
             Format::MeasurementSet2 => ms2::write(self, path, how),
             Format::MeasurementSet4 => ms4::write(self, path, how),
@@ -275,6 +283,18 @@ impl Piece {
         }
         part.read(&selection, outputs, threads)?;
         Ok(piece)
+    }
+
+    /// Visibilities that are flagged can be so strong that others beside them are lost when they are rounded together. So
+    /// they are not a number from here on.
+    fn forget_flagged(&mut self) {
+        let size = self.vis.dtype().size();
+        let flags = self.flags.bytes().to_vec();
+        for (values, flag) in self.vis.bytes_mut().chunks_mut(size).zip(flags) {
+            if flag != 0 {
+                values.as_chunks_mut().0.fill(f32::NAN.to_ne_bytes());
+            }
+        }
     }
 }
 

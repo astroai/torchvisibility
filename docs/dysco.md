@@ -3,7 +3,8 @@
 Dysco is a storage manager of casacore that rounds visibilities and weights to a few bits. LOFAR and the MWA use it. The
 idea is in [Offringa 2016](https://arxiv.org/abs/1609.02019). The paper leaves the files out, so this page has what
 `crates/casatable/src/dysco.rs` relies on. It comes from files that python-casacore 3.8 has written, and from comparing
-what is read from them with what casacore gives: the bits are the same.
+what is read from them with what casacore gives: the bits are the same. casacore also reads the same bits from what this
+library writes.
 
 What is lost was lost when the file was written. Reading adds nothing to that.
 
@@ -53,3 +54,26 @@ Gaussian is cut on both sides. The visibility is the product of that value and t
 
 A column of weights has one factor for each block, the largest weight, and then a number for each row and channel. All
 polarizations have the same weight. It is `factor * number / (2 ** bits - 1)`.
+
+## How this library rounds
+
+Any factors are right for a reader. The writer looks for some with a small loss, and that is not always what makes the
+strongest visibility the largest number: in most distributions, the values far from zero are also far from each other.
+
+1. The strength of each channel, and of each row or antenna, comes from the mean square of the visibilities.
+2. The factors get as small as the largest visibilities allow.
+3. Each factor of a row, or of a channel for `AF`, is then up to 4 times as large, whatever makes the loss the smallest.
+
+Between two values, chance decides which one a visibility becomes, and the closer one has the better chance. So the mean
+of many visibilities is right, even for a signal that is smaller than the distance between both. The same visibilities
+always give the same file.
+
+With the 10 bits and the distribution that are usual, the error of real visibilities was 0.15 to 0.22% of their strength,
+and 0.24 to 0.46% with casacore. With 4 bits, both are the same.
+
+Rows share factors in blocks, and all of a block is written at once. If only some of its rows are new, the others stay as
+they are, unless the factors do not fit the new ones. Then all are rounded again. `AF` cannot have rows that are much
+stronger than others: autocorrelations, or new rows beside old ones, that would ruin the others are an error.
+
+casacore cannot read the rows of a last block that is not full. So a new column has blocks that divide the rows of the
+table, with about as many rows as there are for one time.

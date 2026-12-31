@@ -539,7 +539,7 @@ impl StorageManager for Incremental {
         }
         match self.starts(column, &Rows::Range(row..row + 1))?[0] {
             0 => Ok(None),
-            start => Ok(Some(self.arrays()?.shape(start)?.0)),
+            start => Ok(Some(self.arrays()?.shape(start, self.columns[column].dtype)?)),
         }
     }
 
