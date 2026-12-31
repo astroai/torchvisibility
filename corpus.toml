@@ -415,3 +415,66 @@ url = "https://support.astron.nl/software/ci_data/EveryBeam/screentest_ms.tar.gz
 sha256 = "81f6772a9ddb223d604b251ac5d1e0bea6603dd3fdbba8fc6689207c70a2f752"
 telescope = "LOFAR"
 kind = "ms2"
+
+[[file]]
+name = "sim.alma.cycle7.7.ms"
+url = "https://zenodo.org/api/records/4460716/files/sim.alma.cycle7.7.ms.tar.gz/content"
+sha256 = "286a855bf8017a850a673bce9504e9e0e7f02cb203b32a34f3990b9aef36405c"
+telescope = "ALMA"
+kind = "ms2"
+
+[[file]]
+name = "J0555+3948_S_2000_01_31_mrv_vis.fits"
+url = "https://astrogeo.org/images/J0555+3948/J0555+3948_S_2000_01_31_mrv_vis.fits"
+sha256 = "5d444e35052594b773afeb8312cd0992436332e81fbecd46b287b37d0dace10d"
+telescope = "VLBA"
+kind = "uvfits"
+
+[[file]]
+name = "J0927+3902_S_1999_04_15_nic_vis.fits"
+url = "https://astrogeo.org/images/J0927+3902/J0927+3902_S_1999_04_15_nic_vis.fits"
+sha256 = "235cd7e159e28f49b3328030737d8c33c65f7dd7444155e1ba66d4f2beb63c84"
+telescope = "VLBA"
+kind = "uvfits"
+
+[[file]]
+name = "J1256-0547_W_2002_10_24_see_vis.fits"
+url = "https://astrogeo.org/images/J1256-0547/J1256-0547_W_2002_10_24_see_vis.fits"
+sha256 = "4a72634b68a1d9adb00856bf5f0a91c978455c9d11287d4659730f498ef7a320"
+telescope = "VLBI"
+kind = "uvfits"
+
+[[file]]
+name = "J0854+2006_L_2005_05_01_pet_vis.fits"
+url = "https://astrogeo.org/images/J0854+2006/J0854+2006_L_2005_05_01_pet_vis.fits"
+sha256 = "a467bc23db0280374499da8b7513f9985db7d54236f0ea53c926d9d07e53f9a9"
+telescope = "VLBA"
+kind = "uvfits"
+
+[[file]]
+name = "J1642+3948_C_1996_06_06_gur_vis.fits"
+url = "https://astrogeo.org/images/J1642+3948/J1642+3948_C_1996_06_06_gur_vis.fits"
+sha256 = "66a851e88d7a315200c958a3e151f28c9acf886527ccc4f0c9d535d8064d5149"
+telescope = "VLBA"
+kind = "uvfits"
+
+[[file]]
+name = "3c286_1665.uvfits"
+url = "https://zenodo.org/api/records/4272018/files/3c286_1665.uvfits/content"
+sha256 = "2573abdf72cef0d3fad89b0196322cf2c2923624d6617db14431a29910d0339d"
+telescope = "ATA"
+kind = "uvfits"
+
+[[file]]
+name = "chan_204_20221130T04473900.uvfits"
+url = "https://zenodo.org/api/records/10039078/files/chan_204_20221130T04473900.uvfits/content"
+sha256 = "f1372d59371c139acf81ea302e246ec1fa087ec2318a9132009aa487c548ba1d"
+telescope = "SKA-Low prototype"
+kind = "uvfits"
+
+[[file]]
+name = "vla1623_cont.uvfits"
+url = "https://zenodo.org/api/records/47642/files/persson_2016.tar.gz/content"
+sha256 = "22f39bd4cec3a1669d6fa0de27c41e3f18009f5986e2f034818bcb3124adc8eb"
+telescope = "ALMA"
+kind = "uvfits"

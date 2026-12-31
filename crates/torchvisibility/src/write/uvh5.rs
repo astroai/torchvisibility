@@ -7,10 +7,10 @@ use bolide_base::{Array, DType, Element, Result};
 use torchhdf5::{Codec, Data, Packing, Split, Writer};
 
 use super::joined::Joined;
-use super::sky::{B1950, Sky, geodetic};
 use super::{Small, Writing, middle};
 use crate::error::unsupported;
 use crate::observation::{Antennas, Field, Observation};
+use crate::sky::{B1950, Sky, geodetic};
 use crate::uvfits::polarization_code;
 use crate::uvh5::{DAY, JULIAN, conjugate};
 

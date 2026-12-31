@@ -8,10 +8,10 @@ use bolide_base::{DType, Error, Result, pool};
 
 use super::fits::{Header, Table};
 use super::joined::Joined;
-use super::sky::{B1950, Sky};
 use super::{Small, Still, Writing, date, receptor_types};
 use crate::error::unsupported;
 use crate::observation::{Antennas, Field, Observation, Part};
+use crate::sky::{B1950, Sky, geodetic};
 use crate::uvfits::{BLOCK, MOUNTS, SPEED_OF_LIGHT, polarization, polarization_code};
 use crate::uvh5::{DAY, JULIAN};
 
@@ -256,8 +256,12 @@ impl New<'_> {
             mounts,
         } = &self.observation.antennas;
         let positions = positions.as_chunks::<3>().0;
-        let place = super::middle(positions);
-        let sky = Sky::new(self.day * DAY, place);
+        let middle = super::middle(positions);
+        let sky = Sky::new(self.day * DAY, middle);
+        // Between several continents it is deep in the Earth, where other programs believe in no telescope. Files of such
+        // arrays count from the centre of the Earth, and so do those that do not know where any antenna is.
+        let is_a_place = geodetic(middle)[2] >= -1e4;
+        let place = if is_a_place { middle } else { [0.0; 3] };
         let mut header = Header::default();
         header.text("EXTNAME", "AIPS AN")?;
         header.count("EXTVER", 1);

@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use bolide_base::direct::{LEAST, Loaded};
 use bolide_base::slow::{self, Timed};
-use bolide_base::{DType, Error, Result, Source, Version, steady};
+use bolide_base::{Array, DType, Error, Result, Source, Version, steady};
 use bolide_far::{FarFile, Store};
 use bolide_gather::{Disk, Kept, Origin};
-use casatable::Rows;
+use casatable::{Rows, Span};
 use torchfits::{Fits, Hdu, about};
 
 use crate::error::{damaged, unsupported};
@@ -23,6 +23,7 @@ use crate::fits::{Table, count, number, text};
 use crate::observation::{
     Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame, mounts,
 };
+use crate::sky::Sky;
 
 pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
@@ -184,7 +185,14 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
     let (all, numbers) = match antennas.len() {
         0 if !has_any(["ANTENNA1", "BASELINE"]) => return Err(damaged!("nothing says which antennas there are")),
         0 => antennas_of_rows(&groups)?,
-        _ => all_antennas(&antennas)?,
+        _ => all_antennas(&antennas, false)?,
+    };
+    // Before SPECSYS there was a number for the velocities: 3 for the observer, and 256 more for one of two formulas. The
+    // others say nothing about frequencies, which are often still those of the observer.
+    let is_of_observer = || Ok::<_, Error>(number(main, "VELREF")?.is_some_and(|number| number % 256.0 == 3.0));
+    let frame_name = match text(main, "SPECSYS") {
+        None if is_of_observer()? => "TOPOCENT".to_owned(),
+        name => name.unwrap_or_default(),
     };
     let common = Arc::new(Common {
         antennas: numbers,
@@ -195,10 +203,10 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
         },
         fields: Arc::new(fields.into()),
         path: path.to_owned(),
-        frequency_frame: frequency_frame(&text(main, "SPECSYS").unwrap_or_default()),
+        frequency_frame: frequency_frame(&frame_name),
         groups,
     });
-    let observation = Observation {
+    let mut observation = Observation {
         path: path.to_owned(),
         format: Format::Uvfits.name(),
         telescope: text(main, "TELESCOP")
@@ -215,14 +223,21 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
         .to_owned(),
         parts: parts(frequencies.as_ref(), &common)?,
     };
+    let is_silent =
+        |(_, header): &(_, Arc<Hdu>)| Ok::<_, Error>(text(header, "XYZHAND").is_none() && centre(header)? == [0.0; 3]);
+    let are_silent = antennas.iter().map(is_silent).collect::<Result<Vec<_>>>()?;
+    if !are_silent.is_empty() && are_silent.iter().all(|&is_silent| is_silent) && is_mirrored(&observation)? {
+        (observation.antennas, _) = all_antennas(&antennas, true)?;
+    }
     Ok((observation, print))
 }
 
 /// The places of antennas in our list, by the numbers that the file has for their array and for themselves.
 type Numbers = HashMap<(i64, i64), i32>;
 
-/// The antennas of all arrays in one list, and their places there.
-fn all_antennas(tables: &[(Table, Arc<Hdu>)]) -> Result<(Antennas, Numbers)> {
+/// The antennas of all arrays in one list, and their places there. Positions can be `mirrored` in a file that does not say
+/// so.
+fn all_antennas(tables: &[(Table, Arc<Hdu>)], mirrored: bool) -> Result<(Antennas, Numbers)> {
     let (mut all, mut known, mut places) = (Vec::new(), HashMap::<_, Vec<i32>>::new(), Numbers::new());
     for (i, (table, header)) in tables.iter().enumerate() {
         let array = match tables {
@@ -231,7 +246,7 @@ fn all_antennas(tables: &[(Table, Arc<Hdu>)]) -> Result<(Antennas, Numbers)> {
         };
         let (names, positions, mounts) = (
             table.texts("ANNAME")?,
-            positions(header, table)?,
+            positions(header, table, mirrored)?,
             mounts_of(header, table)?,
         );
         let diameters = table.numbers("DIAMETER")?.filter(|(_, count)| *count == 1);
@@ -295,15 +310,91 @@ fn antennas_of_rows(groups: &Groups) -> Result<(Antennas, Numbers)> {
     ))
 }
 
-/// Metres from the centre of the Earth.
-fn positions(header: &Hdu, table: &Table) -> Result<Vec<f64>> {
-    if text(header, "XYZHAND").as_deref() == Some("LEFT") {
-        return Err(unsupported!("the positions of the antennas are left-handed"));
+/// So many rows say whether the positions of antennas are mirrored.
+const WITNESSES: u64 = 32;
+
+/// Old files of VLBI count the second axis of positions to the west, and do not say so. But uvw is the difference of two
+/// positions as the source sees it, so it fits only one of both ways. If it fits neither, the positions stay as they are.
+fn is_mirrored(observation: &Observation) -> Result<bool> {
+    let fields = observation.fields.get()?;
+    let Some(part) = observation.parts.first().filter(|part| part.rows > 0) else {
+        return Ok(false);
+    };
+    let count = WITNESSES.min(part.rows);
+    let selection = Selection {
+        rows: Rows::List((0..count).map(|i| i * part.rows / count).collect()),
+        channels: Span::first(1),
+        polarizations: Span::first(1),
+        data: 0,
+    };
+    let quantities = [
+        (Quantity::Uvw, DType::Float64),
+        (Quantity::Time, DType::Float64),
+        (Quantity::Antenna1, DType::Int32),
+        (Quantity::Antenna2, DType::Int32),
+        (Quantity::Field, DType::Int32),
+    ];
+    if !quantities.iter().all(|(quantity, _)| part.has(*quantity, 0)) {
+        return Ok(false);
     }
-    let positions = table.expect("STABXYZ", 3)?;
+    let arrays = quantities.map(|(quantity, dtype)| Array::new(dtype, &part.shape(quantity, &selection)));
+    let mut arrays = arrays.into_iter().collect::<Result<Vec<_>>>()?;
+    let outputs = quantities.iter().zip(&mut arrays);
+    let outputs = outputs.map(|((quantity, dtype), array)| (*quantity, *dtype, array.bytes_mut()));
+    part.read(&selection, outputs.collect(), 1)?;
+    let [uvw, times, first, second, field] = &arrays[..] else {
+        unreachable!("there are as many as quantities")
+    };
+    let positions = observation.antennas.positions.as_chunks::<3>().0;
+    let (uvw, times) = (uvw.numbers::<f64>().as_chunks::<3>().0, times.numbers::<f64>());
+    // Files do not agree from which antenna to which one uvw goes, so there are two signs for both ways.
+    let (mut length, mut errors) = (0.0, [[0.0; 2]; 2]);
+    for (i, (&[u, v, _], &time)) in uvw.iter().zip(times).enumerate() {
+        let [first, second, field] = [first, second, field].map(|all| all.numbers::<i32>()[i] as usize);
+        let (Some(a), Some(b), Some(field)) = (positions.get(first), positions.get(second), fields.get(field)) else {
+            return Ok(false);
+        };
+        let sky = Sky::new(time, [0.0; 3]);
+        let ([longitude, latitude], _) = sky.apparent(field.direction, &field.frame);
+        let ((sin, cos), (up, along)) = ((sky.sidereal - longitude).sin_cos(), latitude.sin_cos());
+        length += u * u + v * v;
+        for (errors, hand) in errors.iter_mut().zip([1.0, -1.0]) {
+            let [x, y, z] = [a[0] - b[0], hand * (a[1] - b[1]), a[2] - b[2]];
+            let (east, north) = (sin * x + cos * y, up * (sin * y - cos * x) + along * z);
+            for (error, sign) in errors.iter_mut().zip([1.0, -1.0]) {
+                *error += (sign * east - u).powi(2) + (sign * north - v).powi(2);
+            }
+        }
+    }
+    let [as_it_is, mirrored] = errors.map(|[one, other]| f64::min(one, other));
+    Ok(mirrored < length / 25.0 && mirrored < as_it_is / 25.0)
+}
+
+/// From where a table counts the positions of its antennas.
+fn centre(header: &Hdu) -> Result<[f64; 3]> {
     let mut centre = [0.0; 3];
     for (value, name) in centre.iter_mut().zip(["ARRAYX", "ARRAYY", "ARRAYZ"]) {
         *value = number(header, name)?.unwrap_or(0.0);
+    }
+    Ok(centre)
+}
+
+/// Metres from the centre of the Earth.
+fn positions(header: &Hdu, table: &Table, mirrored: bool) -> Result<Vec<f64>> {
+    let mut positions = table.expect("STABXYZ", 3)?;
+    let centre = centre(header)?;
+    let is_left = text(header, "XYZHAND").as_deref() == Some("LEFT");
+    if is_left && centre != [0.0; 3] {
+        return Err(unsupported!(
+            "the positions of the antennas are left-handed, around a centre of their own"
+        ));
+    }
+    if is_left || mirrored {
+        positions
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .for_each(|[_, y, _]| *y = -*y);
     }
     let [x, y, z] = centre;
     if centre == [0.0; 3] {

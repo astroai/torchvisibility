@@ -9,13 +9,15 @@ import pytest
 # Several devices of JAX on one processor stand for GPUs. JAX looks at this when it begins.
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = pathlib.Path(os.environ.get("TORCHVISIBILITY_DATA", "~/.cache/torchvisibility")).expanduser()
 
 
 def corpus():
     """The names of all public observations that casacore reads, whether they are here or not."""
-    with open(pathlib.Path(__file__).parent.parent / "corpus.toml", "rb") as file:
-        return [entry["name"] for entry in tomllib.load(file)["file"] if entry["kind"] != "raw"] + ["rasg"]
+    with open(ROOT / "corpus.toml", "rb") as file:
+        entries = tomllib.load(file)["file"]
+    return [entry["name"] for entry in entries if entry["kind"] not in ("raw", "uvfits")] + ["rasg"]
 
 
 @pytest.fixture

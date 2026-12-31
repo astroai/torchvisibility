@@ -12,6 +12,7 @@ mod ms4;
 mod observation;
 #[cfg(feature = "python")]
 pub mod python;
+mod sky;
 mod uvfits;
 mod uvh5;
 mod views;

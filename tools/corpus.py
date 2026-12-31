@@ -52,8 +52,11 @@ def fetch(entry):
                 out.write(block)
         if digest.hexdigest() != entry["sha256"]:
             raise ValueError(f"{entry['name']}: the checksum is {digest.hexdigest()}, not {entry['sha256']}")
-        unpack(packed, scratch / "content")
-        content = scratch / "content" / entry.get("inside", entry["name"])
+        if zipfile.is_zipfile(packed) or tarfile.is_tarfile(packed):
+            unpack(packed, scratch / "content")
+            content = scratch / "content" / entry.get("inside", entry["name"])
+        else:
+            content = packed
         if not content.exists():
             found = ", ".join(sorted(path.name for path in (scratch / "content").iterdir()))
             raise ValueError(f"{entry['name']}: the archive holds {found}")

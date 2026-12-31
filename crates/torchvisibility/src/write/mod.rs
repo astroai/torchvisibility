@@ -4,7 +4,6 @@ mod fits;
 mod joined;
 mod ms2;
 mod ms4;
-mod sky;
 mod uvfits;
 mod uvh5;
 
@@ -329,10 +328,16 @@ impl Still {
     }
 }
 
-/// The middle of all antennas, which is where the telescope is for those who ask.
+/// The middle of all antennas with a known place, which is where the telescope is for those who ask. It is NaN if there are
+/// none.
 fn middle(positions: &[[f64; 3]]) -> [f64; 3] {
-    let count = positions.len().max(1) as f64;
-    std::array::from_fn(|axis| positions.iter().map(|position| position[axis]).sum::<f64>() / count)
+    let known = || {
+        positions
+            .iter()
+            .filter(|position| position.iter().all(|x| x.is_finite()))
+    };
+    let count = known().count() as f64;
+    std::array::from_fn(|axis| known().map(|position| position[axis]).sum::<f64>() / count)
 }
 
 /// Both receptors of each antenna, as its polarizations say.

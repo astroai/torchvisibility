@@ -1,14 +1,27 @@
 """UVFITS has to give what pyuvdata reads, and what is in the Measurement Set of the same observation."""
 
 import io
+import tomllib
 
 import astropy.io.fits as fits
 import numpy as np
 import pytest
 import torchvisibility as tv
+from astropy.time import Time
+from conftest import ROOT
 from uvdata_compare import assert_same_observation, assert_same_sections
 
 RASG = ["rasg"]
+STATIONS = {
+    "FD": -103.9,
+    "HN": -72.0,
+    "KP": -111.6,
+    "LA": -106.2,
+    "MK": -155.5,
+    "NL": -91.6,
+    "OV": -118.3,
+    "PT": -108.1,
+}
 RANDOM = np.random.default_rng(1)
 
 
@@ -45,6 +58,58 @@ def test_same_as_measurement_set(observation):
         np.testing.assert_allclose(*places, atol=1e-6)
 
 
+def of_other_programs():
+    with open(ROOT / "corpus.toml", "rb") as file:
+        return [entry["name"] for entry in tomllib.load(file)["file"] if entry["kind"] == "uvfits"]
+
+
+@pytest.mark.parametrize("observation", of_other_programs(), indirect=True)
+def test_files_of_other_programs(observation):
+    """Difmap, MIRIAD and GILDAS leave out what pyuvdata asks for, so Astropy says here what the numbers are."""
+    ours = tv.open(observation, library="numpy")
+    with fits.open(observation) as file:
+        header, groups = file[0].header, file[0].data
+        tables = {table.ver: table for table in file if table.name == "AIPS AN"}
+        names = [name.lstrip("_").split("-")[0] for name in groups.parnames]
+        zeros = [header.get(f"PZERO{i + 1}", 0) for i in range(len(names))]
+
+        def parameter(wanted, zero=0):
+            """Without the zero, which is too large to add it to small numbers. Some are there twice, to be added."""
+            both = [i for i, name in enumerate(names) if name == wanted]
+            return sum(np.asarray(groups.par(i), "f8") - zeros[i] for i in both), sum(zeros[i] for i in both)
+
+        # Some have no axis IF.
+        data = np.asarray(groups.data)
+        data = data.reshape(len(data), len(ours.parts), *data.shape[-3:])
+        pairs, _ = parameter("BASELINE")
+        array = np.rint(pairs % 1 * 100).astype(int) + 1
+        pairs = np.trunc(pairs).astype(int)
+        pairs = np.where(pairs > 65536, np.divmod(pairs - 65536, 2048), np.divmod(pairs, 256))
+        days, first_day = parameter("DATE")
+        uvw = np.stack([parameter(name)[0] for name in ("UU", "VV", "WW")], 1) * 299792458.0
+        for i, part in enumerate(ours.parts):
+            rows = part.read(quantities=part.quantities)
+            np.testing.assert_array_equal(rows["vis"], data[:, i, ..., 0] + 1j * data[:, i, ..., 1])
+            np.testing.assert_array_equal(rows["weights"], np.abs(data[:, i, ..., 2]))
+            np.testing.assert_array_equal(rows["flags"], data[:, i, ..., 2] <= 0)
+            np.testing.assert_allclose(rows["uvw"], uvw, rtol=1e-12)
+            np.testing.assert_allclose(rows["time"], (first_day - 2400000.5 + days) * 86400, rtol=0, atol=2e-6)
+        # Half of the files of VLBI have mirrored positions, and do not say so.
+        for name, place in zip(ours.antenna_names, ours.antenna_positions, strict=True):
+            if ours.telescope in ("VLBA", "VLBI") and name[-2:] in STATIONS:
+                assert np.degrees(np.arctan2(place[1], place[0])) == pytest.approx(STATIONS[name[-2:]], abs=0.1)
+        antennas = rows["antenna1"], rows["antenna2"]
+        if not tables:
+            np.testing.assert_array_equal(np.array(ours.antenna_names, int)[np.stack(antennas)], pairs)
+        for version, table in tables.items():
+            here = array == version if len(tables) > 1 else slice(None)
+            for found, numbers in zip(antennas, pairs, strict=True):
+                places = {number: place for place, number in enumerate(table.data["NOSTA"])}
+                places = [places[number] for number in numbers[here]]
+                wanted = [table.data["ANNAME"][place] for place in places]
+                assert [ours.antenna_names[place] for place in found[here]] == wanted
+
+
 def make(
     path,
     rows=50,
@@ -58,10 +123,12 @@ def make(
     more_of_antennas=(),
     arrays=1,
     one_by_one=False,
+    positions=None,
     **options,
 ):
     """A file with everything that the real ones lack: many sources, setups of frequencies and large numbers. Several
-    `arrays` count the same antennas in different ways, and each but the first one has an antenna of its own."""
+    `arrays` count the same antennas in different ways, and each but the first one has an antenna of its own. If there are
+    `positions`, they make uvw."""
     numbers = np.arange(antennas) + first_antenna
     first, second = RANDOM.choice(numbers, rows), RANDOM.choice(numbers, rows)
     data = RANDOM.normal(size=(rows, 1, 1, bands, channels, 2, 3)).astype(">f4")
@@ -70,17 +137,27 @@ def make(
     pairs = {"BASELINE": (pairs + array / 100, 1, 0)}
     if one_by_one:
         pairs = {"ANTENNA1": (first, 1, 0), "ANTENNA2": (second, 1, 0), "SUBARRAY": (array + 1, 1, 0)}
+    days, uvw = RANDOM.random(rows) / 4, RANDOM.normal(size=(3, rows))
+    if positions is not None:
+        x, y, z = (positions[first - first_antenna] - positions[second - first_antenna]).T
+        times = Time(2459000.75 + days, format="jd", scale="utc")
+        times.delta_ut1_utc = 0
+        turned = times.sidereal_time("mean", "greenwich").rad - np.radians(options["CRVAL6"])
+        height = np.radians(options["CRVAL7"])
+        uvw[0] = np.sin(turned) * x + np.cos(turned) * y
+        uvw[1] = np.sin(height) * (np.sin(turned) * y - np.cos(turned) * x) + np.cos(height) * z
+        uvw /= 299.792458
     # Each parameter with its scale and its zero.
     parameters = {
-        "UU---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
-        "VV---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
-        "WW---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
+        "UU---SIN": (uvw[0], 1e-6, 0),
+        "VV---SIN": (uvw[1], 1e-6, 0),
+        "WW---SIN": (uvw[2], 1e-6, 0),
         **pairs,
         "DATE": (np.full(rows, 0.25), 1, 2459000.5),
         "SOURCE": (RANDOM.choice([7, 3], rows), 1, 0),
         "FREQSEL": (RANDOM.integers(1, setups + 1, rows), 1, 0),
         "INTTIM": (np.full(rows, 2.0), 1, 0),
-        "_DATE": (RANDOM.random(rows) / 4, 1, 0),
+        "_DATE": (days, 1, 0),
     }
     axes = {"COMPLEX": (1, 1, 1), "STOKES": (-5, -1, 1), "FREQ": (1.4e9, 1e6, 3), "IF": (1, 1, 1)}
     axes |= {"RA": (0, 1, 1), "DEC": (0, 1, 1)}
@@ -238,15 +315,25 @@ def test_frames_of_directions(tmp_path, options, frames):
 
 @pytest.mark.parametrize(
     ("name", "frame"),
-    zip(
-        "TOPOCENT GEOCENTR BARYCENT GALACTOC LOCALGRP CMBDIPOL SOURCE LSRK LSRD".split(),
-        "TOPO GEO BARY GALACTO LGROUP CMB REST LSRK LSRD".split(),
+    list(
+        zip(
+            "TOPOCENT GEOCENTR BARYCENT GALACTOC LOCALGRP CMBDIPOL SOURCE LSRK LSRD".split(),
+            "TOPO GEO BARY GALACTO LGROUP CMB REST LSRK LSRD".split(),
+        )
     ),
 )
 def test_frames_of_frequencies(tmp_path, name, frame):
     """FITS has other names than casacore."""
     make(tmp_path / "f", SPECSYS=name)
     assert {part.frequency_frame for part in tv.open(tmp_path / "f").parts} == {frame}
+
+
+def test_the_old_way_to_say_a_frame(tmp_path):
+    for number, frame in [(3, "TOPO"), (259, "TOPO"), (1, ""), (258, "")]:
+        make(tmp_path / f"{number}", VELREF=number)
+        assert tv.open(tmp_path / f"{number}").parts[0].frequency_frame == frame
+    make(tmp_path / "both", VELREF=3, SPECSYS="LSRK")
+    assert tv.open(tmp_path / "both").parts[0].frequency_frame == "LSRK"
 
 
 @pytest.mark.parametrize(
@@ -290,6 +377,25 @@ def test_no_table_of_antennas(tmp_path, one_by_one):
     row = observation.parts[0].read(quantities=["antenna1", "antenna2"])
     names = np.array(observation.antenna_names)
     np.testing.assert_array_equal(names[np.stack([row["antenna1"], row["antenna2"]])].astype(int), pairs)
+
+
+@pytest.mark.parametrize("hand", [None, "RIGHT", "LEFT"])
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_mirrored_positions(tmp_path, hand, mirrored):
+    """Old files of VLBI count the second axis to the west, and only uvw tells it if they do not say so."""
+    path = tmp_path / "f.uvfits"
+    says = {} if hand is None else {"XYZHAND": hand}
+    centre = dict.fromkeys(["ARRAYX", "ARRAYY", "ARRAYZ"], 0.0)
+    positions = RANDOM.normal(size=(6, 3))
+    positions *= 6.37e6 / np.linalg.norm(positions, axis=1, keepdims=True)
+    of_antennas = centre | says
+    make(path, leave_out=["AIPS SU"], CRVAL6=202.78, CRVAL7=30.5, of_antennas=of_antennas, positions=positions)
+    stored = positions * [1, -1 if mirrored else 1, 1]
+    with fits.open(path, mode="update") as file:
+        file["AIPS AN"].data["STABXYZ"] = stored
+    is_known = hand is None or mirrored == (hand == "LEFT")
+    wanted = positions if is_known else stored * [1, -1 if hand == "LEFT" else 1, 1]
+    np.testing.assert_allclose(tv.open(path, library="numpy").antenna_positions, wanted, rtol=1e-15)
 
 
 def test_pairs_without_room_for_the_array(tmp_path):

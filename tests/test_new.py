@@ -487,6 +487,37 @@ def test_new_files_follow_their_standards(tmp_path):
         np.testing.assert_allclose(apparent % 360, [sources["RAAPP"][1], sources["DECAPP"][1] % 360], atol=2e-4)
 
 
+@pytest.mark.filterwarnings("ignore")
+def test_antennas_on_several_continents(tmp_path):
+    """Their middle is deep in the Earth, so UVFITS counts from its centre."""
+    pyuvdata = pytest.importorskip("pyuvdata")
+    positions = RANDOM.normal(size=(5, 3))
+    positions *= 6.37e6 / np.linalg.norm(positions, axis=1, keepdims=True)
+    observation([tensors()], antenna_positions=positions).write(tmp_path / "new.uvfits")
+    with fits.open(tmp_path / "new.uvfits") as file:
+        antennas = file["AIPS AN"]
+        assert [antennas.header[f"ARRAY{axis}"] for axis in "XYZ"] == [0, 0, 0]
+        np.testing.assert_array_equal(antennas.data["STABXYZ"], positions)
+    np.testing.assert_array_equal(tv.open(tmp_path / "new.uvfits", "numpy").antenna_positions, positions)
+    theirs = pyuvdata.UVData()
+    theirs.read(str(tmp_path / "new.uvfits"), run_check=False)
+    found = theirs.telescope.antenna_positions + theirs.telescope._location.xyz()
+    np.testing.assert_allclose(found, positions, atol=1e-6)
+
+
+@pytest.mark.parametrize("ending", [".ms", ".ps.zarr", *JOINED])
+def test_some_positions_are_not_known(ending, tmp_path):
+    """GILDAS writes no positions, and no header of FITS can have a NaN."""
+    some = observation([tensors()]).antenna_positions.copy()
+    some[2] = np.nan
+    for i, positions in enumerate([some, np.full_like(some, np.nan)]):
+        path = tmp_path / f"{i}{ending}"
+        observation([tensors()], antenna_positions=positions).write(path)
+        found = tv.open(path, "numpy")
+        np.testing.assert_allclose(found.antenna_positions, positions, atol=1e-7)
+        assert not np.isnan(found.parts[0].read(quantities=["uvw"])["uvw"]).any()
+
+
 def test_some_things_have_no_place_in_a_format(tmp_path):
     def fails(match, ending=".uvfits", parts=None, **others):
         with pytest.raises(NotImplementedError, match=match):

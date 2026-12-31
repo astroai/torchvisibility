@@ -46,6 +46,9 @@ A row is one pair of antennas at one time.
   are right as they are.
 - A UVFITS file without the table `AIPS AN`, such as those of GILDAS (IRAM), has only numbers of antennas in its rows.
   Then `antenna_names` are these numbers, and `antenna_positions` are NaN.
+- Many UVFITS files of VLBI until 2010 have mirrored positions of antennas, with the second axis to the west, and do
+  not say so with `XYZHAND`. `uvw` tells it, because it is the difference of two positions as the source sees it. This
+  library looks at 32 rows of such files, and `antenna_positions` are right. casacore and Astropy give them as they are.
 - Version 4 has a grid of times and baselines, and rows go through it with the baselines first. The grid can have places
   that nobody observed. Their numbers are NaN, and **their flags are True here**, although the file does not flag them.
 - `part[rows]` takes a number, a slice, or numbers or booleans in a list or a tensor. A list with one number is still a
@@ -70,6 +73,8 @@ they were at first.
   Neither is applied: `field_directions` is the place in the catalog.
 - If UVFITS does not name the frame, the year in `EPOCH` tells it, as the FITS standard says: `B1950` for 1950, `J2000` for
   2000, `FK5 at 2015.25` for such a year, and `ICRS` if there is no year at all.
+- If UVFITS does not say with `SPECSYS` for whom its frequencies are right, the older `VELREF` can say it: `TOPO` for the
+  observer. For every other number, `frequency_frame` is empty.
 - The ephemeris may not say its frame. CASA takes `APP` then, XRADIO `ICRS`, and `field_frames` is empty.
 - If there is no ephemeris, or it does not reach the time, reading `direction` is an error and `field_directions` is NaN.
   Everything else can be read. A damaged ephemeris is an error for all that is known about the fields.
@@ -116,7 +121,7 @@ and uvw come from the same group.
 These are errors that say what the file has, because the numbers would be wrong or a guess:
 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
-- UVFITS with a lower sideband, or with left-handed positions of antennas;
+- UVFITS with a lower sideband, or with left-handed positions of antennas around a centre that is not that of the Earth;
 - [storage managers](storage.md) that are hardly used: `Adios2StMan`, `VirtualTaQLColumn`;
 - Zarr with other filters than `shuffle`, or with several compressors after another;
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes
