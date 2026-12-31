@@ -6,7 +6,7 @@ how to work on it, and [docs/conventions.md](docs/conventions.md) what the numbe
 - **What it is.** Measurement Sets of versions 2 and 4, UVFITS and UVH5 into tensors and back, in Rust, without casacore,
   HDF5 and NumPy. It stands on [bolide](https://github.com/astroai/bolide), on torchzarr for version 4, on torchhdf5 for
   UVH5, and on torchfits 2.0 for UVFITS. `Cargo.toml` has the commits.
-- **State.** 1,267 tests pass and 3 are skipped on Linux, with all public observations of `corpus.toml`. It is not on
+- **State.** 1,269 tests pass and 3 are skipped on Linux, with all public observations of `corpus.toml`. It is not on
   PyPI.
 
 ## What came at the end of 2026

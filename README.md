@@ -70,8 +70,9 @@ If another program writes to a file during a read, all of it is read again, so t
 file. There is an error if the changes do not stop, and if another observation has taken the place of the open one. In
 Zarr, this holds for each chunk. In the other formats, all quantities of one read are from the same version. A program
 that changes something with several writes can leave it half done between them, and nobody else can know that. Only
-writes to a mapping of the file, and those past the memory of the system (`O_DIRECT`), can go unnoticed. What is missing
-in a file is an error too, and never zeros.
+writes to a mapping of the file, and those past the memory of the system (`O_DIRECT`), can go unnoticed. On macOS and
+Windows, so can writes over the old bytes of a file while they are read. A new file in the place of the old one is safe
+everywhere. What is missing in a file is an error too, and never zeros.
 
 A file in UVH5 that a program has open to write, or has never closed, is an error, as with h5py.
 `tv.open(path, while_written=True)` reads what is in it so far, for example while a correlator still adds rows. An

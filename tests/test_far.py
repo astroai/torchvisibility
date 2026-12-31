@@ -259,13 +259,11 @@ def test_few_round_trips_for_uvfits(server):
 
 def test_a_long_file_of_a_table(server, tmp_path):
     """Files over a megabyte do not come as a whole."""
-    from casacore.tables import makearrcoldesc, makescacoldesc, maketabdesc
-    from casacore.tables import table as open_table
-
+    ct = pytest.importorskip("casacore.tables")
     options = {"datamanagertype": "StandardStMan"}
-    columns = [makescacoldesc("A", 0.0, **options), makearrcoldesc("B", 0, ndim=1, **options)]
-    columns += [makescacoldesc("C", "", datamanagertype="IncrementalStMan")]
-    with open_table(str(tmp_path / "t"), maketabdesc(columns), nrow=300_000, ack=False) as table:
+    columns = [ct.makescacoldesc("A", 0.0, **options), ct.makearrcoldesc("B", 0, ndim=1, **options)]
+    columns += [ct.makescacoldesc("C", "", datamanagertype="IncrementalStMan")]
+    with ct.table(str(tmp_path / "t"), ct.maketabdesc(columns), nrow=300_000, ack=False) as table:
         table.putcol("A", np.arange(300_000.0))
         table.putcol("C", [str(i // 5) for i in range(300_000)])
         for row in range(0, 300_000, 1000):
@@ -283,8 +281,7 @@ def test_a_long_file_of_a_table(server, tmp_path):
 
 
 def test_tables(server, tmp_path):
-    from casacore.tables import table as open_table
-
+    ct = pytest.importorskip("casacore.tables")
     address, near = link(server, TABLE), tv.Table(TABLE)
     far = tv.Table(address)
     assert far.path == address and far.subtables == near.subtables and len(far) == len(near)
@@ -294,7 +291,7 @@ def test_tables(server, tmp_path):
     with pytest.raises(FileNotFoundError, match=r"table\.dat"):
         tv.Table(server / "nothing")
     # The rows are in another table, next to this one.
-    with open_table(str(TABLE), ack=False) as table:
+    with ct.table(str(TABLE), ack=False) as table:
         table.selectrows([3, 5]).copy(str(tmp_path / "few"))
     with pytest.raises(NotImplementedError, match="outside of what was opened"):
         tv.Table(server / "few")

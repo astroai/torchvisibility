@@ -35,6 +35,8 @@ OBSERVATIONS |= {"dysco": OBSERVATIONS["table"]}
 COPIES, SECONDS = 150, 30
 # What an error of this library looks like in Python. Anything else, such as a panic of Rust, ends the test.
 ERRORS = (OSError, ValueError, NotImplementedError, MemoryError)
+# Other systems than Linux do not tell of a write while it goes on. The README says so.
+only_linux = pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a write that goes on")
 
 
 @pytest.fixture(params=OBSERVATIONS)
@@ -121,6 +123,7 @@ def test_an_end_that_goes_missing_later_is_an_error(copy, question):
         part.read(threads=1, **question)
 
 
+@only_linux
 def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
     """The system can bring zeros for the end of a file that is cut off during a read, and the size tells nothing later."""
     parts = tv.open(copy, library=None).parts
@@ -153,6 +156,7 @@ def test_a_file_that_is_cut_off_and_written_again_never_gives_zeros(copy):
     assert (wrong, answers() == right) == (0, True)
 
 
+@only_linux
 def test_opening_while_files_are_cut_off(copy):
     """Files of any kind, not only those with visibilities. Each answer is right, or an error."""
 
@@ -191,16 +195,17 @@ def test_opening_while_files_are_cut_off(copy):
     assert answer() == right
 
 
-def test_a_write_in_the_middle_of_a_read(tmp_path):
+@only_linux
+@pytest.mark.parametrize("copy", ["uvfits"], indirect=True)
+def test_a_write_in_the_middle_of_a_read(copy):
     """Several threads read this file, and each part of it is right on its own. All of them have to be of one version."""
-    path = shutil.copy(OBSERVATIONS["uvfits"], tmp_path)
-    part = tv.open(path, library="numpy").parts[0]
-    one = pathlib.Path(path).read_bytes()
+    part = tv.open(copy, library="numpy").parts[0]
+    one = copy.read_bytes()
     # What is behind the headers and the parameters of the first groups are numbers in any case.
     start = len(one) // 10
     other = one[:start] + bytes(byte ^ 1 for byte in one[start:])
     chance, right = random.Random(1), []
-    with open(path, "r+b", buffering=0) as opened:
+    with open(copy, "r+b", buffering=0) as opened:
 
         def write(content, delay=0.0):
             time.sleep(delay)
@@ -262,6 +267,7 @@ def test_a_table_that_was_replaced_is_an_error(copy):
         part.read(quantities=["flags"])
 
 
+@only_linux
 def test_a_shard_whose_chunks_change_places(tmp_path):
     """Its table can be from before the change, and the chunks from after it. Nothing in them tells."""
     count = 4000

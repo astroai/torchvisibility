@@ -8,12 +8,17 @@ import pytest
 import torch
 import torchvisibility as tv
 from astropy.io import fits
-from casacore import tables as ct
 from conftest import DATA
+
+try:
+    from casacore import tables as ct
+except ImportError:  # Nobody has built it for Windows.
+    ct = None
 
 xradio = pytest.importorskip("xradio.measurement_set")
 check = pytest.importorskip("xradio.schema.check")
 RANDOM = np.random.default_rng(6)
+needs_casacore = pytest.mark.skipif(ct is None, reason="casacore is not here")
 TABLES = [
     "SNR_G55_10s.split.ms",
     "small_meerkat.ms",
@@ -225,6 +230,7 @@ def test_measurement_sets_v2_stay_the_same(name, tmp_path):
         assert [after.field_names[i] for i in numbers[0]] == [before.field_names[i] for i in numbers[1]]
 
 
+@needs_casacore
 @pytest.mark.parametrize("name", [TABLES[0], TABLES[4], TABLES[6]])
 def test_casacore_finds_all_that_the_standard_demands(name, tmp_path):
     path = str(tmp_path / "new.ms")
@@ -332,6 +338,7 @@ def test_a_selection_is_a_part():
         some.select([500])
 
 
+@needs_casacore
 def test_tensors_take_the_place_of_what_a_file_has(tmp_path):
     source = tv.open(there(TABLES[0]))
     part = source.parts[0].select(slice(0, 2000))
@@ -354,6 +361,7 @@ def test_tensors_take_the_place_of_what_a_file_has(tmp_path):
         assert "CORRECTED_DATA" not in table.colnames()
 
 
+@needs_casacore
 def test_tensors_of_several_parts_become_a_measurement_set_v2(tmp_path):
     given = [tensors(), tensors(channels=3, polarizations=("XX", "YY")), tensors(rows=30)]
     given[2]["mixed_polarizations"] = {

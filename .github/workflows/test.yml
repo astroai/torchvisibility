@@ -38,7 +38,9 @@ jobs:
       - if: runner.os != 'Windows'
         run: pytest -n 4
       - if: runner.os == 'Windows'
-        run: pytest -n 4 tests/test_far.py tests/test_ms4.py tests/test_stubs.py tests/test_uvh5.py tests/test_zarr.py
+        run: |
+          pytest -n 4 tests/test_engines.py tests/test_far.py tests/test_ms4.py tests/test_new.py tests/test_stubs.py \
+            tests/test_uvfits.py tests/test_uvh5.py tests/test_zarr.py
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4
         with:
