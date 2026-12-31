@@ -53,14 +53,15 @@ def texts(package, names):
 
 
 def licence(package, all_of_them):
-    """The names of its licences, and their texts. A small part of a larger project can have its text there."""
+    """The names of its licences, and their texts. The one of Apache is the same for everybody, so for a package that only
+    names it, the text of another one is right."""
     offers = [offer.split(" AND ") for offer in (package["license"] or "").replace("/", " OR ").split(" OR ")]
     offers = [offer for offer in offers if set(offer) <= set(ALLOWED)]
     if not offers:
         sys.exit(f"{package['name']} {package['version']}: a wheel cannot have {package['license']!r}")
     names = min(offers, key=lambda offer: ALLOWED.index(offer[0]))
-    project = [other for other in all_of_them if other["repository"] and other["repository"] == package["repository"]]
-    found = next(filter(None, (texts(other, names) for other in [package, *project])), None)
+    same = [other for other in all_of_them if names == other["license"].split(" AND ") == ["Apache-2.0"]]
+    found = next(filter(None, (texts(other, names) for other in [package, *same])), None)
     if not found:
         sys.exit(f"{package['name']} {package['version']} has no text of its licence")
     return " AND ".join(names), found
