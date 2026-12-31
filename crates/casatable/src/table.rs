@@ -10,22 +10,29 @@ use bolide_base::{Array, DType, Element, Error, Result, pool, publish, slow, ste
 use bolide_gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
+use crate::compact::{AntennaPairs, StokesI, Uvw};
 use crate::create::{Cells, NewColumn, storage};
 use crate::description::{ColumnDescription, Manager, Plain, TableFile};
 use crate::dysco::Dysco;
+use crate::engines::{self, Engine, Forward};
 use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
 use crate::incremental::Incremental;
 use crate::lock::{Locked, rows_in_lock};
 use crate::manager::{Context, Lazy, StorageManager};
 use crate::record::{Record, Value};
+use crate::sisco::Sisco;
 use crate::standard::Standard;
 use crate::tiled::Tiled;
+use crate::whole::Whole;
 
 /// So many bytes of a result are the work of one thread at a time.
 const PART: usize = 1 << 21;
 /// Tables that refer to each other. No real ones come close.
 const DEEPEST: usize = 20;
+
+/// The one storage manager whose rows depend on those before them.
+const SISCO: &str = "SiscoStMan";
 
 /// Nobody needs more strings than this at once, and a damaged table can claim to have them.
 const MOST_STRINGS: usize = 1 << 26;
@@ -67,6 +74,8 @@ struct Bound {
     context: Context,
     columns: Vec<Arc<ColumnDescription>>,
     hypercolumns: Arc<Record>,
+    /// Those of the table.
+    keywords: Arc<Record>,
     open: Lazy<Box<dyn StorageManager>>,
 }
 
@@ -81,6 +90,20 @@ impl Bound {
                     Box::new(Tiled::open(context, manager, columns, &self.hypercolumns)?)
                 }
                 "DyscoStMan" => Box::new(Dysco::open(context, columns)?),
+                "StManAipsIO" => Box::new(Whole::open(context, columns)?),
+                "AntennaPairStMan" => Box::new(AntennaPairs::open(context, columns)?),
+                "UvwStMan" => Box::new(Uvw::open(context, columns)?),
+                "StokesIStMan" => Box::new(StokesI::open(context, columns)?),
+                SISCO => Box::new(Sisco::open(context, columns)?),
+                "ForwardColumnEngine" => Box::new(Forward::open(context, columns, None)?),
+                "ForwardColumnIndexedRowEngine" => {
+                    let mut fields = self.keywords.fields.iter();
+                    let rows = fields.find(|(name, _)| name.starts_with("_ForwardColumn_RowName"));
+                    let rows = rows.and_then(|(_, value)| value.as_str());
+                    let rows = rows.ok_or_else(|| damaged!("no keyword says which rows are meant"))?;
+                    Box::new(Forward::open(context, columns, Some(rows.to_owned()))?)
+                }
+                kind if engines::is_engine(kind) && columns.len() == 1 => Box::new(Engine::open(kind, &columns[0])?),
                 kind => {
                     return Err(unsupported!(
                         "it is written with {kind}, which this version does not read"
@@ -191,7 +214,7 @@ impl Table {
             Err(Error::Missing(_)) => None,
             lock => rows_in_lock(&lock?)?,
         };
-        let hypercolumns = Arc::new(plain.hypercolumns);
+        let (hypercolumns, keywords) = (Arc::new(plain.hypercolumns), Arc::new(plain.keywords));
         let bind = |manager: Manager| Bound {
             context: Context {
                 folder: folder.clone(),
@@ -204,6 +227,7 @@ impl Table {
                 .map(|&column| plain.columns[column].clone())
                 .collect(),
             hypercolumns: hypercolumns.clone(),
+            keywords: keywords.clone(),
             open: Lazy::default(),
             manager,
         };
@@ -214,7 +238,7 @@ impl Table {
         };
         let content = Content::Plain(managers);
         Ok(Inner {
-            keywords: plain.keywords,
+            keywords: (*keywords).clone(),
             columns: plain.columns,
             rows,
             content,
@@ -529,6 +553,28 @@ impl Column {
         bound.map(|bound| bound.manager.kind.as_str())
     }
 
+    /// Whether a storage manager for which this is right has some of the values.
+    fn has_manager(&self, is: &dyn Fn(&str) -> bool) -> Result<bool> {
+        match &self.table.0.content {
+            Content::Plain(_) => Ok(self.manager().is_some_and(is)),
+            Content::Reference { parent, names, .. } => parent.column(&names[self.number])?.has_manager(is),
+            Content::Concatenated { tables, .. } => {
+                let mut columns = tables.iter().map(|(_, table)| table.column(&self.description().name));
+                columns.try_fold(false, |found, column| Ok(found || column?.has_manager(is)?))
+            }
+        }
+    }
+
+    /// Whether the values are made from other columns.
+    pub(crate) fn is_made_from_others(&self) -> Result<bool> {
+        self.has_manager(&engines::is_engine)
+    }
+
+    /// Whether the values are in another table, which this one names.
+    pub(crate) fn is_forwarded(&self) -> Result<bool> {
+        self.has_manager(&|kind| kind.starts_with("ForwardColumn"))
+    }
+
     /// The shape of the cell in a row, with the slowest axis first. A scalar has no axes. Without a shape, nobody wrote
     /// the cell.
     pub fn shape(&self, row: u64) -> Result<Option<Vec<usize>>> {
@@ -603,6 +649,9 @@ impl Column {
         if out.is_empty() {
             return Ok(());
         }
+        if self.has_manager(&|kind| kind == SISCO)? {
+            return self.read_in_order(rows, section, out, threads);
+        }
         if out.len() < PART {
             return self.read_part(rows, section, Goal::Read(out));
         }
@@ -645,6 +694,24 @@ impl Column {
             |i| drop(self.read_part(&part(i), section, Goal::Ask)),
             |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, goal(out)),
         )
+    }
+
+    /// Read rows that depend on those before them. Threads that begin with a part each would only wait for each other.
+    fn read_in_order(&self, rows: &Rows, section: &Section, out: &mut [u8], threads: usize) -> Result<()> {
+        if let Content::Plain(_) = &self.table.0.content {
+            let mut read = || {
+                let (manager, place) = self.bound()?;
+                manager.read_in_order(&self.table, place, rows, section, out, threads)
+            };
+            return read().map_err(|error| self.explain(error));
+        }
+        let (row_bytes, mut out) = (out.len() / rows.len(), out);
+        for (column, rows) in self.behind(rows)? {
+            let (part, rest) = out.split_at_mut(rows.len() * row_bytes);
+            column.read_once(&rows, section, part, threads)?;
+            out = rest;
+        }
+        Ok(())
     }
 
     /// Write a section of the cell in each of these rows, from memory that has exactly that. The rows come first, and then
@@ -723,7 +790,7 @@ impl Column {
         self.table.steady_by(once, |array| steady::print(array.bytes()))
     }
 
-    fn rows_together(&self) -> Result<u64> {
+    pub(crate) fn rows_together(&self) -> Result<u64> {
         match &self.table.0.content {
             Content::Plain(_) => {
                 let (manager, place) = self.bound().map_err(|error| self.explain(error))?;

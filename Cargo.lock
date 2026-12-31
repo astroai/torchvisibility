@@ -107,6 +107,7 @@ dependencies = [
  "bolide-base",
  "bolide-far",
  "bolide-gather",
+ "libdeflater",
  "libm",
  "nix",
  "smallvec",

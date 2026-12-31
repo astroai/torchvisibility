@@ -74,7 +74,7 @@ impl Tiled {
         columns: &[Arc<ColumnDescription>],
         hypercolumns: &Record,
     ) -> Result<Tiled> {
-        let bytes = context.folder.read(&context.file(""))?;
+        let bytes = context.read("")?;
         let mut io = AipsIo::new(&bytes, true);
         let object = io.start(&manager.kind)?;
         if manager.kind != "TiledShapeStMan" {

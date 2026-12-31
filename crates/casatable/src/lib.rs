@@ -16,10 +16,12 @@
 mod aips;
 mod arrays;
 mod cells;
+mod compact;
 mod create;
 mod description;
 mod distribution;
 mod dysco;
+mod engines;
 mod error;
 mod far;
 mod folder;
@@ -28,9 +30,12 @@ mod lock;
 mod manager;
 mod put;
 mod record;
+mod sisco;
 mod standard;
 mod table;
 mod tiled;
+mod together;
+mod whole;
 
 pub use cells::{Rows, Section, Span};
 pub use create::{Cells, Draft, NewColumn, NewTable};

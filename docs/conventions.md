@@ -109,7 +109,7 @@ These are errors that say what the file has, because the numbers would be wrong 
 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
 - UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
-- storage managers that are hardly used: `StManAipsIO`, `MultiFile`, `Adios2`;
+- [storage managers](storage.md) that are hardly used: `Adios2StMan`, `VirtualTaQLColumn`;
 - Zarr with other filters than `shuffle`, or with several compressors after another;
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes
   a new number only there, and does not see these rows itself without it;

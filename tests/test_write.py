@@ -410,7 +410,7 @@ def test_new_tables(tmp_path):
         tv.Table.create(path, {"A": [1]})
     assert len(tv.Table.create(path, {"A": [1]}, overwrite=True)) == 1
     (tmp_path / "file").write_text("important")
-    with pytest.raises(ValueError, match="no table"):
+    with pytest.raises(ValueError, match="something else"):
         tv.Table.create(tmp_path / "file", {"A": [1]}, overwrite=True)
     with pytest.raises(ValueError, match="B has 2 rows, and the columns before have 1"):
         tv.Table.create(tmp_path / "b", {"A": [1], "B": [1, 2]})

@@ -108,7 +108,8 @@ def runs(table, name):
 
 def assert_same_keywords(ours, theirs):
     if isinstance(theirs, dict) and set(theirs) == {"array", "shape"}:  # an array of strings
-        theirs = np.array(theirs["array"], dtype=object).reshape(theirs["shape"])
+        # An empty array has no axes there.
+        theirs = np.array(theirs["array"], dtype=object).reshape(theirs["shape"] or [0])
     if isinstance(theirs, dict):
         assert list(ours) == list(theirs)
         for name in theirs:

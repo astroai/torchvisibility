@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use bolide_base::changing::Changing;
 use bolide_base::lock::Lock;
+use bolide_base::steady::steady;
 use bolide_base::system::FileExt;
 use bolide_base::{Error, Result};
 use bolide_gather::{Block, Encoding, Goal, Origin};
@@ -13,6 +15,7 @@ use crate::folder::Folder;
 use crate::put::put;
 use crate::record::DataType;
 use crate::table::Table;
+use crate::together;
 
 /// Reads the columns of one storage manager. Columns are counted within it.
 ///
@@ -47,6 +50,20 @@ pub(crate) trait StorageManager: Send + Sync {
         ))
     }
 
+    /// The same as [`read`](Self::read) for a manager whose rows depend on those before them, and which has to know about
+    /// all of them at once.
+    fn read_in_order(
+        &self,
+        _table: &Table,
+        _column: usize,
+        _rows: &Rows,
+        _section: &Section,
+        _out: &mut [u8],
+        _threads: usize,
+    ) -> Result<()> {
+        unreachable!("only managers of this kind are asked")
+    }
+
     /// The strings of every cell.
     fn strings(&self, table: &Table, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>>;
 
@@ -68,7 +85,33 @@ impl Context {
     }
 
     pub fn open(&self, suffix: &str) -> Result<Arc<dyn Origin>> {
-        self.folder.open(&self.file(suffix))
+        let name = self.file(suffix);
+        match self.folder.open(&name) {
+            // It may be in a file with all others.
+            Err(Error::Missing(text)) => together::open(&*self.folder, &name)?.ok_or(Error::Missing(text)),
+            file => file,
+        }
+    }
+
+    /// All bytes of a file.
+    pub fn read(&self, suffix: &str) -> Result<Vec<u8>> {
+        steady(|| {
+            let file = self.open(suffix)?;
+            let bytes = file.read_range(0..file.size());
+            // It may be longer by now.
+            file.check()?;
+            bytes
+        })
+    }
+
+    /// Open a file to write into it.
+    fn change(&self, name: &str) -> Result<Changing> {
+        match self.folder.change(name) {
+            Err(Error::Missing(_)) if self.folder.open(together::NAME).is_ok() => {
+                Err(unsupported!("a table with all files in one can only be read"))
+            }
+            file => file,
+        }
     }
 
     /// Write values into a file that is there.
@@ -81,7 +124,7 @@ impl Context {
         threads: usize,
     ) -> Result<()> {
         let name = self.file(suffix);
-        let file = self.folder.change(&name)?;
+        let file = self.change(&name)?;
         let written = file.metadata().map_err(|error| damaged!("{error}"));
         let written = written.and_then(|about| put(&file, about.len(), encoding, blocks, values, threads));
         written.map_err(|error| error.at(name))
@@ -92,7 +135,7 @@ impl Context {
     /// Write bytes that are ready, each from a place on.
     pub fn write(&self, suffix: &str, pieces: &[(u64, &[u8])]) -> Result<()> {
         let name = self.file(suffix);
-        let file = self.folder.change(&name)?;
+        let file = self.change(&name)?;
         let write = |&(at, bytes): &(u64, &[u8])| file.write_all_at(bytes, at);
         pieces
             .iter()
@@ -103,7 +146,7 @@ impl Context {
     /// Write a file anew that others may have open, and find it changed then.
     pub fn replace(&self, suffix: &str, bytes: &[u8]) -> Result<()> {
         let name = self.file(suffix);
-        let file = self.folder.change(&name)?;
+        let file = self.change(&name)?;
         let written = file
             .write_all_at(bytes, 0)
             .and_then(|()| file.set_len(bytes.len() as u64));

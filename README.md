@@ -108,7 +108,7 @@ group["weather_xds/TEMPERATURE"][...]
 | crate | what it does |
 | --- | --- |
 | `torchvisibility` | observations of all formats; the feature `python` adds the module |
-| `casatable` | tables of casacore, with standard, incremental, tiled and Dysco storage managers |
+| `casatable` | tables of casacore, with [nearly all](docs/storage.md) of its storage managers |
 
 ```rust,no_run
 use torchvisibility::Observation;

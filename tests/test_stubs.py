@@ -15,7 +15,7 @@ def test_the_stubs_name_what_is_there():
         if isinstance(node, ast.ClassDef)
     }
     functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
-    assert set(stubs) | functions == {name for name in tv.__all__ if name not in ("open", "functional")}
+    assert set(stubs) | functions == {name for name in tv.__all__ if name not in ("open", "from_tensors", "functional")}
     for name, wanted in stubs.items():
         found = {part for part in vars(getattr(_core, name)) if not part.startswith("_")}
         assert {part for part in wanted if not part.startswith("_")} == found, name
