@@ -2,10 +2,12 @@
 
 import pickle
 
+import h5py
 import numpy as np
 import pytest
 import torch
 import torchvisibility as tv
+from astropy.io import fits
 from casacore import tables as ct
 from conftest import DATA
 
@@ -72,24 +74,35 @@ def assert_same(ours, theirs, data=None, without=()):
                 np.testing.assert_array_equal(a[quantity], b[quantity], err_msg=quantity)
 
 
-def sorted_rows(observation, data=0):
+def sorted_rows(observation, data=0, joined=False):
     """All measured rows by their frequencies and polarizations, in the order of times and antennas. Formats can cut an
-    observation into other parts."""
+    observation into other parts, and have polarizations in another order. If all parts are `joined`, some rows are only
+    there because of another part, and have no visibilities."""
     found = {}
     for part in observation.parts:
         rows = measured(part, part.data[data])
-        found.setdefault((*part.frequencies, *part.polarizations), []).append(rows)
+        order = np.argsort(part.polarizations)
+        for name in ("vis", "flags", "weights"):
+            if name in rows:
+                rows[name] = rows[name][..., order]
+        if joined:
+            some = ((rows["vis"] != 0) | ~rows["flags"] | (rows.get("weights", 1) != 0)).any((1, 2))
+            rows = {name: values[some] for name, values in rows.items()}
+        key = (*part.frequencies, *np.array(part.polarizations)[order])
+        found.setdefault(key, []).append(rows)
     for key, parts in found.items():
         names = set.intersection(*(set(part) for part in parts))
         rows = {name: np.concatenate([part[name] for part in parts]) for name in names}
         first = rows["vis"].reshape(len(rows["vis"]), -1)[:, 0]
-        order = [first.imag, first.real, rows["scan"], rows["antenna2"], rows["antenna1"], rows["time"]]
+        # The last one counts most. Some formats have no scans.
+        order = [first.imag, first.real, *([rows["scan"]] if "scan" in rows and not joined else [])]
+        order += [rows["antenna2"], rows["antenna1"], rows["time"]]
         order = np.lexsort([np.nan_to_num(values) for values in order])
         found[key] = {name: values[order] for name, values in rows.items()}
     return found
 
 
-def assert_same_rows(ours, theirs, data=0, without=(), tolerance=None):
+def assert_same_rows(ours, theirs, data=0, without=(), tolerance=None, joined=False):
     """Both have the same rows, in any order and any parts. If one has fewer digits, `tolerance` says how many for each
     quantity."""
     assert ours.telescope == theirs.telescope
@@ -97,16 +110,26 @@ def assert_same_rows(ours, theirs, data=0, without=(), tolerance=None):
     assert ours.antenna_mounts == theirs.antenna_mounts
     assert ours.time_scale == theirs.time_scale
     assert set(ours.field_frames) == set(theirs.field_frames)
-    ours, theirs = sorted_rows(ours, data), sorted_rows(theirs, data)
-    assert ours.keys() == theirs.keys()
-    for key, wanted in theirs.items():
-        missing = wanted.keys() - ours[key].keys()
+    np.testing.assert_allclose(ours.antenna_positions, theirs.antenna_positions, atol=1e-7)
+    ours, theirs = sorted_rows(ours, data, joined), sorted_rows(theirs, data, joined)
+    assert len(ours) == len(theirs)
+    for (key, found), (other, wanted) in zip(sorted(ours.items()), sorted(theirs.items()), strict=True):
+        # FITS adds the first frequency to all of them, so the last digits can be others.
+        assert key == pytest.approx(other, rel=1e-15) if joined else key == other
+        missing = wanted.keys() - found.keys()
         # A single dish has none, and some formats have zeros for it.
         assert missing <= {"uvw", *without}
         assert "uvw" not in missing or (wanted["uvw"] == 0).all()
         for name in wanted.keys() - missing - set(without):
-            tolerances = (tolerance or {}).get(name, 0)
-            np.testing.assert_allclose(ours[key][name], wanted[name], rtol=0, atol=tolerances, err_msg=name)
+            most = (tolerance or {}).get(name, 0)
+            np.testing.assert_allclose(found[name], wanted[name], rtol=0, atol=most, err_msg=name)
+
+
+# How many digits stay: times are Julian Dates, and FITS has all in degrees, seconds of light and numbers of 32 bits.
+JOINED = {
+    ".uvh5": {"time": 3e-5},
+    ".uvfits": {"time": 2e-6, "uvw": 1e-7, "integration_time": 1e-4, "direction": 1e-15},
+}
 
 
 @pytest.mark.parametrize("name", TABLES + STORES)
@@ -125,6 +148,70 @@ def test_everything_becomes_a_measurement_set_v4(name, tmp_path):
     after.write(tmp_path / "back.ms")
     for data in range(len(before.parts[0].data)):
         assert_same_rows(tv.open(tmp_path / "back.ms", "numpy"), before, data)
+
+
+@pytest.mark.parametrize("ending", JOINED)
+@pytest.mark.parametrize(
+    "name",
+    [
+        *TABLES,
+        *STORES,
+        "rasg/visibility_data/VLBA/mojave.uvfits",
+        "rasg/visibility_data/MWA/1133866760.uvfits",
+        "rasg/visibility_data/Simulated/simulated_bda_file.uvh5",
+        "rasg/visibility_data/HERA/zen.2458432.34569.uvh5",
+    ],
+)
+def test_everything_becomes_a_single_file(name, ending, tmp_path):
+    before = small(tv.open(there(name), "numpy"), 500)
+    if ending == ".uvfits":
+        # All parts have as many channels there.
+        before = before.with_parts([part for part in before.parts if part.shape[1] == before.parts[0].shape[1]])
+        if set(before.field_frames) == {"AZEL"}:
+            with pytest.raises(NotImplementedError, match='UVFITS cannot have directions in the frame "AZEL"'):
+                before.write(tmp_path / "new.uvfits")
+            return
+    before.write(tmp_path / f"new{ending}")
+    after = tv.open(tmp_path / f"new{ending}", "numpy")
+    assert (after.format, len(after.parts)) == (ending[1:].upper(), len(before.parts))
+    assert_same_rows(after, before, without=("scan",), tolerance=JOINED[ending], joined=True)
+    # What has been in such a file once stays as it is.
+    after.write(tmp_path / f"again{ending}")
+    assert_same_rows(tv.open(tmp_path / f"again{ending}", "numpy"), after, tolerance=JOINED[ending], joined=True)
+
+
+@pytest.mark.parametrize("ending", JOINED)
+@pytest.mark.parametrize("name", ["SNR_G55_10s.split.ms", "small_meerkat.ms", "small_lofar.ms"])
+@pytest.mark.filterwarnings("ignore")
+def test_pyuvdata_finds_the_same_in_a_new_file(name, ending, tmp_path):
+    pyuvdata = pytest.importorskip("pyuvdata")
+    ours, theirs = pyuvdata.UVData(), pyuvdata.UVData()
+    theirs.read(str(there(name)), data_column="DATA", check_autos=False)
+    tv.open(there(name)).write(tmp_path / f"new{ending}")
+    ours.read(str(tmp_path / f"new{ending}"), check_autos=False)
+    ours.reorder_pols("AIPS")
+    theirs.reorder_pols("AIPS")
+    order, other = (np.lexsort((uv.ant_2_array, uv.ant_1_array, uv.time_array.round(8))) for uv in (ours, theirs))
+    # Its own reader of tables gives antennas the numbers of their places too, but does not begin where we do in FITS.
+    start = ours.telescope.antenna_numbers.min()
+    for name in ("ant_1_array", "ant_2_array"):
+        np.testing.assert_array_equal(getattr(ours, name)[order] - start, getattr(theirs, name)[other])
+    for name in ("data_array", "flag_array", "nsample_array"):
+        np.testing.assert_array_equal(getattr(ours, name)[order], getattr(theirs, name)[other], err_msg=name)
+    np.testing.assert_allclose(ours.integration_time[order], theirs.integration_time[other], rtol=1e-7)
+    np.testing.assert_allclose(ours.uvw_array[order], theirs.uvw_array[other], rtol=0, atol=1e-7)
+    np.testing.assert_allclose(ours.time_array[order], theirs.time_array[other], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(ours.freq_array, theirs.freq_array, rtol=1e-15)
+    np.testing.assert_allclose(ours.channel_width, theirs.channel_width, rtol=1e-7)
+    np.testing.assert_array_equal(ours.flex_spw_id_array - ours.spw_array[0], theirs.flex_spw_id_array)
+    # What it calculates with tables about the wobble of the Earth is at most a second of arc away.
+    ra, dec, angle = ours.phase_center_app_ra, ours.phase_center_app_dec, ours.phase_center_frame_pa
+    ours._set_app_coords_helper()
+    second = np.radians(1 / 3600)
+    assert np.abs((np.exp(1j * ra) - np.exp(1j * ours.phase_center_app_ra)) * np.cos(dec)).max() < second
+    assert np.abs(dec - ours.phase_center_app_dec).max() < second
+    # Its angle is that of a line of half a degree, which close to the pole is another one.
+    assert np.abs(np.angle(np.exp(1j * (angle - ours.phase_center_frame_pa)))).max() < 500 * second
 
 
 @pytest.mark.parametrize("name", TABLES)
@@ -311,6 +398,127 @@ def test_tensors_of_several_parts_become_a_measurement_set_v2(tmp_path):
         kinds = feeds.getcol("POLARIZATION_TYPE")
         kinds = kinds["array"] if isinstance(kinds, dict) else kinds
         assert np.reshape(kinds, (5, 2)).tolist()[0] in (["R", "L"], ["X", "Y"])
+
+
+@pytest.mark.parametrize("ending", JOINED)
+def test_parts_share_their_rows(ending, tmp_path):
+    """What one part does not have has a flag and no weight, in every way in which parts can differ."""
+    given = [tensors(), tensors(polarizations=("YY", "XX"))]
+    given[1]["frequencies"] += 1e8
+    for name in ("time", "uvw", "antenna1", "antenna2", "integration_time", "field"):
+        given[1][name] = given[0][name]
+    # The second one has none of the first time, two rows with another length in between, and one of its own at the end.
+    given[1] = {name: values[15:] if len(values) == 60 else values for name, values in given[1].items()}
+    given[1]["uvw"] = given[1]["uvw"].copy()
+    given[1]["uvw"][3:5] += 1
+    given[1]["time"] = np.append(given[1]["time"][:-1], 5.2e9)
+    observation(given).write(tmp_path / f"new{ending}")
+    found = [part.read(quantities=part.quantities) for part in tv.open(tmp_path / f"new{ending}", "numpy").parts]
+    names = tv.open(tmp_path / f"new{ending}", "numpy").parts[0].polarizations
+    assert sorted(names) == ["XX", "XY", "YX", "YY"]
+    assert found[0]["vis"].shape == found[1]["vis"].shape == (60 + 2 + 1, 7, 4)
+    time = found[0]["time"]
+    np.testing.assert_array_equal(time, found[1]["time"])
+    assert (np.diff(time) >= 0).all()
+    for part, own in zip(given, found, strict=True):
+        there = (own["weights"] != 0).any((1, 2))
+        assert there.sum() == len(part["time"])
+        places = [names.index(name) for name in part["polarizations"]]
+        # Rows at one time are in the order in which they came first.
+        order = np.lexsort((own["antenna2"][there], own["antenna1"][there], time[there].round(3)))
+        wanted = np.lexsort((part["antenna2"], part["antenna1"], part["time"]))
+        for name in ("vis", "flags", "weights"):
+            values = own[name][there][order]
+            np.testing.assert_array_equal(values[..., places], part[name][wanted], err_msg=name)
+            others = np.delete(values, places, -1)
+            assert (others == (name == "flags")).all()
+        np.testing.assert_allclose(own["uvw"][there][order], part["uvw"][wanted], atol=1e-7)
+        assert own["flags"][~there].all() and not own["vis"][~there].any()
+
+
+def test_numbers_of_64_bits_stay(tmp_path):
+    given = tensors()
+    given["vis"] = given["vis"].astype("c16") + 1e-12
+    observation([given]).write(tmp_path / "new.uvh5")
+    np.testing.assert_array_equal(tv.open(tmp_path / "new.uvh5", "numpy").parts[0][:]["vis"], given["vis"])
+
+
+def test_new_files_follow_their_standards(tmp_path):
+    """Other programs look at more than what we read."""
+    given = tensors(polarizations=("RR", "LR", "RL"))
+    given["frequencies"], given["channel_widths"] = given["frequencies"][::-1], -given["channel_widths"]
+    old = {"field_frames": "B1950", "antenna_mounts": ["ALT-AZ", "", "X-Y", "EQUATORIAL", "SPINNING"]}
+    made = observation([given], field_names=["it's", "target"], time_scale="TAI", **old)
+    made.write(tmp_path / "new.uvfits")
+    after = tv.open(tmp_path / "new.uvfits", "numpy")
+    assert after.antenna_mounts == ["ALT-AZ", "", "X-Y", "EQUATORIAL", ""]
+    assert (after.field_names, after.field_frames, after.time_scale) == (["it's", "target"], ["B1950"] * 2, "TAI")
+    # The polarization LL is between the others.
+    assert after.parts[0].polarizations == ["RR", "LL", "RL", "LR"]
+    np.testing.assert_allclose(after.parts[0].frequencies, given["frequencies"], rtol=1e-15)
+    np.testing.assert_array_equal(after.parts[0].channel_widths, given["channel_widths"])
+    with fits.open(tmp_path / "new.uvfits") as file:
+        file.verify("exception")
+        assert [hdu.name for hdu in file] == ["PRIMARY", "AIPS AN", "AIPS FQ", "AIPS SU"]
+        header, antennas, sources = file[0].header, file["AIPS AN"], file["AIPS SU"].data
+        assert (header["SPECSYS"], header["BUNIT"], header["DATE-OBS"]) == ("TOPOCENT", "UNCALIB", "2020-06-27")
+        assert (antennas.header["TIMESYS"], antennas.header["RDATE"]) == ("IAT", "2020-06-27")
+        data = file[0].data
+        np.testing.assert_array_equal(data["BASELINE"], 256 * (given["antenna1"] + 1) + given["antenna2"] + 1)
+        assert "".join(antennas.data["POLTYA"]) == "RRRRR" and "".join(antennas.data["POLTYB"]) == "LLLLL"
+        time = pytest.importorskip("astropy.time").Time("2020-06-27", scale="utc")
+        time.delta_ut1_utc = 0
+        assert antennas.header["GSTIA0"] == pytest.approx(time.sidereal_time("apparent", "greenwich").deg, abs=1e-4)
+        # In 70 years, the axis of the Earth has moved by a third of a degree.
+        assert 0.05 < np.abs(sources["DECAPP"] - sources["DECEPO"]).max() < 0.4
+    made.write(tmp_path / "new.uvh5")
+    assert tv.open(tmp_path / "new.uvh5").parts[0].frequency_frame == "TOPO"
+    with h5py.File(tmp_path / "new.uvh5") as file:
+        # Both have the same directions, and one also has the second that light needs around the Earth.
+        apparent = np.degrees([file["Header/phase_center_app_ra"][15], file["Header/phase_center_app_dec"][15]])
+        np.testing.assert_allclose(apparent % 360, [sources["RAAPP"][1], sources["DECAPP"][1] % 360], atol=2e-4)
+
+
+def test_some_things_have_no_place_in_a_format(tmp_path):
+    def fails(match, ending=".uvfits", parts=None, **others):
+        with pytest.raises(NotImplementedError, match=match):
+            observation(parts or [tensors()], **others).write(tmp_path / f"new{ending}")
+        assert list(tmp_path.iterdir()) == []
+
+    fails("one part has 7 channels and another one 3", parts=[tensors(), tensors(channels=3)])
+    uneven = tensors()
+    uneven["frequencies"][3] += 1e4
+    fails("not at equal steps", parts=[uneven])
+    fails("not as wide as the steps", parts=[tensors() | {"channel_widths": np.full(7, 5e5)}])
+    fails("frames J2000 and ICRS", field_frames=["J2000", "ICRS"])
+    fails("UTC or TAI", time_scale="TT")
+    other = tensors() | {"frequency_frame": "LSRK"}
+    for ending in JOINED:
+        fails('directions? in the frame "?GALACTIC', ending, field_frames="GALACTIC")
+        fails("only Measurement Sets have the polarization RX", ending, parts=[tensors(polarizations=("RX", "LY"))])
+        fails('the frames "TOPO" and "LSRK"', ending, parts=[tensors(), other])
+        pairs = {(a, b): ["RR", "RL", "LR", "LL"] for a in range(5) for b in range(a, 5)}
+        fails("antennas have different polarizations", ending, parts=[tensors() | {"mixed_polarizations": pairs}])
+
+
+@pytest.mark.parametrize("ending", JOINED)
+def test_a_file_only_replaces_one_of_its_format(ending, tmp_path):
+    path = tmp_path / f"new{ending}"
+    path.write_text("something of somebody, and more than nine letters")
+    with pytest.raises(OSError, match="something already"):
+        observation([tensors()]).write(path)
+    with pytest.raises(ValueError, match="something else"):
+        observation([tensors()]).write(path, overwrite=True)
+    assert path.read_text().startswith("something of somebody")
+    path.unlink()
+    first, second = observation([tensors()]), observation([tensors()])
+    first.write(path)
+    before = tv.open(path, "numpy")
+    second.write(path, overwrite=True)
+    # Whoever has opened the first one still has it.
+    np.testing.assert_array_equal(before.parts[0][:]["uvw"], before.parts[0][:]["uvw"])
+    assert_same_rows(tv.open(path, "numpy"), second, without=("scan",), tolerance=JOINED[ending], joined=True)
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_nothing_is_left_when_it_goes_wrong(tmp_path):

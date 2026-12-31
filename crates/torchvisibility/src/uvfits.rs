@@ -24,7 +24,7 @@ use crate::observation::{
     Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame, mounts,
 };
 
-const SPEED_OF_LIGHT: f64 = 299_792_458.0;
+pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
 const MJD: f64 = 2_400_000.5;
 const DAY: f64 = 86400.0;
@@ -39,8 +39,8 @@ const PART: usize = 1 << 21;
 const MOST_PARAMETERS: usize = 999;
 /// What we need of each table.
 const ANTENNAS: [&str; 5] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER", "MNTSTA"];
-/// What the numbers in MNTSTA mean.
-pub(crate) const MOUNTS: [&str; 7] = [
+/// What the numbers in MNTSTA mean. pyuvdata has added the last two.
+pub(crate) const MOUNTS: [&str; 8] = [
     "ALT-AZ",
     "EQUATORIAL",
     "ORBITING",
@@ -48,6 +48,7 @@ pub(crate) const MOUNTS: [&str; 7] = [
     "ALT-AZ+NASMYTH-R",
     "ALT-AZ+NASMYTH-L",
     "PHASED",
+    "FIXED",
 ];
 const FREQUENCIES: [&str; 4] = ["FRQSEL", "IF FREQ", "CH WIDTH", "SIDEBAND"];
 const SOURCES: [&str; 5] = ["ID. NO.", "SOURCE", "RAEPO", "DECEPO", "EPOCH"];
@@ -68,8 +69,8 @@ pub fn open(path: &Path) -> Result<Observation> {
 }
 
 /// Every FITS file consists of blocks with so many bytes, and those of a header have cards with so many.
-const BLOCK: u64 = 2880;
-const CARD: usize = 80;
+pub(crate) const BLOCK: u64 = 2880;
+pub(crate) const CARD: usize = 80;
 /// So much of a far file comes with its size, and so much of what follows the visibilities.
 const FIRST: u64 = 1 << 16;
 const REST: u64 = 1 << 20;
@@ -348,14 +349,25 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
     Ok(parts)
 }
 
+/// By the numbers 1 to 4, and then -1 to -8.
+const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
+
 pub fn polarization(code: f64) -> Result<String> {
-    const NAMES: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
     let place = match code as i64 {
         code @ 1..=4 => code - 1,
         code @ -8..=-1 => 3 - code,
         _ => return Err(unsupported!("there is no polarization with the number {code}")),
     };
-    Ok(NAMES[place as usize].to_owned())
+    Ok(POLARIZATIONS[place as usize].to_owned())
+}
+
+/// The number of a polarization.
+pub fn polarization_code(name: &str) -> Result<i64> {
+    match POLARIZATIONS.iter().position(|known| *known == name) {
+        Some(place @ 0..4) => Ok(place as i64 + 1),
+        Some(place) => Ok(3 - place as i64),
+        None => Err(unsupported!("only Measurement Sets have the polarization {name}")),
+    }
 }
 
 /// What all parts of a file share.

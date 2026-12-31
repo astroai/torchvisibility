@@ -1,13 +1,20 @@
 //! New files in all formats, from any observation.
 
+mod fits;
+mod joined;
 mod ms2;
 mod ms4;
+mod sky;
+mod uvfits;
+mod uvh5;
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
-use bolide_base::{Array, DType, Result};
+use bolide_base::{Array, DType, Error, Result};
 use casatable::{Rows, Span};
 
 use crate::error::{argument, unsupported};
@@ -40,15 +47,43 @@ impl Observation {
                 "the observation has no field, and every file says where the phases are zero"
             ));
         }
+        let path = path.as_ref();
         match how.format {
-            Format::MeasurementSet2 => ms2::write(self, path.as_ref(), how),
-            Format::MeasurementSet4 => ms4::write(self, path.as_ref(), how),
-            _ => Err(unsupported!("no new files of the format {}", how.format.name())),
+            Format::MeasurementSet2 => ms2::write(self, path, how),
+            Format::MeasurementSet4 => ms4::write(self, path, how),
+            Format::Uvfits => {
+                check_target(path, how.replaces, crate::uvfits::START)?;
+                uvfits::write(self, path, how)
+            }
+            Format::Uvh5 => {
+                check_target(path, how.replaces, crate::uvh5::START)?;
+                uvh5::write(self, path, how)
+            }
         }
     }
 }
 
+/// A new file only takes the place of one that begins as it does.
+fn check_target(path: &Path, replaces: bool, start: &[u8]) -> Result<()> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    if !replaces {
+        return Err(Error::File(format!("{}: there is something already", path.display())));
+    }
+    let mut found = vec![0; start.len()];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut found));
+    if read.is_err() || found != start {
+        return Err(argument!(
+            "{}: this is something else than what is to be written, and stays as it is",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The numbers of the rows of a part, without those that are only there to fill a grid.
+#[derive(Default)]
 struct Small {
     /// Where the others are in the part.
     rows: Vec<u64>,
@@ -142,19 +177,37 @@ impl Small {
         let is_there = |row: usize| !small.uvw[3 * row].is_nan() && !small.integration_time[row].is_nan();
         small.rows = (0..count).filter(|&row| is_there(row)).map(|row| row as u64).collect();
         if small.rows.len() < count {
-            let keep = &small.rows;
-            small.time = some(&small.time, 1, keep);
-            small.integration_time = some(&small.integration_time, 1, keep);
-            small.field = some(&small.field, 1, keep);
-            small.scan = some(&small.scan, 1, keep);
-            small.uvw = some(&small.uvw, 3, keep);
-            small.antennas = [some(&small.antennas[0], 1, keep), some(&small.antennas[1], 1, keep)];
+            let rows = std::mem::take(&mut small.rows);
+            small.keep(&rows);
+            small.rows = rows;
         }
         Ok(small)
     }
 
+    /// Only these, in this order.
+    fn keep(&mut self, rows: &[u64]) {
+        self.time = some(&self.time, 1, rows);
+        self.integration_time = some(&self.integration_time, 1, rows);
+        self.antennas = self.antennas.each_ref().map(|all| some(all, 1, rows));
+        self.field = some(&self.field, 1, rows);
+        self.scan = some(&self.scan, 1, rows);
+        self.uvw = some(&self.uvw, 3, rows);
+    }
+
+    /// One more at the end, which is a row of others.
+    fn push(&mut self, others: &Small, row: usize) {
+        self.time.push(others.time[row]);
+        self.integration_time.push(others.integration_time[row]);
+        for (all, others) in self.antennas.iter_mut().zip(&others.antennas) {
+            all.push(others[row]);
+        }
+        self.field.push(others.field[row]);
+        self.scan.push(others.scan[row]);
+        self.uvw.extend_from_slice(&others.uvw[3 * row..][..3]);
+    }
+
     fn len(&self) -> usize {
-        self.rows.len()
+        self.time.len()
     }
 }
 
@@ -209,6 +262,8 @@ impl Piece {
         let mut outputs = vec![(Quantity::Vis, vis, piece.vis.bytes_mut())];
         if part.has(Quantity::Flags, data) {
             outputs.push((Quantity::Flags, DType::Bool, piece.flags.bytes_mut()));
+        } else {
+            piece.flags.bytes_mut().fill(0);
         }
         if part.has(Quantity::Weights, data) {
             outputs.push((Quantity::Weights, weights, piece.weights.bytes_mut()));
@@ -230,6 +285,8 @@ struct Still {
     fields: Vec<(i32, Field)>,
     /// By the number of a field and the bits of a time, if it moves.
     places: HashMap<(i32, u64), i32>,
+    /// By the number of a field and the bits of a direction, because it can be at the same place for some time.
+    same: HashMap<(i32, [u64; 2]), i32>,
     /// Whether a field that moves in a straight line stays one.
     keeps_rates: bool,
 }
@@ -239,6 +296,7 @@ impl Still {
         Still {
             fields: Vec::new(),
             places: HashMap::new(),
+            same: HashMap::new(),
             keeps_rates,
         }
     }
@@ -259,18 +317,22 @@ impl Still {
             false => field.clone(),
             true => Field::new(field.name.clone(), field.direction_at(time)?, field.frame.clone()),
         };
-        // It can be at the same place for some time.
-        let same = self
-            .fields
-            .iter()
-            .rposition(|(other, there)| *other == number && *there == field);
-        let place = same.unwrap_or_else(|| {
-            self.fields.push((number, field));
-            self.fields.len() - 1
-        });
-        self.places.insert(key, place as i32);
-        Ok(place as i32)
+        let place = *self
+            .same
+            .entry((number, field.direction.map(f64::to_bits)))
+            .or_insert_with(|| {
+                self.fields.push((number, field));
+                self.fields.len() as i32 - 1
+            });
+        self.places.insert(key, place);
+        Ok(place)
     }
+}
+
+/// The middle of all antennas, which is where the telescope is for those who ask.
+fn middle(positions: &[[f64; 3]]) -> [f64; 3] {
+    let count = positions.len().max(1) as f64;
+    std::array::from_fn(|axis| positions.iter().map(|position| position[axis]).sum::<f64>() / count)
 }
 
 /// Both receptors of each antenna, as its polarizations say.

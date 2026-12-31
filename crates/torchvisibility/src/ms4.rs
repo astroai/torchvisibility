@@ -113,7 +113,10 @@ pub fn open(group: &Group) -> Result<Observation> {
         path: path.to_owned(),
         format: Format::MeasurementSet4.name(),
         telescope,
-        antennas: known.antennas,
+        antennas: Antennas {
+            mounts: mounts(&known.antennas.mounts),
+            ..known.antennas
+        },
         fields,
         scan_names,
         time_scale,

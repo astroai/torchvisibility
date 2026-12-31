@@ -24,12 +24,15 @@ use crate::convert::{Number, convert};
 use crate::error::{argument, damaged, unsupported};
 use crate::motion::{Directions, Motion};
 use crate::observation::{
-    Antennas, Field, Format, Later, Observation, Options, Part, Quantity, Reader, Selection, frame, mounts,
+    Antennas, Field, Format, Later, Observation, Options, Part, Quantity, Reader, Selection, frame, frequency_frame,
+    mounts,
 };
 
 /// The Julian Date at the beginning of the Modified Julian Date.
-const JULIAN: f64 = 2_400_000.5;
-const DAY: f64 = 86400.0;
+pub(crate) const JULIAN: f64 = 2_400_000.5;
+pub(crate) const DAY: f64 = 86400.0;
+/// The ellipsoid WGS84: its radius at the equator, and how much it is flattened.
+pub(crate) const EARTH: (f64, f64) = (6_378_137.0, 1.0 / 298.257_223_563);
 const FLOATS: [DType; 3] = [DType::Float16, DType::Float32, DType::Float64];
 const WHOLE: [DType; 8] = [
     DType::Int8,
@@ -224,6 +227,9 @@ fn parts(
             "not all of the {count} channels have a width and a spectral window"
         ));
     }
+    // pyuvdata keeps what it does not know from UVFITS here, and our own files have it too.
+    let frame = header.inner("extra_keywords")?.map(|others| others.text("SPECSYS"));
+    let frame = frequency_frame(&frame.transpose()?.flatten().unwrap_or_default());
     let mut parts = Vec::new();
     let mut seen = Vec::new();
     let mut start = 0;
@@ -239,7 +245,7 @@ fn parts(
         seen.push(channels[0]);
         parts.push(Arc::new(Part {
             path: path.to_owned(),
-            frequency_frame: String::new(),
+            frequency_frame: frame.clone(),
             frequencies: frequencies[range.clone()].to_vec(),
             channel_widths: widths[range.clone()].to_vec(),
             polarizations: polarizations.to_vec(),
@@ -386,8 +392,7 @@ fn centre(header: &Header) -> Result<[f64; 3]> {
     }
     let number = |name| header.number(name)?.ok_or_else(|| damaged!("there is no {name}"));
     let (latitude, longitude, altitude) = (number("latitude")?, number("longitude")?, number("altitude")?);
-    // The ellipsoid WGS84: its radius at the equator, and how much it is flattened.
-    let (radius, flattening) = (6_378_137.0, 1.0 / 298.257_223_563);
+    let (radius, flattening) = EARTH;
     let squared = flattening * (2.0 - flattening);
     let (sin, cos) = latitude.to_radians().sin_cos();
     let (sin_longitude, cos_longitude) = longitude.to_radians().sin_cos();
@@ -786,7 +791,7 @@ fn each(bytes: &mut [u8], change: impl Fn(f64) -> f64) {
 }
 
 /// Turn the sign of all imaginary parts.
-fn conjugate(bytes: &mut [u8], dtype: DType, threads: usize) -> Result<()> {
+pub(crate) fn conjugate(bytes: &mut [u8], dtype: DType, threads: usize) -> Result<()> {
     pool::run_each(bytes.chunks_mut(PART).collect(), threads, |bytes: &mut [u8]| {
         match dtype {
             DType::Complex64 => bytes.as_chunks_mut::<8>().0.iter_mut().for_each(|[.., a, b, c, d]| {
