@@ -23,13 +23,13 @@ use crate::convert::{convert, span};
 use crate::error::{damaged, unsupported};
 use crate::motion::{Directions, Motion};
 use crate::observation::{
-    Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, frame, frequency_frame,
+    Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, frame, frequency_frame, mounts,
 };
 
 const DAY: f64 = 86400.0;
 
 /// Small arrays that most partitions have, and all values of them are needed to open it.
-const SMALL: [&str; 11] = [
+const SMALL: [&str; 12] = [
     "time",
     "frequency",
     "polarization",
@@ -39,6 +39,7 @@ const SMALL: [&str; 11] = [
     "scan_name",
     "field_name",
     "antenna_xds/antenna_name",
+    "antenna_xds/mount",
     "antenna_xds/ANTENNA_POSITION",
     "antenna_xds/ANTENNA_DISH_DIAMETER",
 ];
@@ -110,7 +111,7 @@ pub fn open(group: &Group) -> Result<Observation> {
     Ok(Observation {
         parts: parts.collect(),
         path: path.to_owned(),
-        format: "Measurement Set v4",
+        format: Format::MeasurementSet4.name(),
         telescope,
         antennas: known.antennas,
         fields,
@@ -554,10 +555,15 @@ fn antennas(group: &Group, about: &Group) -> Result<Antennas> {
             about.path().display()
         ));
     }
+    let mounts = match about.has("mount") {
+        true => mounts(about.array("mount")?.texts()?),
+        false => Vec::new(),
+    };
     Ok(Antennas {
         names,
         positions,
         diameters,
+        mounts,
     })
 }
 
@@ -611,7 +617,7 @@ impl Known {
             rows: grid.times.len() as u64 * grid.antennas[0].len() as u64,
             // They are known when all parts are.
             fields: Arc::default(),
-            reader: Box::new(grid),
+            reader: Arc::new(grid),
         })
     }
 
@@ -628,6 +634,7 @@ impl Known {
                     known.names.push(name.clone());
                     known.positions.extend(position);
                     known.diameters.extend(others.diameters.get(i));
+                    known.mounts.push(others.mounts.get(i).cloned().unwrap_or_default());
                 }
                 Entry::Occupied(entry) if is_other(&known.positions[3 * entry.get()..][..3], position) => {
                     return Err(unsupported!("the antenna {name} is at different places in the parts"));
@@ -685,6 +692,19 @@ impl Reader for Grid {
         match (quantity, &self.integration_time) {
             (Quantity::IntegrationTime, IntegrationTime::Each(array)) => array.shape.len() == 4,
             _ => quantity.is_spectral(),
+        }
+    }
+
+    fn shares(&self, quantity: Quantity, data: usize, other: usize) -> bool {
+        let (mine, other) = (&self.data[data], &self.data[other]);
+        let path = |array: &Option<Array>| array.as_ref().map(|array| array.path().to_owned());
+        match quantity {
+            Quantity::Vis => false,
+            Quantity::Flags => path(&mine.flags) == path(&other.flags),
+            Quantity::Weights => path(&mine.weights) == path(&other.weights),
+            Quantity::Uvw => path(&mine.uvw) == path(&other.uvw),
+            Quantity::Field | Quantity::Direction => mine.fields == other.fields,
+            _ => true,
         }
     }
 
@@ -769,7 +789,7 @@ impl Reader for Grid {
         for (quantity, _) in &inputs {
             if self.stored(*quantity, selection).is_none() {
                 return Err(unsupported!(
-                    "{quantity:?} belongs to the grid of times and baselines in this format, and does not change"
+                    "{quantity} belongs to the grid of times and baselines in this format, and does not change"
                 ));
             }
         }

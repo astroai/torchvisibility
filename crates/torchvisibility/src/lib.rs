@@ -14,6 +14,10 @@ mod observation;
 pub mod python;
 mod uvfits;
 mod uvh5;
+mod views;
+mod write;
 
 pub use casatable::{Rows, Span};
-pub use observation::{Antennas, Field, Later, Observation, Options, Part, Quantity, Selection};
+pub use observation::{Antennas, Field, Format, Later, Observation, Options, Part, Quantity, Selection};
+pub use views::{About, Setup, Values};
+pub use write::Writing;

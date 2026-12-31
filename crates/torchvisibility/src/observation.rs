@@ -1,5 +1,6 @@
 //! What all formats have in common.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -87,8 +88,22 @@ pub struct Antennas {
     pub names: Vec<String>,
     /// Metres from the centre of the Earth, for every antenna: x, y and z.
     pub positions: Vec<f64>,
-    /// Metres. Not every format has them.
+    /// Metres. Not every file has them.
     pub diameters: Vec<f64>,
+    /// How they stand and turn, by the names of casacore, such as `ALT-AZ` or `EQUATORIAL`. Each of them is empty if the
+    /// file does not say, and there are none if it says nothing about any of them.
+    pub mounts: Vec<String>,
+}
+
+/// Nothing at all if nobody knows how any of the antennas stands.
+pub(crate) fn mounts(names: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let known = |name: String| if name == "OTHER" { String::new() } else { name };
+    let names = names.into_iter().map(|name| known(name.as_ref().trim().to_uppercase()));
+    let names: Vec<_> = names.collect();
+    match names.iter().all(String::is_empty) {
+        true => Vec::new(),
+        false => names,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,7 +179,7 @@ pub struct Part {
     pub rows: u64,
     /// Those of the observation.
     pub(crate) fields: Arc<Later<Vec<Field>>>,
-    pub(crate) reader: Box<dyn Reader>,
+    pub(crate) reader: Arc<dyn Reader>,
 }
 
 /// What can be read of every row.
@@ -192,9 +207,45 @@ pub enum Quantity {
 }
 
 impl Quantity {
+    pub const ALL: [Quantity; 11] = [
+        Quantity::Vis,
+        Quantity::Flags,
+        Quantity::Weights,
+        Quantity::Uvw,
+        Quantity::Time,
+        Quantity::IntegrationTime,
+        Quantity::Antenna1,
+        Quantity::Antenna2,
+        Quantity::Field,
+        Quantity::Scan,
+        Quantity::Direction,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantity::Vis => "vis",
+            Quantity::Flags => "flags",
+            Quantity::Weights => "weights",
+            Quantity::Uvw => "uvw",
+            Quantity::Time => "time",
+            Quantity::IntegrationTime => "integration_time",
+            Quantity::Antenna1 => "antenna1",
+            Quantity::Antenna2 => "antenna2",
+            Quantity::Field => "field",
+            Quantity::Scan => "scan",
+            Quantity::Direction => "direction",
+        }
+    }
+
     /// Whether there is one for each channel and polarization.
     pub(crate) fn is_spectral(self) -> bool {
         matches!(self, Quantity::Vis | Quantity::Flags | Quantity::Weights)
+    }
+}
+
+impl fmt::Display for Quantity {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -216,6 +267,16 @@ pub(crate) trait Reader: Send + Sync {
     /// Whether this file has one for each channel and polarization.
     fn is_spectral(&self, quantity: Quantity) -> bool {
         quantity.is_spectral()
+    }
+
+    /// Whether the weights can be others for each channel.
+    fn has_channel_weights(&self) -> bool {
+        true
+    }
+
+    /// Whether two of the visibilities have the same of this.
+    fn shares(&self, _quantity: Quantity, _data: usize, _other: usize) -> bool {
+        true
     }
 
     /// The type in which the file has this, or the closest one that tensors have.
@@ -271,25 +332,24 @@ impl Observation {
     /// it is.
     pub fn open_from(store: Arc<dyn Store>, name: impl Into<PathBuf>, options: Options) -> Result<Observation> {
         let name = name.into();
-        // Every question takes a while, so begin with what the name says. A signature can be behind it.
-        let ending = name.extension().and_then(|ending| ending.to_str()?.split('?').next());
-        let likely = match ending.unwrap_or_default().to_lowercase().as_str() {
-            "ms" => Some(Format::Table),
-            "uvh5" | "h5" | "hdf5" => Some(Format::Uvh5),
-            "uvfits" | "uvf" | "fits" => Some(Format::Uvfits),
-            _ => None,
-        };
-        let others = [Format::Zarr, Format::Table, Format::Uvh5, Format::Uvfits];
+        // Every question takes a while, so begin with what the name says.
+        let likely = Format::of_name(&name);
+        let others = [
+            Format::MeasurementSet4,
+            Format::MeasurementSet2,
+            Format::Uvh5,
+            Format::Uvfits,
+        ];
         let mut problem = None;
         for format in likely
             .into_iter()
             .chain(others.into_iter().filter(|&other| Some(other) != likely))
         {
             let found = match format {
-                Format::Table => ms2::open_from(store.clone(), &name)?,
+                Format::MeasurementSet2 => ms2::open_from(store.clone(), &name)?,
                 Format::Uvh5 => uvh5::open_from(store.clone(), &name, options)?,
                 Format::Uvfits => uvfits::open_from(store.clone(), &name)?,
-                Format::Zarr => match Group::find_from(store.clone(), &name) {
+                Format::MeasurementSet4 => match Group::find_from(store.clone(), &name) {
                     Ok(group) => group.map(|group| ms4::open(&group)).transpose()?,
                     // Some servers say that nobody may read what is not there, so this can still be one file.
                     Err(error) => {
@@ -306,13 +366,47 @@ impl Observation {
     }
 }
 
-/// What a store can have.
-#[derive(Clone, Copy, PartialEq)]
-enum Format {
-    Table,
-    Zarr,
-    Uvh5,
+/// What an observation can be on a disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// The tables of casacore and CASA.
+    MeasurementSet2,
+    /// A folder of Zarr, as XRADIO has it.
+    MeasurementSet4,
     Uvfits,
+    Uvh5,
+}
+
+impl Format {
+    pub const ALL: [Format; 4] = [
+        Format::MeasurementSet2,
+        Format::MeasurementSet4,
+        Format::Uvfits,
+        Format::Uvh5,
+    ];
+
+    /// What [`Observation::format`] says.
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::MeasurementSet2 => "Measurement Set v2",
+            Format::MeasurementSet4 => "Measurement Set v4",
+            Format::Uvfits => "UVFITS",
+            Format::Uvh5 => "UVH5",
+        }
+    }
+
+    /// What a name most likely is.
+    pub fn of_name(name: &Path) -> Option<Format> {
+        // A signature can be behind the address of something on a server.
+        let ending = name.extension()?.to_str()?.split('?').next()?;
+        match ending.to_lowercase().as_str() {
+            "ms" => Some(Format::MeasurementSet2),
+            "zarr" | "ps" => Some(Format::MeasurementSet4),
+            "uvfits" | "uvf" | "fits" => Some(Format::Uvfits),
+            "uvh5" | "h5" | "hdf5" => Some(Format::Uvh5),
+            _ => None,
+        }
+    }
 }
 
 fn unknown(path: &Path) -> bolide_base::Error {
@@ -336,6 +430,16 @@ impl Part {
                 Quantity::Direction => self.reader.has(Quantity::Field, data),
                 _ => self.reader.has(quantity, data),
             }
+    }
+
+    /// Whether two of the visibilities have the same flags, for example.
+    pub(crate) fn shares(&self, quantity: Quantity, data: usize, other: usize) -> bool {
+        data == other || self.reader.shares(quantity, data, other)
+    }
+
+    /// Whether the weights can be others for each channel.
+    pub(crate) fn has_channel_weights(&self) -> bool {
+        self.has(Quantity::Weights, 0) && self.reader.has_channel_weights()
     }
 
     /// The type in which this is read, if nobody asks for another one.
@@ -382,7 +486,7 @@ impl Part {
     }
 
     /// Whether everything that is selected is there.
-    fn check(&self, selection: &Selection) -> Result<()> {
+    pub(crate) fn check(&self, selection: &Selection) -> Result<()> {
         selection.rows.check(self.rows)?;
         let axes = [
             ("channel", &selection.channels, self.channels()),
@@ -407,16 +511,16 @@ impl Part {
         self.check(selection)?;
         for (i, &(quantity, bytes)) in inputs.iter().enumerate() {
             if quantity == Quantity::Direction || !self.has(quantity, selection.data) {
-                return Err(argument!("there is no {quantity:?} for this part that could change"));
+                return Err(argument!("there is no {quantity} for this part that could change"));
             }
             if inputs[..i].iter().any(|&(other, _)| other == quantity) {
-                return Err(argument!("{quantity:?} is there twice"));
+                return Err(argument!("{quantity} is there twice"));
             }
             let (dtype, shape) = (self.dtype(quantity, selection.data), self.shape(quantity, selection));
             let wanted = bolide_base::array::bytes_for(dtype, &shape)?;
             if bytes.len() != wanted {
                 let found = bytes.len();
-                return Err(argument!("{quantity:?} needs {wanted} bytes, and there are {found}"));
+                return Err(argument!("{quantity} needs {wanted} bytes, and there are {found}"));
             }
         }
         if selection.rows.is_empty() || selection.channels.count == 0 || selection.polarizations.count == 0 {
@@ -438,13 +542,13 @@ impl Part {
         let mut converted = Vec::new();
         for (quantity, dtype, out) in outputs {
             if !self.has(quantity, selection.data) {
-                return Err(argument!("the file has no {quantity:?} for this part"));
+                return Err(argument!("the file has no {quantity} for this part"));
             }
             let (native, shape) = (self.dtype(quantity, selection.data), self.shape(quantity, selection));
             let wanted = bolide_base::array::bytes_for(dtype, &shape)?;
             if out.len() != wanted {
                 return Err(argument!(
-                    "{quantity:?} needs {wanted} bytes, and there are {}",
+                    "{quantity} needs {wanted} bytes, and there are {}",
                     out.len()
                 ));
             }
@@ -517,12 +621,7 @@ mod tests {
     }
 
     fn part() -> Part {
-        let field = |direction| Field {
-            name: "A".to_owned(),
-            direction,
-            frame: "ICRS".to_owned(),
-            motion: None,
-        };
+        let field = |direction| Field::new("A".to_owned(), direction, "ICRS".to_owned());
         Part {
             path: PathBuf::new(),
             frequencies: vec![1e9, 2e9, 3e9],
@@ -533,7 +632,7 @@ mod tests {
             data: vec!["DATA".to_owned()],
             rows: 10,
             fields: Arc::new(vec![field([1.0, 2.0]), field([3.0, 4.0])].into()),
-            reader: Box::new(Rowwise),
+            reader: Arc::new(Rowwise),
         }
     }
 

@@ -84,12 +84,13 @@ pub struct NewTable {
     pub subtables: Vec<(String, NewTable)>,
 }
 
-/// A table under a hidden name, which gets its own when everything is there. Without [`publish`](Draft::publish), it is
-/// gone when this is dropped.
+/// A table or another folder under a hidden name, which gets its own when everything is there. Without
+/// [`publish`](Draft::publish), it is gone when this is dropped.
 pub struct Draft {
     path: PathBuf,
     target: PathBuf,
     replaces: bool,
+    signs: &'static [&'static str],
     is_published: bool,
     process: u32,
 }
@@ -644,52 +645,68 @@ impl NewTable {
 
     /// Make the table beside `target`. What is there already may be replaced, if it is a table, or is an error.
     pub fn create(&self, target: impl AsRef<Path>, replaces: bool) -> Result<Draft> {
-        let target = target.as_ref();
-        let failed = |error: std::io::Error| Error::io(target, &error);
-        check_target(target, replaces)?;
-        let name = target
-            .file_name()
-            .ok_or_else(|| argument!("{}: this is no name for a table", target.display()))?;
-        let number = RandomState::new().hash_one(std::process::id());
-        let name = name.to_string_lossy();
-        let name: String = name.chars().take(60).collect();
-        let path = target.with_file_name(format!(".{name}.{number:016x}.part"));
-        fs::create_dir(&path).map_err(failed)?;
-        let draft = Draft {
-            path,
-            target: target.to_owned(),
-            replaces,
-            is_published: false,
-            process: std::process::id(),
-        };
-        self.write(&draft.path).map_err(|error| error.at(target.display()))?;
+        let draft = Draft::new(target.as_ref(), replaces, &["table.dat"])?;
+        self.write(&draft.path)
+            .map_err(|error| error.at(draft.target.display()))?;
         Ok(draft)
     }
 }
 
-/// Only a table is ever replaced, and nothing else that somebody has in this place.
-fn check_target(target: &Path, replaces: bool) -> Result<()> {
+/// Only something of the same kind is ever replaced, which has one of these files, and nothing else that somebody has in
+/// this place.
+fn check_target(target: &Path, replaces: bool, signs: &[&str]) -> Result<()> {
     if fs::symlink_metadata(target).is_err() {
         return Ok(());
     }
     if !replaces {
         return Err(Error::File(format!("{}: there is something already", target.display())));
     }
-    if !target.is_dir() || !target.join("table.dat").exists() {
-        return Err(argument!("{}: this is no table, and stays as it is", target.display()));
+    if !target.is_dir() || !signs.iter().any(|sign| target.join(sign).exists()) {
+        return Err(argument!(
+            "{}: this is something else than what is to be written, and stays as it is",
+            target.display()
+        ));
     }
     Ok(())
 }
 
 impl Draft {
+    /// An empty folder beside `target`. What is there already may be replaced, if it has a file with one of the names in
+    /// `signs`, or is an error.
+    pub fn new(target: &Path, replaces: bool, signs: &'static [&'static str]) -> Result<Draft> {
+        let failed = |error: std::io::Error| Error::io(target, &error);
+        check_target(target, replaces, signs)?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| argument!("{}: this is no name for a new folder", target.display()))?;
+        let number = RandomState::new().hash_one(std::process::id());
+        let name = name.to_string_lossy();
+        let name: String = name.chars().take(60).collect();
+        let path = target.with_file_name(format!(".{name}.{number:016x}.part"));
+        fs::create_dir(&path).map_err(failed)?;
+        Ok(Draft {
+            path,
+            target: target.to_owned(),
+            replaces,
+            signs,
+            is_published: false,
+            process: std::process::id(),
+        })
+    }
+
+    /// Where it is until then.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The table, to write the values of its columns.
     pub fn table(&self) -> Result<Table> {
         Table::open(&self.path)
     }
 
-    /// Give the table its name.
+    /// Give it its name.
     pub fn publish(mut self) -> Result<()> {
-        check_target(&self.target, self.replaces)?;
+        check_target(&self.target, self.replaces, self.signs)?;
         let failed = |error: std::io::Error| Error::io(&self.target, &error);
         if !self.target.exists() {
             fs::rename(&self.path, &self.target).map_err(failed)?;
@@ -704,7 +721,7 @@ impl Draft {
         fs::rename(&self.target, &old).map_err(failed)?;
         fs::rename(&self.path, &self.target).map_err(failed)?;
         self.is_published = true;
-        // The new table is there, so an error would say too much.
+        // The new one is there, so an error would say too much.
         let _ = fs::remove_dir_all(old);
         Ok(())
     }

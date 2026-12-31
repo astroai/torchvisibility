@@ -101,6 +101,19 @@ impl Span {
             step: 1,
         }
     }
+
+    pub fn places(self) -> impl Iterator<Item = usize> {
+        (0..self.count).map(move |i| self.start + i * self.step)
+    }
+
+    /// These places among others, as places of the axis that has them all.
+    pub fn among(self, others: Span) -> Span {
+        Span {
+            start: others.start + self.start * others.step,
+            count: self.count,
+            step: self.step * others.step,
+        }
+    }
 }
 
 /// A part of every cell. The slowest axis comes first.

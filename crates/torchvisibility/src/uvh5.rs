@@ -23,7 +23,9 @@ use torchhdf5::{
 use crate::convert::{Number, convert};
 use crate::error::{argument, damaged, unsupported};
 use crate::motion::{Directions, Motion};
-use crate::observation::{Antennas, Field, Later, Observation, Options, Part, Quantity, Reader, Selection, frame};
+use crate::observation::{
+    Antennas, Field, Format, Later, Observation, Options, Part, Quantity, Reader, Selection, frame, mounts,
+};
 
 /// The Julian Date at the beginning of the Modified Julian Date.
 const JULIAN: f64 = 2_400_000.5;
@@ -188,7 +190,7 @@ fn observation(path: &Path, header: &Header, data: &Header) -> Result<Observatio
     });
     Ok(Observation {
         path: path.to_owned(),
-        format: "UVH5",
+        format: Format::Uvh5.name(),
         telescope: header.text("telescope_name")?.unwrap_or_default(),
         antennas,
         fields: common.fields.clone(),
@@ -245,7 +247,7 @@ fn parts(
             data: vec!["visdata".to_owned()],
             rows,
             fields: common.fields.clone(),
-            reader: Box::new(Window {
+            reader: Arc::new(Window {
                 common: common.clone(),
                 start: range.start,
             }),
@@ -365,6 +367,7 @@ fn antennas(header: &Header, count: usize) -> Result<Antennas> {
         names,
         positions,
         diameters,
+        mounts: mounts(header.texts("mount_type")?.unwrap_or_default()),
     })
 }
 
@@ -667,7 +670,7 @@ impl Window {
         let common = &*self.common;
         for (quantity, bytes) in inputs {
             let Some((dataset, dtype)) = self.source(quantity) else {
-                return Err(unsupported!("the file has no {quantity:?} for each row"));
+                return Err(unsupported!("the file has no {quantity} for each row"));
             };
             let mut bytes = bytes.to_vec();
             match quantity {

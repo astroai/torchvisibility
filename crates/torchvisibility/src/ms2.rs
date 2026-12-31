@@ -13,13 +13,15 @@ use casatable::{Column, Far, Folder, Rows, Section, Table, Value, Values};
 
 use crate::error::{damaged, unsupported};
 use crate::motion::{Ephemeris, Motion};
-use crate::observation::{Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled};
+use crate::observation::{
+    Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, filled, mounts,
+};
 
 /// Columns with visibilities. The first of them is what an instrument has measured.
 const DATA: [&str; 5] = ["DATA", "CORRECTED_DATA", "MODEL_DATA", "FLOAT_DATA", "LAG_DATA"];
 const DAY: f64 = 86400.0;
 /// What the numbers in the table POLARIZATION mean, from 1 on. The class `Stokes` of casacore has them.
-const POLARIZATIONS: [&str; 32] = [
+pub(crate) const POLARIZATIONS: [&str; 32] = [
     "I",
     "Q",
     "U",
@@ -97,7 +99,7 @@ fn read(path: &Path, table: &Table) -> Result<Observation> {
     let fields = Arc::new(Later::new(move || fields(&directions)));
     Ok(Observation {
         path: path.to_owned(),
-        format: "Measurement Set v2",
+        format: Format::MeasurementSet2.name(),
         telescope: match telescopes.rows() {
             0 => String::new(),
             _ => texts(&telescopes.column("TELESCOPE_NAME")?, &Rows::Range(0..1))?.concat(),
@@ -154,6 +156,7 @@ fn antennas(table: &Table) -> Result<Antennas> {
         names: texts(&table.column("NAME")?, &rows)?,
         positions: position.values(&rows)?,
         diameters: diameter.values(&rows)?,
+        mounts: mounts(texts(&table.column("MOUNT")?, &rows)?),
     })
 }
 
@@ -324,7 +327,7 @@ fn frames(directions: &Column, rows: &Rows) -> Result<Vec<String>> {
 }
 
 /// By the codes of casacore, from 0 on.
-const FREQUENCY_FRAMES: [&str; 9] = [
+pub(crate) const FREQUENCY_FRAMES: [&str; 9] = [
     "REST", "LSRK", "LSRD", "BARY", "GEO", "TOPO", "GALACTO", "LGROUP", "CMB",
 ];
 /// Several threads work on a result with as many bytes as this, and one on a shorter one.
@@ -386,7 +389,7 @@ fn parts(table: &Table, fields: &Arc<Later<Vec<Field>>>) -> Result<Vec<Arc<Part>
             data: data.clone(),
             rows: n,
             fields: fields.clone(),
-            reader: Box::new(Reading::new(table, &data, rows, first)?),
+            reader: Arc::new(Reading::new(table, &data, rows, first)?),
         }));
     }
     Ok(parts)
@@ -505,6 +508,10 @@ impl Reading {
 impl Reader for Reading {
     fn has(&self, quantity: Quantity, _data: usize) -> bool {
         quantity != Quantity::Weights || self.has_weights
+    }
+
+    fn has_channel_weights(&self) -> bool {
+        self.has_channel_weights
     }
 
     fn dtype(&self, quantity: Quantity, data: usize) -> DType {

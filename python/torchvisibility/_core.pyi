@@ -35,8 +35,33 @@ class Observation:
     def __new__(
         cls, path: Source, library: Library = "torch", while_written: bool = False, mode: Mode = "r"
     ) -> Observation: ...
+    @staticmethod
+    def from_tensors(
+        parts: list[dict[str, Any]],
+        antenna_names: list[str],
+        antenna_positions: Any,
+        antenna_diameters: Any | None,
+        antenna_mounts: list[str] | None,
+        field_names: list[str],
+        field_directions: Any | None,
+        field_frames: list[str],
+        telescope: str,
+        time_scale: str,
+        scan_names: list[str],
+        library: Library,
+    ) -> Observation: ...
+    def with_parts(self, parts: Sequence[Part]) -> Observation: ...
+    def write(
+        self,
+        path: str | pathlib.Path,
+        format: str | None = None,
+        *,
+        overwrite: bool = False,
+        data: str | None = None,
+        threads: int | None = None,
+    ) -> None: ...
     @property
-    def path(self) -> pathlib.Path | str: ...
+    def path(self) -> pathlib.Path | str | None: ...
     @property
     def mode(self) -> Mode: ...
     @property
@@ -52,6 +77,8 @@ class Observation:
     @property
     def antenna_diameters(self) -> Any | None: ...
     @property
+    def antenna_mounts(self) -> list[str] | None: ...
+    @property
     def field_names(self) -> list[str]: ...
     @property
     def field_directions(self) -> Any: ...
@@ -66,7 +93,7 @@ class Part:
     """Rows with the same frequencies and polarizations. Every row is one pair of antennas at one time."""
 
     @property
-    def path(self) -> pathlib.Path | str: ...
+    def path(self) -> pathlib.Path | str | None: ...
     @property
     def shape(self) -> tuple[int, int, int]: ...
     @property
@@ -86,6 +113,14 @@ class Part:
     def __len__(self) -> int: ...
     def __getitem__(self, key: Rows | tuple[Any, ...]) -> dict[str, Any]: ...
     def __setitem__(self, key: Rows | tuple[Any, ...], values: dict[str, Any]) -> None: ...
+    def select(
+        self,
+        rows: Rows | None = None,
+        channels: Place | None = None,
+        polarizations: Place | str | Sequence[str] | None = None,
+        data: str | None = None,
+    ) -> Part: ...
+    def replace(self, values: dict[str, Any]) -> Part: ...
     def write(
         self,
         values: dict[str, Any],

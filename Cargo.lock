@@ -666,6 +666,7 @@ dependencies = [
  "casatable",
  "half",
  "pyo3",
+ "serde_json",
  "torchfits",
  "torchhdf5",
  "torchzarr",

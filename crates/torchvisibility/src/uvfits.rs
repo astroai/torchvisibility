@@ -21,7 +21,7 @@ use torchfits::{Fits, Hdu, about};
 use crate::error::{damaged, unsupported};
 use crate::fits::{Table, count, number, text};
 use crate::observation::{
-    Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame,
+    Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame, mounts,
 };
 
 const SPEED_OF_LIGHT: f64 = 299_792_458.0;
@@ -38,7 +38,17 @@ const PART: usize = 1 << 21;
 /// The name of a keyword such as PTYPE1 has room for no higher number.
 const MOST_PARAMETERS: usize = 999;
 /// What we need of each table.
-const ANTENNAS: [&str; 4] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER"];
+const ANTENNAS: [&str; 5] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER", "MNTSTA"];
+/// What the numbers in MNTSTA mean.
+pub(crate) const MOUNTS: [&str; 7] = [
+    "ALT-AZ",
+    "EQUATORIAL",
+    "ORBITING",
+    "X-Y",
+    "ALT-AZ+NASMYTH-R",
+    "ALT-AZ+NASMYTH-L",
+    "PHASED",
+];
 const FREQUENCIES: [&str; 4] = ["FRQSEL", "IF FREQ", "CH WIDTH", "SIDEBAND"];
 const SOURCES: [&str; 5] = ["ID. NO.", "SOURCE", "RAEPO", "DECEPO", "EPOCH"];
 
@@ -178,7 +188,7 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
     });
     let observation = Observation {
         path: path.to_owned(),
-        format: "UVFITS",
+        format: Format::Uvfits.name(),
         telescope: text(main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
         antennas: Antennas {
             names: table.texts("ANNAME")?,
@@ -188,6 +198,7 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
                 .filter(|(_, count)| *count == 1)
                 .map(|(numbers, _)| numbers)
                 .unwrap_or_default(),
+            mounts: mounts_of(header, table)?,
         },
         fields: common.fields.clone(),
         scan_names: Vec::new(),
@@ -220,6 +231,17 @@ fn positions(header: &Hdu, table: &Table) -> Result<Vec<f64>> {
     let (sin, cos) = y.atan2(x).sin_cos();
     let turn = |&[a, b, c]: &[f64; 3]| [x + cos * a - sin * b, y + sin * a + cos * b, z + c];
     Ok(positions.as_chunks().0.iter().flat_map(turn).collect())
+}
+
+fn mounts_of(header: &Hdu, table: &Table) -> Result<Vec<String>> {
+    // pyuvdata writes a zero for what it does not know, and says so here.
+    let is_known = header.value(b"HASMNT").is_none_or(|value| value.trim_ascii() != b"F");
+    let numbers = table.numbers("MNTSTA")?.filter(|(_, count)| is_known && *count == 1);
+    let name = |&number: &f64| MOUNTS.iter().zip(0..).find(|(_, i)| f64::from(*i) == number);
+    let numbers = numbers.map(|(numbers, _)| numbers).unwrap_or_default();
+    Ok(mounts(
+        numbers.iter().map(|number| name(number).map_or("", |(name, _)| name)),
+    ))
 }
 
 fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
@@ -273,7 +295,7 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
             data: vec!["DATA".to_owned()],
             rows: Rows::len(&rows) as u64,
             fields: common.fields.clone(),
-            reader: Box::new(Band {
+            reader: Arc::new(Band {
                 common: common.clone(),
                 rows,
                 start: band * bands.step,
