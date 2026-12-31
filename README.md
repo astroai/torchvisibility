@@ -29,6 +29,7 @@ move.
 - [Coming from another library](docs/coming-from.md): what casacore, pyuvdata and XRADIO call it, and what it is here
 - [Training](docs/training.md): batches, processes, GPUs, JAX
 - [Servers](docs/servers.md): observations that stay in a cloud
+- [Phases, gains and polarizations](docs/functional.md): a model of an observation that one can differentiate
 - Examples: [an image of the sky](examples/image.py), [a network that finds interference](examples/learn_flags.py), [the
   gains of antennas](examples/calibrate.py) with JAX, and [what is in a file](crates/torchvisibility/examples/summary.rs)
   in Rust

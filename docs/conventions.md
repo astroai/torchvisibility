@@ -31,6 +31,7 @@ the visibilities
 with `u, v, w = uvw` in metres. This is what Measurement Sets have, whatever some descriptions of the format say about the
 sign. A test finds it in an observation of ALMA: only so do neighbouring pointings see the same clouds in the same places.
 Gains of antennas turn it into `g[antenna1] * vis * conj(g[antenna2])`.
+[functional.md](functional.md) has functions for both.
 
 ## Rows
 

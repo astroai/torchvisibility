@@ -1,8 +1,20 @@
 """Radio visibilities of all common formats, straight into tensors of PyTorch and JAX."""
 
+from . import functional
 from ._core import Array, Column, Group, Observation, Part, Table, Variable, keep_unpacked
 
-__all__ = ["Array", "Column", "Group", "Observation", "Part", "Table", "Variable", "keep_unpacked", "open"]
+__all__ = [
+    "Array",
+    "Column",
+    "Group",
+    "Observation",
+    "Part",
+    "Table",
+    "Variable",
+    "functional",
+    "keep_unpacked",
+    "open",
+]
 
 
 def open(path, library="torch", *, while_written=False):
