@@ -647,7 +647,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=68be78c0017654ddb99dc8b89d2419d23069f1ac#68be78c0017654ddb99dc8b89d2419d23069f1ac"
+source = "git+https://github.com/astroai/torchhdf5?rev=a0aba89604fead152f295d295fed843dbe58dd99#a0aba89604fead152f295d295fed843dbe58dd99"
 dependencies = [
  "bolide-base",
  "bolide-codecs",
