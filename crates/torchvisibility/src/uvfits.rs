@@ -3,7 +3,7 @@
 //! Every group is one row. It starts with some parameters, such as the time and the pair of antennas. Then come its
 //! visibilities, and each of them has three numbers: the real part, the imaginary part and the weight.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -169,27 +169,23 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
             _ => {}
         }
     }
-    let Some((_, header)) = antennas.first() else {
-        return Err(damaged!("there is no table AIPS AN with the antennas"));
-    };
+    let header = antennas.first().map(|(_, header)| &**header);
     let time_scale = |header| text(header, "TIMESYS").or(text(header, "TIMSYS"));
-    if antennas
-        .iter()
-        .any(|(_, other)| time_scale(other) != time_scale(header))
-    {
+    if (antennas.iter()).any(|(_, other)| Some(time_scale(other)) != header.map(time_scale)) {
         return Err(unsupported!("the arrays of antennas have different time scales"));
     }
-    if antennas.len() > 1
-        && ["SUBARRAY", "BASELINE"]
-            .iter()
-            .all(|name| groups.parameter(name).is_none())
-    {
+    let has_any = |names: [&str; 2]| names.iter().any(|name| groups.parameter(name).is_some());
+    if antennas.len() > 1 && !has_any(["SUBARRAY", "BASELINE"]) {
         return Err(damaged!("rows do not say which array of antennas they have"));
     }
     let fields = fields(main, sources.as_ref())?;
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
     let print = steady::print(&(groups.file.print(), &antennas, &frequencies, &sources));
-    let (all, numbers) = all_antennas(&antennas)?;
+    let (all, numbers) = match antennas.len() {
+        0 if !has_any(["ANTENNA1", "BASELINE"]) => return Err(damaged!("nothing says which antennas there are")),
+        0 => antennas_of_rows(&groups)?,
+        _ => all_antennas(&antennas)?,
+    };
     let common = Arc::new(Common {
         antennas: numbers,
         has_arrays: antennas.len() > 1,
@@ -205,11 +201,13 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
     let observation = Observation {
         path: path.to_owned(),
         format: Format::Uvfits.name(),
-        telescope: text(main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
+        telescope: text(main, "TELESCOP")
+            .or(header.and_then(|header| text(header, "ARRNAM")))
+            .unwrap_or_default(),
         antennas: all,
         fields: common.fields.clone(),
         scan_names: Vec::new(),
-        time_scale: match time_scale(header).as_deref() {
+        time_scale: match header.and_then(time_scale).or(time_scale(main)).as_deref() {
             Some("IAT" | "TAI") => "TAI",
             Some(scale) => scale,
             None => "UTC",
@@ -271,6 +269,30 @@ fn all_antennas(tables: &[(Table, Arc<Hdu>)]) -> Result<(Antennas, Numbers)> {
         names: all.into_iter().map(|antenna| antenna.0).collect(),
     };
     Ok((antennas, places))
+}
+
+/// GILDAS writes files without a table of antennas. Then nobody knows more about them than their numbers in the rows.
+fn antennas_of_rows(groups: &Groups) -> Result<(Antennas, Numbers)> {
+    let numbers = groups.file.steady(|file| {
+        let mut numbers = BTreeSet::new();
+        let (rows, bytes) = (Rows::Range(0..groups.count), 0..groups.parameters.len() * NUMBER);
+        let read = groups.visit(file, &rows, bytes, &mut [].iter(), |_, group| {
+            let (first, second) = groups.pair(group);
+            numbers.extend([first, second]);
+            Ok(())
+        });
+        file.check()?;
+        read.map(|()| numbers)
+    })?;
+    let antennas = Antennas {
+        names: numbers.iter().map(i64::to_string).collect(),
+        positions: vec![f64::NAN; 3 * numbers.len()],
+        ..Antennas::default()
+    };
+    Ok((
+        antennas,
+        numbers.into_iter().map(|number| (ONLY, number)).zip(0..).collect(),
+    ))
 }
 
 /// Metres from the centre of the Earth.
@@ -653,6 +675,20 @@ impl Groups {
         })
     }
 
+    /// The numbers of the two antennas.
+    fn pair(&self, group: &[u8]) -> (i64, i64) {
+        if self.parameter("ANTENNA1").is_some() && self.parameter("ANTENNA2").is_some() {
+            let number = |name| self.value(group, name) as i64;
+            return (number("ANTENNA1"), number("ANTENNA2"));
+        }
+        let pair = self.value(group, "BASELINE") as i64;
+        // The second way is for more than 255 antennas, and comes from MIRIAD.
+        match pair.checked_sub(1 << 16) {
+            Some(pair) if pair >= 0 => (pair / 2048, pair % 2048),
+            _ => (pair / 256, pair % 256),
+        }
+    }
+
     /// The rows in which a parameter has this value.
     fn rows_where(&self, name: &str, wanted: f64) -> Result<Rows<'static>> {
         let rows = self.file.steady(|file| {
@@ -953,19 +989,7 @@ impl Band {
     /// The places of the two antennas in our list.
     fn antennas(&self, group: &[u8]) -> Result<(i32, i32)> {
         let groups = &self.common.groups;
-        let (first, second) = if groups.parameter("ANTENNA1").is_some() && groups.parameter("ANTENNA2").is_some() {
-            (
-                groups.value(group, "ANTENNA1") as i64,
-                groups.value(group, "ANTENNA2") as i64,
-            )
-        } else {
-            let pair = groups.value(group, "BASELINE") as i64;
-            // The second way is for more than 255 antennas, and comes from MIRIAD.
-            match pair.checked_sub(1 << 16) {
-                Some(pair) if pair >= 0 => (pair / 2048, pair % 2048),
-                _ => (pair / 256, pair % 256),
-            }
-        };
+        let (first, second) = groups.pair(group);
         let array = if self.common.has_arrays {
             self.array(group)?
         } else {

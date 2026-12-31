@@ -252,7 +252,6 @@ def test_frames_of_frequencies(tmp_path, name, frame):
 @pytest.mark.parametrize(
     ("options", "error", "message"),
     [
-        ({"leave_out": ["AIPS AN"]}, OSError, "no table AIPS AN"),
         ({"leave_out": ["AIPS FQ"]}, OSError, "no table AIPS FQ with the frequencies of the 2 bands"),
         ({"of_antennas": {"XYZHAND": "LEFT"}}, NotImplementedError, "left-handed"),
         ({"sideband": -1}, NotImplementedError, "lower sideband"),
@@ -271,6 +270,26 @@ def test_files_that_say_something_else(tmp_path, options, error, message):
     make(tmp_path / "f", **options)
     with pytest.raises(error, match=message):
         tv.open(tmp_path / "f")
+
+
+@pytest.mark.parametrize("one_by_one", [False, True])
+def test_no_table_of_antennas(tmp_path, one_by_one):
+    """GILDAS writes no table of antennas, so there are only their numbers."""
+    path = tmp_path / "f.uvfits"
+    make(path, first_antenna=250, leave_out=["AIPS AN"], one_by_one=one_by_one, TIMESYS="IAT")
+    observation = tv.open(path, library="numpy")
+    groups = fits.getdata(path)
+    if one_by_one:
+        pairs = [groups.par("ANTENNA1"), groups.par("ANTENNA2")]
+    else:
+        pairs = np.divmod(groups.par("BASELINE").astype(int), 256)
+    pairs = np.stack(pairs).astype(int)
+    assert observation.antenna_names == [str(number) for number in np.unique(pairs)]
+    assert np.isnan(observation.antenna_positions).all() and observation.antenna_diameters is None
+    assert (observation.time_scale, observation.telescope) == ("TAI", "It's a test")
+    row = observation.parts[0].read(quantities=["antenna1", "antenna2"])
+    names = np.array(observation.antenna_names)
+    np.testing.assert_array_equal(names[np.stack([row["antenna1"], row["antenna2"]])].astype(int), pairs)
 
 
 def test_pairs_without_room_for_the_array(tmp_path):

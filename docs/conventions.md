@@ -44,6 +44,8 @@ A row is one pair of antennas at one time.
   and no file says whether that has happened. MIRIAD takes these days off again; casacore, Difmap and this library do not.
   In all nine such files that we have from [astrogeo.org](https://astrogeo.org/vlbi_images/), `uvw` shows that the times
   are right as they are.
+- A UVFITS file without the table `AIPS AN`, such as those of GILDAS (IRAM), has only numbers of antennas in its rows.
+  Then `antenna_names` are these numbers, and `antenna_positions` are NaN.
 - Version 4 has a grid of times and baselines, and rows go through it with the baselines first. The grid can have places
   that nobody observed. Their numbers are NaN, and **their flags are True here**, although the file does not flag them.
 - `part[rows]` takes a number, a slice, or numbers or booleans in a list or a tensor. A list with one number is still a
