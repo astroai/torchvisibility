@@ -38,6 +38,12 @@ Gains of antennas turn it into `g[antenna1] * vis * conj(g[antenna2])`.
 A row is one pair of antennas at one time.
 
 - A Measurement Set has rows in any order, and a part has those with the same `DATA_DESC_ID`, in the order of the file.
+- A UVFITS file can have several arrays of antennas, mostly because somebody has joined several observations. Rows of all
+  arrays are in the same parts, and `antenna_names` has each antenna once, unless its position is not the same everywhere.
+  Times are those of the file. The task DBCON of AIPS can move the second array by 5 days, the third one by 10 and so on,
+  and no file says whether that has happened. MIRIAD takes these days off again; casacore, Difmap and this library do not.
+  In all nine such files that we have from [astrogeo.org](https://astrogeo.org/vlbi_images/), `uvw` shows that the times
+  are right as they are.
 - Version 4 has a grid of times and baselines, and rows go through it with the baselines first. The grid can have places
   that nobody observed. Their numbers are NaN, and **their flags are True here**, although the file does not flag them.
 - `part[rows]` takes a number, a slice, or numbers or booleans in a list or a tensor. A list with one number is still a
@@ -108,7 +114,7 @@ and uvw come from the same group.
 These are errors that say what the file has, because the numbers would be wrong or a guess:
 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
-- UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
+- UVFITS with a lower sideband, or with left-handed positions of antennas;
 - [storage managers](storage.md) that are hardly used: `Adios2StMan`, `VirtualTaQLColumn`;
 - Zarr with other filters than `shuffle`, or with several compressors after another;
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes

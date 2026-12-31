@@ -56,19 +56,26 @@ def make(
     leave_out=(),
     epochs=None,
     more_of_antennas=(),
+    arrays=1,
+    one_by_one=False,
     **options,
 ):
-    """A file with everything that the real ones lack: many sources, setups of frequencies and large numbers."""
+    """A file with everything that the real ones lack: many sources, setups of frequencies and large numbers. Several
+    `arrays` count the same antennas in different ways, and each but the first one has an antenna of its own."""
     numbers = np.arange(antennas) + first_antenna
     first, second = RANDOM.choice(numbers, rows), RANDOM.choice(numbers, rows)
     data = RANDOM.normal(size=(rows, 1, 1, bands, channels, 2, 3)).astype(">f4")
     pairs = 256 * first + second if numbers.max() < 256 else 2048 * first + second + 65536
+    array = RANDOM.integers(0, arrays, rows)
+    pairs = {"BASELINE": (pairs + array / 100, 1, 0)}
+    if one_by_one:
+        pairs = {"ANTENNA1": (first, 1, 0), "ANTENNA2": (second, 1, 0), "SUBARRAY": (array + 1, 1, 0)}
     # Each parameter with its scale and its zero.
     parameters = {
         "UU---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
         "VV---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
         "WW---SIN": (RANDOM.normal(size=rows), 1e-6, 0),
-        "BASELINE": (pairs, 1, 0),
+        **pairs,
         "DATE": (np.full(rows, 0.25), 1, 2459000.5),
         "SOURCE": (RANDOM.choice([7, 3], rows), 1, 0),
         "FREQSEL": (RANDOM.integers(1, setups + 1, rows), 1, 0),
@@ -88,17 +95,21 @@ def make(
     header.update({"TELESCOP": "It's a test", "EPOCH": 2000.0} | options)
     stored = np.stack([value for value, *_ in parameters.values()], 1).astype(">f4")
     groups = np.concatenate([stored, data.reshape(rows, -1)], 1).astype(">f4").tobytes()
-    antenna = fits.BinTableHDU.from_columns(
-        [
-            fits.Column("ANNAME", "8A", array=[f"A{number}" for number in numbers]),
-            fits.Column("STABXYZ", "3D", array=RANDOM.normal(size=(antennas, 3)) * 100),
-            fits.Column("NOSTA", "1J", array=numbers),
+    names, positions = np.array([f"A{number}" for number in numbers], object), RANDOM.normal(size=(antennas, 3)) * 100
+    of_arrays = []
+    for i in range(arrays):
+        some, there = names.copy(), positions.copy()
+        if i > 0:
+            some[-1], there[-1] = f"only in {i}", i
+        columns = [
+            fits.Column("ANNAME", "9A", array=some),
+            fits.Column("STABXYZ", "3D", array=there),
+            fits.Column("NOSTA", "1J", array=np.roll(numbers, i)),
             *more_of_antennas,
-        ],
-        name="AIPS AN",
-    )
-    antenna.header.update({"ARRAYX": 5109342.0, "ARRAYY": 2005241.0, "ARRAYZ": -3239929.0, "TIMSYS": "IAT"})
-    antenna.header.update(of_antennas)
+        ]
+        of_arrays.append(fits.BinTableHDU.from_columns(columns, name="AIPS AN", ver=i + 1))
+        centre = {"ARRAYX": 5109342.0, "ARRAYY": 2005241.0, "ARRAYZ": -3239929.0}
+        of_arrays[-1].header.update(centre | {"TIMSYS": "IAT"} | of_antennas)
     frequency = fits.BinTableHDU.from_columns(
         [
             fits.Column("FRQSEL", "1J", array=np.arange(setups) + 1),
@@ -119,13 +130,15 @@ def make(
         name="AIPS SU",
     )
     tables = io.BytesIO()
-    wanted = [table for table in (antenna, frequency, source) if table.name not in leave_out]
+    wanted = [table for table in (*of_arrays, frequency, source) if table.name not in leave_out]
     fits.HDUList([fits.PrimaryHDU(), *wanted]).writeto(tables)
     # astropy writes random groups in a way of its own, so only the tables are from there.
     path.write_bytes(header.tostring().encode() + groups + bytes(-len(groups) % 2880) + tables.getvalue()[2880:])
     values = {
         name: zero + scale * stored[:, i].astype("f8") for i, (name, (_, scale, zero)) in enumerate(parameters.items())
     }
+    if arrays > 1:
+        values |= {"array": array, "first": first, "second": second}
     return data, values, numbers
 
 
@@ -156,6 +169,22 @@ def test_everything(tmp_path, antennas):
         np.testing.assert_allclose(found["time"], times, rtol=0, atol=1e-6)
         assert (found["integration_time"] == 2).all()
         assert_same_sections(part)
+
+
+@pytest.mark.parametrize("one_by_one", [False, True])
+def test_several_arrays(tmp_path, one_by_one):
+    """Each array counts its antennas as it likes, and an antenna of several arrays is in the list once."""
+    _, parameters, numbers = make(tmp_path / "f", arrays=3, one_by_one=one_by_one)
+    observation = tv.open(tmp_path / "f", library="numpy")
+    assert observation.antenna_names == [*(f"A{number}" for number in numbers), "only in 1", "only in 2"]
+    far = np.linalg.norm(observation.antenna_positions - [5109342.0, 2005241.0, -3239929.0], axis=1)
+    np.testing.assert_allclose(far[-2:], np.sqrt(3) * np.arange(1, 3))
+    found = observation.parts[0].read(quantities=["antenna1", "antenna2"])
+    for quantity, name in {"antenna1": "first", "antenna2": "second"}.items():
+        for place, number, array in zip(found[quantity], parameters[name], parameters["array"]):
+            want = (number - numbers[0] + array) % len(numbers)
+            want = f"only in {array}" if array > 0 and want == len(numbers) - 1 else f"A{numbers[want]}"
+            assert observation.antenna_names[place] == want
 
 
 @pytest.mark.parametrize("channels", [5, 3000])
@@ -227,6 +256,8 @@ def test_frames_of_frequencies(tmp_path, name, frame):
         ({"leave_out": ["AIPS FQ"]}, OSError, "no table AIPS FQ with the frequencies of the 2 bands"),
         ({"of_antennas": {"XYZHAND": "LEFT"}}, NotImplementedError, "left-handed"),
         ({"sideband": -1}, NotImplementedError, "lower sideband"),
+        ({"arrays": 2, "PTYPE4": "PAIR"}, OSError, "do not say which array"),
+        ({"arrays": 2, "of_antennas": {"EXTVER": 1}}, OSError, "the array 1 has the antenna . twice"),
         ({"BITPIX": 16, "GCOUNT": 100}, NotImplementedError, "32 bits with a decimal point"),
         ({"CRVAL3": 9}, NotImplementedError, "no polarization with the number 9"),
         ({"CTYPE3": "NOTHING"}, NotImplementedError, 'axis "NOTHING" with 2 values'),
@@ -240,6 +271,13 @@ def test_files_that_say_something_else(tmp_path, options, error, message):
     make(tmp_path / "f", **options)
     with pytest.raises(error, match=message):
         tv.open(tmp_path / "f")
+
+
+def test_pairs_without_room_for_the_array(tmp_path):
+    """Numbers of 32 bits have no hundredths where those of 300 antennas are."""
+    make(tmp_path / "f", arrays=2, antennas=300)
+    with pytest.raises(NotImplementedError, match="does not say which array"):
+        tv.open(tmp_path / "f").parts[0].read(quantities=["antenna1"])
 
 
 def test_columns_of_tables(tmp_path):

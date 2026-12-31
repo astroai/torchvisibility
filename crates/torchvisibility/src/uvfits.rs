@@ -37,6 +37,10 @@ const GAP: usize = 1 << 14;
 const PART: usize = 1 << 21;
 /// The name of a keyword such as PTYPE1 has room for no higher number.
 const MOST_PARAMETERS: usize = 999;
+/// From here on, the numbers of 32 bits are further apart than a hundredth.
+const MOST_WITH_ARRAY: f64 = 131_072.0;
+/// The number of an array that is the only one, whatever the file says.
+const ONLY: i64 = 1;
 /// What we need of each table.
 const ANTENNAS: [&str; 5] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER", "MNTSTA"];
 /// What the numbers in MNTSTA mean. pyuvdata has added the last two.
@@ -165,19 +169,30 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
             _ => {}
         }
     }
-    let [(table, header)] = &*antennas else {
-        return Err(match antennas.len() {
-            0 => damaged!("there is no table AIPS AN with the antennas"),
-            n => unsupported!("there are {n} arrays of antennas in one file"),
-        });
+    let Some((_, header)) = antennas.first() else {
+        return Err(damaged!("there is no table AIPS AN with the antennas"));
     };
-    let time_scale = text(header, "TIMESYS").or(text(header, "TIMSYS"));
-    let numbers = table.expect("NOSTA", 1)?;
+    let time_scale = |header| text(header, "TIMESYS").or(text(header, "TIMSYS"));
+    if antennas
+        .iter()
+        .any(|(_, other)| time_scale(other) != time_scale(header))
+    {
+        return Err(unsupported!("the arrays of antennas have different time scales"));
+    }
+    if antennas.len() > 1
+        && ["SUBARRAY", "BASELINE"]
+            .iter()
+            .all(|name| groups.parameter(name).is_none())
+    {
+        return Err(damaged!("rows do not say which array of antennas they have"));
+    }
     let fields = fields(main, sources.as_ref())?;
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
-    let print = steady::print(&(groups.file.print(), header, table, &frequencies, &sources));
+    let print = steady::print(&(groups.file.print(), &antennas, &frequencies, &sources));
+    let (all, numbers) = all_antennas(&antennas)?;
     let common = Arc::new(Common {
-        antennas: places(&numbers),
+        antennas: numbers,
+        has_arrays: antennas.len() > 1,
         sources: match &sources {
             Some(table) => places(&table.expect("ID. NO.", 1)?),
             None => HashMap::new(),
@@ -191,19 +206,10 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
         path: path.to_owned(),
         format: Format::Uvfits.name(),
         telescope: text(main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
-        antennas: Antennas {
-            names: table.texts("ANNAME")?,
-            positions: positions(header, table)?,
-            diameters: table
-                .numbers("DIAMETER")?
-                .filter(|(_, count)| *count == 1)
-                .map(|(numbers, _)| numbers)
-                .unwrap_or_default(),
-            mounts: mounts_of(header, table)?,
-        },
+        antennas: all,
         fields: common.fields.clone(),
         scan_names: Vec::new(),
-        time_scale: match time_scale.as_deref() {
+        time_scale: match time_scale(header).as_deref() {
             Some("IAT" | "TAI") => "TAI",
             Some(scale) => scale,
             None => "UTC",
@@ -212,6 +218,59 @@ fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observatio
         parts: parts(frequencies.as_ref(), &common)?,
     };
     Ok((observation, print))
+}
+
+/// The places of antennas in our list, by the numbers that the file has for their array and for themselves.
+type Numbers = HashMap<(i64, i64), i32>;
+
+/// The antennas of all arrays in one list, and their places there.
+fn all_antennas(tables: &[(Table, Arc<Hdu>)]) -> Result<(Antennas, Numbers)> {
+    let (mut all, mut known, mut places) = (Vec::new(), HashMap::<_, Vec<i32>>::new(), Numbers::new());
+    for (i, (table, header)) in tables.iter().enumerate() {
+        let array = match tables {
+            [_] => ONLY,
+            _ => number(header, "EXTVER")?.map_or(i as i64 + 1, |number| number as i64),
+        };
+        let (names, positions, mounts) = (
+            table.texts("ANNAME")?,
+            positions(header, table)?,
+            mounts_of(header, table)?,
+        );
+        let diameters = table.numbers("DIAMETER")?.filter(|(_, count)| *count == 1);
+        let diameters = diameters.map(|(numbers, _)| numbers).unwrap_or_default();
+        // Most antennas are in several arrays, and are only once in the list. If an array has two that are the same in
+        // everything, so has the list.
+        let mut mine = HashMap::<_, usize>::new();
+        let antennas = names.into_iter().zip(positions.as_chunks::<3>().0).enumerate();
+        for ((i, (name, position)), number) in antennas.zip(table.expect("NOSTA", 1)?) {
+            let (diameter, mount) = (diameters.get(i).copied(), mounts.get(i).cloned());
+            let same = (
+                name.clone(),
+                position.map(f64::to_bits),
+                diameter.map(f64::to_bits),
+                mount.clone(),
+            );
+            let count = mine.entry(same.clone()).or_default();
+            let same = known.entry(same).or_default();
+            if *count == same.len() {
+                same.push(i32::try_from(all.len()).map_err(|_| damaged!("there are too many antennas"))?);
+                all.push((name, *position, diameter, mount.unwrap_or_default()));
+            }
+            if places.insert((array, number as i64), same[*count]).is_some() && tables.len() > 1 {
+                return Err(damaged!("the array {array} has the antenna {number} twice"));
+            }
+            *count += 1;
+        }
+    }
+    // Some arrays may not say how large their antennas are.
+    let diameters: Option<Vec<_>> = all.iter().map(|antenna| antenna.2).collect();
+    let antennas = Antennas {
+        positions: all.iter().flat_map(|antenna| antenna.1).collect(),
+        diameters: diameters.unwrap_or_default(),
+        mounts: mounts(all.iter().map(|antenna| &antenna.3)),
+        names: all.into_iter().map(|antenna| antenna.0).collect(),
+    };
+    Ok((antennas, places))
 }
 
 /// Metres from the centre of the Earth.
@@ -376,8 +435,10 @@ struct Common {
     fields: Arc<Later<Vec<Field>>>,
     groups: Groups,
     frequency_frame: String,
-    /// The places of the antennas and the sources in our lists, by the numbers that they have in the file.
-    antennas: HashMap<i64, i32>,
+    antennas: Numbers,
+    /// Whether there are several arrays. Otherwise nobody asks which one a row has.
+    has_arrays: bool,
+    /// The places of the sources, by their numbers.
     sources: HashMap<i64, i32>,
 }
 
@@ -898,7 +959,6 @@ impl Band {
                 groups.value(group, "ANTENNA2") as i64,
             )
         } else {
-            // Digits behind the point would name an array, and there is only one.
             let pair = groups.value(group, "BASELINE") as i64;
             // The second way is for more than 255 antennas, and comes from MIRIAD.
             match pair.checked_sub(1 << 16) {
@@ -906,11 +966,32 @@ impl Band {
                 _ => (pair / 256, pair % 256),
             }
         };
+        let array = if self.common.has_arrays {
+            self.array(group)?
+        } else {
+            ONLY
+        };
         let place = |number| {
-            let place = self.common.antennas.get(&number).copied();
+            let place = self.common.antennas.get(&(array, number)).copied();
             place.ok_or_else(|| damaged!("a row has the antenna {number}, which is not in the table AIPS AN"))
         };
         Ok((place(first)?, place(second)?))
+    }
+
+    /// The number of the array of antennas, counted from 1.
+    fn array(&self, group: &[u8]) -> Result<i64> {
+        let groups = &self.common.groups;
+        if groups.parameter("SUBARRAY").is_some() {
+            return Ok(groups.value(group, "SUBARRAY") as i64);
+        }
+        // It is behind the point, in hundredths. Larger numbers of 32 bits have no digits for that.
+        let pair = groups.value(group, "BASELINE");
+        if pair >= MOST_WITH_ARRAY {
+            return Err(unsupported!(
+                "the pair of antennas {pair} does not say which array it is from"
+            ));
+        }
+        Ok((pair.fract() * 100.0).round() as i64 + 1)
     }
 
     fn field(&self, group: &[u8]) -> Result<i32> {

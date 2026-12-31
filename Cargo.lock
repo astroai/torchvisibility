@@ -32,7 +32,7 @@ dependencies = [
 [[package]]
 name = "bolide-base"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "bolide-map",
  "libc",
@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "bolide-codecs"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -59,7 +59,7 @@ dependencies = [
 [[package]]
 name = "bolide-far"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "bolide-base",
  "pyo3",
@@ -68,7 +68,7 @@ dependencies = [
 [[package]]
 name = "bolide-gather"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "bolide-base",
  "smallvec",
@@ -77,7 +77,7 @@ dependencies = [
 [[package]]
 name = "bolide-map"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "libc",
 ]
@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "bolide-pack"
 version = "0.1.0"
-source = "git+https://github.com/astroai/bolide?rev=0f38c1bb744b532e16ed5fddc1d3b21f0da20462#0f38c1bb744b532e16ed5fddc1d3b21f0da20462"
+source = "git+https://github.com/astroai/bolide?rev=8ca5861c7400232ad6732adb9f7f406a4c88a452#8ca5861c7400232ad6732adb9f7f406a4c88a452"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -615,7 +615,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "torchfits"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
+source = "git+https://github.com/sfabbro/torchfits?rev=0b85f0184d458e1a28115769fff4995cb36f279b#0b85f0184d458e1a28115769fff4995cb36f279b"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -626,7 +626,7 @@ dependencies = [
 [[package]]
 name = "torchfits-compat"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
+source = "git+https://github.com/sfabbro/torchfits?rev=0b85f0184d458e1a28115769fff4995cb36f279b#0b85f0184d458e1a28115769fff4995cb36f279b"
 dependencies = [
  "bolide-base",
  "bolide-pack",
@@ -636,7 +636,7 @@ dependencies = [
 [[package]]
 name = "torchfits-tiles"
 version = "0.1.0"
-source = "git+https://github.com/sfabbro/torchfits?rev=62f9507942ea93d9a348af7438a69e15b2227fc7#62f9507942ea93d9a348af7438a69e15b2227fc7"
+source = "git+https://github.com/sfabbro/torchfits?rev=0b85f0184d458e1a28115769fff4995cb36f279b#0b85f0184d458e1a28115769fff4995cb36f279b"
 dependencies = [
  "bolide-base",
  "bolide-map",
@@ -647,7 +647,7 @@ dependencies = [
 [[package]]
 name = "torchhdf5"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchhdf5?rev=a0aba89604fead152f295d295fed843dbe58dd99#a0aba89604fead152f295d295fed843dbe58dd99"
+source = "git+https://github.com/astroai/torchhdf5?rev=dcc4d01479da5c5fe34e6809706b6710da45e292#dcc4d01479da5c5fe34e6809706b6710da45e292"
 dependencies = [
  "bolide-base",
  "bolide-codecs",
@@ -676,7 +676,7 @@ dependencies = [
 [[package]]
 name = "torchzarr"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchzarr?rev=9858d11b4a99cbacd4255abe33df7419a8728bd5#9858d11b4a99cbacd4255abe33df7419a8728bd5"
+source = "git+https://github.com/astroai/torchzarr?rev=a2186e428731afa9432ff3a3580fb071d28d8fdd#a2186e428731afa9432ff3a3580fb071d28d8fdd"
 dependencies = [
  "bolide-base",
  "bolide-codecs",

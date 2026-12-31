@@ -11,12 +11,12 @@ license = "MIT"
 [workspace.dependencies]
 # These are repositories of their own, which have to name the same commit of bolide, or their arrays are of another type.
 # The Rust code of torchfits is on the branch torchfits-2.0 of this fork, until it is merged.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
-torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "62f9507942ea93d9a348af7438a69e15b2227fc7" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "a0aba89604fead152f295d295fed843dbe58dd99" }
-torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "9858d11b4a99cbacd4255abe33df7419a8728bd5" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "8ca5861c7400232ad6732adb9f7f406a4c88a452" }
+torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "0b85f0184d458e1a28115769fff4995cb36f279b" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "dcc4d01479da5c5fe34e6809706b6710da45e292" }
+torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "a2186e428731afa9432ff3a3580fb071d28d8fdd" }
 casatable = { path = "crates/casatable" }
 # The error function and the gamma function, for Dysco.
 libm = "0.2"
