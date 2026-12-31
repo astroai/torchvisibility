@@ -1,6 +1,6 @@
 //! `Group` and `Variable`: any store of Zarr.
 
-use bolide_base::python::{Library, View};
+use bolide_base::python::{Goal, Library, View};
 use bolide_base::{Array, pool};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyOSError, PyTypeError};
 use pyo3::prelude::*;
@@ -8,7 +8,6 @@ use pyo3::types::{PyDict, PyEllipsis, PyList, PyTuple};
 use torchzarr::{Group, Kind, Value};
 
 use super::far::{Name, Source, away, name};
-use super::goal::Goal;
 use super::select;
 use crate::convert::span;
 
@@ -107,11 +106,13 @@ impl PyVariable {
         name(self.0.path())
     }
 
-    /// The type of the numbers, or `string`.
+    /// The type of the numbers, `string`, or `record` and `bytes`, for which torchzarr is.
     #[getter]
     fn dtype(&self) -> &'static str {
-        match self.0.kind {
+        match self.0.form.kind {
             Kind::Number(dtype) => dtype.name(),
+            Kind::Record(_) => "record",
+            Kind::Blobs => "bytes",
             _ => "string",
         }
     }
@@ -119,7 +120,7 @@ impl PyVariable {
     /// What the numbers are if they stand for times or durations, such as `datetime64[ns]`.
     #[getter]
     fn time(&self) -> Option<&str> {
-        self.0.time.as_deref()
+        self.0.form.time.as_deref()
     }
 
     #[getter]
@@ -164,9 +165,12 @@ impl PyVariable {
         device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let goal = Goal::new(py, library, device)?;
+        let goal = Goal::new(library, device)?;
         let array = &self.0;
-        let Kind::Number(dtype) = array.kind else {
+        let Kind::Number(dtype) = array.form.kind else {
+            if matches!(self.dtype(), "record" | "bytes") {
+                array.dtype()?;
+            }
             if out.is_some() {
                 return Err(PyTypeError::new_err("text comes as a list, and not in a tensor"));
             }
@@ -199,7 +203,7 @@ impl PyVariable {
             array.read(&spans, made.bytes_mut(), threads)?;
             Ok(made)
         })?;
-        Ok(goal.give(made)?.unbind())
+        Ok(goal.give(py, made)?.unbind())
     }
 
     fn __len__(&self) -> usize {

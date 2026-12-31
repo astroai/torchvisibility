@@ -20,6 +20,9 @@ use crate::manager::{Context, StorageManager, encoding};
 use crate::record::{Record, Value, Values};
 use crate::table::Table;
 
+/// A cube, the first place in it, the number of rows from there on, and how many rows come before these.
+type Part<'a> = (&'a Cube, u64, usize, usize);
+
 /// Something for each axis. Cells hardly ever have more than three, and the rows are one more.
 type Axes<T> = SmallVec<[T; 4]>;
 
@@ -211,10 +214,15 @@ impl Tiled {
                     return Ok((None, 0, u64::MAX));
                 }
                 let left = last[i] - row;
+                // For rows that nobody has written, the place says nothing.
+                let cube = self.cubes.get(cubes[i]).filter(|cube| cube.file.is_some());
+                if cube.is_none() {
+                    return Ok((None, 0, left + 1));
+                }
                 let place = places[i]
                     .checked_sub(left)
                     .ok_or_else(|| damaged!("row {row} is in front of its cube"))?;
-                (self.cubes.get(cubes[i]), place, left + 1)
+                (cube, place, left + 1)
             }
         };
         let cube = cube.filter(|cube| cube.file.is_some());
@@ -224,6 +232,32 @@ impl Tiled {
             return Ok((Some(cube), place, rows.min(left)));
         }
         Ok((cube, place, rows))
+    }
+
+    /// The place of a column in a tile, and where its rows are. Rows that follow each other in the same cube are one
+    /// part.
+    fn parts(&self, column: usize, rows: &Rows, section: &Section) -> Result<(usize, Vec<Part<'_>>)> {
+        let place_in_tile = self.order[column].ok_or_else(|| unsupported!("it is a coordinate of tiles"))?;
+        let mut done = 0;
+        let mut parts: Vec<Part> = Vec::new();
+        for (mut row, mut n) in rows.runs() {
+            while n > 0 {
+                let (cube, place, left) = self.find(row)?;
+                let cube = cube.ok_or_else(|| damaged!("row {row} has no value"))?;
+                let lengths = section.shape.iter().map(|&n| n as u64);
+                if !cube.shape[..self.ndim].iter().rev().copied().eq(lengths) {
+                    return Err(crate::manager::other_shape(row, &cube.cell(self.ndim)?, &section.shape));
+                }
+                let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
+                // Each window of frequencies has a cube of its own, and there its rows follow each other.
+                match parts.last_mut() {
+                    Some(last) if std::ptr::eq(last.0, cube) && last.1 + last.2 as u64 == place => last.2 += count,
+                    _ => parts.push((cube, place, count, done)),
+                }
+                (row, n, done) = (row + count as u64, n - count, done + count);
+            }
+        }
+        Ok((place_in_tile, parts))
     }
 }
 
@@ -295,10 +329,10 @@ impl Cube {
         section.len() == section.shape.iter().product::<usize>() && self.tile[..ndim] == self.shape[..ndim]
     }
 
-    /// Add what `count` rows from `place` on have in the tiles of this cube.
-    fn add(
+    /// Call `add` for all that `count` rows from `place` on have in the tiles of this cube.
+    fn each_block(
         &self,
-        gather: &mut Gather,
+        mut add: impl FnMut(Block) -> Result<()>,
         column: usize,
         section: &Section,
         (place, count): (u64, usize),
@@ -313,7 +347,7 @@ impl Cube {
                 let inside = place % tile;
                 let here = (count - done).min(usize::try_from(tile - inside).unwrap_or(usize::MAX));
                 let base = self.offset + place / tile * self.tile_bytes + self.columns[column];
-                gather.add(Block::run(base, inside * size as u64, to + done * size, here * size))?;
+                add(Block::run(base, inside * size as u64, to + done * size, here * size))?;
                 (place, done) = (place + here as u64, done + here);
             }
             return Ok(());
@@ -356,7 +390,7 @@ impl Cube {
             for (axis, &here) in parts.iter().enumerate() {
                 block.repeat(here as usize, axes[axis].2 * pixels_apart[axis], axes[axis].3);
             }
-            gather.add(block)?;
+            add(block)?;
             let mut axis = 0;
             loop {
                 if axis == axes.len() {
@@ -383,30 +417,10 @@ impl StorageManager for Tiled {
     }
 
     fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
-        let place_in_tile = self.order[column].ok_or_else(|| unsupported!("it is a coordinate of tiles"))?;
         let (encoding, size) = (self.encodings[column], section.len());
+        let (place_in_tile, parts) = self.parts(column, rows, section)?;
         let bytes = encoding.size() * size;
-        let mut done = 0;
         let mut open: Option<(usize, Arc<dyn Origin>)> = None;
-        // Rows that follow each other in the same file are gathered together.
-        let mut parts: Vec<(&Cube, u64, usize, usize)> = Vec::new();
-        for (mut row, mut n) in rows.runs() {
-            while n > 0 {
-                let (cube, place, left) = self.find(row)?;
-                let cube = cube.ok_or_else(|| damaged!("row {row} has no value"))?;
-                let lengths = section.shape.iter().map(|&n| n as u64);
-                if !cube.shape[..self.ndim].iter().rev().copied().eq(lengths) {
-                    return Err(crate::manager::other_shape(row, &cube.cell(self.ndim)?, &section.shape));
-                }
-                let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
-                // Each window of frequencies has a cube of its own, and there its rows follow each other.
-                match parts.last_mut() {
-                    Some(last) if std::ptr::eq(last.0, cube) && last.1 + last.2 as u64 == place => last.2 += count,
-                    _ => parts.push((cube, place, count, done)),
-                }
-                (row, n, done) = (row + count as u64, n - count, done + count);
-            }
-        }
         for same in parts.chunk_by(|a, b| a.0.file == b.0.file) {
             let number = same[0].0.file.expect("only cubes with files are found");
             if open.as_ref().is_none_or(|open| open.0 != number) {
@@ -417,8 +431,8 @@ impl StorageManager for Tiled {
             let goal = goal.part(first * bytes..(last.3 + last.2) * bytes);
             let mut gather = Gather::new(source, encoding, goal);
             for &(cube, place, count, done) in same {
-                cube.add(
-                    &mut gather,
+                cube.each_block(
+                    |block| gather.add(block),
                     place_in_tile,
                     section,
                     (place, count),
@@ -426,6 +440,34 @@ impl StorageManager for Tiled {
                 )?;
             }
             gather.finish()?;
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        _table: &Table,
+        column: usize,
+        rows: &Rows,
+        section: &Section,
+        values: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let (place_in_tile, mut parts) = self.parts(column, rows, section)?;
+        parts.sort_by_key(|part| part.0.file);
+        for same in parts.chunk_by(|a, b| a.0.file == b.0.file) {
+            let number = same[0].0.file.expect("only cubes with files are found");
+            let mut blocks = Vec::new();
+            let mut add = |block| {
+                blocks.push(block);
+                Ok(())
+            };
+            for &(cube, place, count, done) in same {
+                cube.each_block(&mut add, place_in_tile, section, (place, count), done * section.len())?;
+            }
+            let file = format!("_TSM{number}");
+            self.context
+                .put(&file, self.encodings[column], blocks, values, threads)?;
         }
         Ok(())
     }

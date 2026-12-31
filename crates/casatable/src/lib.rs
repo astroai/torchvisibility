@@ -16,6 +16,7 @@
 mod aips;
 mod arrays;
 mod cells;
+mod create;
 mod description;
 mod distribution;
 mod dysco;
@@ -23,13 +24,16 @@ mod error;
 mod far;
 mod folder;
 mod incremental;
+mod lock;
 mod manager;
+mod put;
 mod record;
 mod standard;
 mod table;
 mod tiled;
 
 pub use cells::{Rows, Section, Span};
+pub use create::{Cells, Draft, NewColumn, NewTable};
 pub use description::ColumnDescription;
 pub use far::Far;
 pub use folder::{Directory, Folder};

@@ -1,11 +1,12 @@
 //! `table.dat`: the columns of a table, their keywords, and which storage manager has which column.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::Result;
 
-use crate::aips::AipsIo;
-use crate::error::{damaged, unsupported};
+use crate::aips::{AipsIo, Writer};
+use crate::error::{argument, damaged, unsupported};
 use crate::record::{DataType, Record};
 
 /// What a table says about a column.
@@ -44,6 +45,24 @@ pub(crate) struct Plain {
     /// Which columns are in the same tiles.
     pub hypercolumns: Record,
     pub managers: Vec<Manager>,
+    pub places: Places,
+}
+
+/// Where these parts are in `table.dat`, for somebody who changes some of them and keeps all other bytes.
+#[derive(Default)]
+pub(crate) struct Places {
+    /// The version of the table, and that of the list of storage managers.
+    versions: (u32, u32),
+    /// The description of the columns, and the number of them.
+    description: usize,
+    count: usize,
+    columns: Vec<Range<usize>>,
+    /// The number that the next storage manager gets, which is followed by the number of them.
+    next: usize,
+    managers: Vec<Range<usize>>,
+    /// For each column, which storage manager it has.
+    bindings: Vec<Range<usize>>,
+    notes: Vec<Range<usize>>,
 }
 
 pub(crate) struct Reference {
@@ -62,6 +81,13 @@ pub(crate) enum TableFile {
 }
 
 impl TableFile {
+    pub fn into_plain(self) -> Result<Plain> {
+        match self {
+            TableFile::Plain(plain) => Ok(plain),
+            _ => Err(unsupported!("it is a choice of rows of another table")),
+        }
+    }
+
     pub fn read(bytes: &[u8]) -> Result<TableFile> {
         let mut io = AipsIo::new(bytes, true);
         let object = io.start("Table")?;
@@ -85,30 +111,11 @@ impl TableFile {
     }
 }
 
-/// The number of rows when somebody last wrote, if `table.lock` tells it. `table.dat` can be older, and even say that
-/// there are none, if that program did not close the table.
-pub(crate) fn rows_in_lock(lock: &[u8]) -> Result<Option<u64>> {
-    // In front of it is a list of processes that wait. Before anybody has written, there is nothing else.
-    const INFO: usize = 260;
-    if lock.is_empty() || lock.len() == INFO {
-        return Ok(None);
-    }
-    let cut = || damaged!("table.lock is cut off, which says how many rows there are");
-    let (length, info) = lock.get(INFO..).and_then(<[u8]>::split_first_chunk).ok_or_else(cut)?;
-    let info = info.get(..u32::from_be_bytes(*length) as usize).ok_or_else(cut)?;
-    if info.is_empty() {
-        return Ok(None);
-    }
-    let mut io = AipsIo::new(info, true);
-    let rows = match io.start("sync")?.version {
-        1 => io.u32()?.into(),
-        2 => io.u64()?,
-        version => return Err(unsupported!("table.lock has the version {version}")),
-    };
-    Ok((rows > 0).then_some(rows))
-}
-
 fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain> {
+    let mut places = Places {
+        description: io.at(),
+        ..Places::default()
+    };
     let object = io.start("TableDesc")?;
     for _ in ["name", "version", "comment"] {
         io.string()?;
@@ -118,8 +125,10 @@ fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain
     if object.version > 1 {
         hypercolumns = Record::read(io)?;
     }
+    places.count = io.at();
     let n = io.u32()? as usize;
-    let mut columns = io.list(n, 30, column)?;
+    let (ranges, mut columns): (Vec<_>, Vec<_>) = io.list(n, 30, with_range(column))?.into_iter().unzip();
+    places.columns = ranges;
     io.end(object)?;
     if version == 1 {
         keywords.fields.extend(Record::read(io)?.fields);
@@ -136,22 +145,28 @@ fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain
         3 => drop((io.u64()?, io.i32()?, io.i32()?)),
         version => return Err(unsupported!("the storage managers are listed in version {version}")),
     }
-    io.u32()?; // the highest number of a manager so far
+    places.versions = (version, set);
+    places.next = io.at();
+    io.u32()?;
     let n = io.u32()? as usize;
-    let mut managers = io.list(n, 8, |io| {
+    let manager = |io: &mut AipsIo| {
         Ok(Manager {
             kind: io.string()?,
             number: io.u32()?,
             notes: Vec::new(),
             columns: Vec::new(),
         })
-    })?;
+    };
+    let (ranges, mut managers): (Vec<_>, Vec<_>) = io.list(n, 8, with_range(manager))?.into_iter().unzip();
+    places.managers = ranges;
     // The first version has the columns in the order of their names.
     let mut order: Vec<usize> = (0..columns.len()).collect();
     if set == 1 {
         order.sort_by(|&a, &b| columns[a].name.cmp(&columns[b].name));
     }
+    places.bindings = vec![0..0; columns.len()];
     for place in order {
+        let start = io.at();
         let column = &mut columns[place];
         if io.u32()? == 1 {
             column.keywords.fields.extend(Record::read(io)?.fields);
@@ -165,10 +180,13 @@ fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain
         let manager = managers.iter_mut().find(|manager| manager.number == number);
         let manager = manager.ok_or_else(|| damaged!("the column {} has no storage manager", column.name))?;
         manager.columns.push(place);
+        places.bindings[place] = start..io.at();
     }
     for manager in &mut managers {
+        let start = io.at();
         let length = io.u32()? as usize;
         manager.notes = io.take(length)?.to_vec();
+        places.notes.push(start..io.at());
     }
     let columns = columns.into_iter().map(Arc::new).collect();
     Ok(Plain {
@@ -178,7 +196,201 @@ fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain
         keywords,
         hypercolumns,
         managers,
+        places,
     })
+}
+
+/// Read something, and say which bytes it was.
+fn with_range<T>(read: impl Fn(&mut AipsIo) -> Result<T>) -> impl Fn(&mut AipsIo) -> Result<(Range<usize>, T)> {
+    move |io| {
+        let start = io.at();
+        let value = read(io)?;
+        Ok((start..io.at(), value))
+    }
+}
+
+impl Plain {
+    /// `table.dat` with one more column, which has a storage manager of its own with the [next](Plain::next) number. If
+    /// there is a column with this name, the new one takes its place, and that of its storage manager. All other bytes
+    /// stay as they are, because they can have more than this library knows.
+    pub fn with_column(&self, bytes: &[u8], column: &ColumnDescription, kind: &str, notes: &[u8]) -> Result<Vec<u8>> {
+        let places = &self.places;
+        if places.versions.0 < 2 || places.versions.1 < 2 {
+            return Err(unsupported!(
+                "a new column in a table that casacore has written before 2000"
+            ));
+        }
+        let number = self.next(bytes)?;
+        let old = self.columns.iter().position(|other| other.name == column.name);
+        let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+        if let Some(old) = old {
+            let i = self.managers.iter().position(|manager| manager.columns.contains(&old));
+            let i = i.ok_or_else(|| damaged!("the column {} has no storage manager", column.name))?;
+            if self.managers[i].columns.len() > 1 {
+                let others = self.managers[i].columns.iter().filter(|&&other| other != old);
+                let others: Vec<_> = others.map(|&other| self.columns[other].name.as_str()).collect();
+                return Err(unsupported!(
+                    "the column {} shares its files with {}, and so no other one can take its place",
+                    column.name,
+                    others.join(", ")
+                ));
+            }
+            for ranges in [&places.managers, &places.notes] {
+                edits.push((ranges[i].clone(), Vec::new()));
+            }
+            for ranges in [&places.columns, &places.bindings] {
+                edits.push((ranges[old].clone(), Vec::new()));
+            }
+        }
+        let count = |before: usize| (before + usize::from(old.is_none())) as u32;
+        let (columns, managers) = (count(self.columns.len()), count(self.managers.len()));
+        let end_of = |ranges: &[Range<usize>], otherwise: usize| {
+            let end = ranges.iter().map(|range| range.end).max().unwrap_or(otherwise);
+            end..end
+        };
+        edits.push((places.count..places.count + 4, columns.to_be_bytes().to_vec()));
+        let mut about = Writer::part();
+        column.write(&mut about, kind)?;
+        edits.push((end_of(&places.columns, places.count + 4), about.finish()));
+        let numbers = [(number + 1).to_be_bytes(), managers.to_be_bytes()].concat();
+        edits.push((places.next..places.next + 8, numbers));
+        let managers_end = end_of(&places.managers, places.next + 8);
+        let (mut manager, mut binding, mut last) = (Writer::part(), Writer::part(), Writer::part());
+        manager.string(kind).u32(number);
+        column.bind(&mut binding, number);
+        last.count(notes.len()).put(notes);
+        edits.push((managers_end.clone(), manager.finish()));
+        edits.push((end_of(&places.bindings, managers_end.end), binding.finish()));
+        edits.push((bytes.len()..bytes.len(), last.finish()));
+        // What is new comes behind what goes away.
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut made = Vec::with_capacity(bytes.len() + 1024);
+        let (mut at, mut longer) = (0, 0i64);
+        for (range, new) in edits {
+            made.extend_from_slice(&bytes[at..range.start]);
+            made.extend_from_slice(&new);
+            if range.start < places.next {
+                longer += new.len() as i64 - range.len() as i64;
+            }
+            at = range.end;
+        }
+        made.extend_from_slice(&bytes[at..]);
+        // Both objects say how long they are. That of the table starts behind the magic number.
+        let whole = made.len() as i64 - bytes.len() as i64;
+        for (place, longer) in [(4, whole), (places.description, longer)] {
+            let word: &mut [u8; 4] = made[place..].first_chunk_mut().expect("the file was read");
+            let length = i64::from(u32::from_be_bytes(*word)) + longer;
+            *word = (length as u32).to_be_bytes();
+        }
+        Ok(made)
+    }
+
+    /// The number that the next storage manager gets.
+    pub fn next(&self, bytes: &[u8]) -> Result<u32> {
+        let next = bytes[self.places.next..]
+            .first_chunk()
+            .map(|word| u32::from_be_bytes(*word));
+        let next = next.filter(|&next| next < u32::MAX && self.managers.iter().all(|manager| manager.number < next));
+        next.ok_or_else(|| damaged!("table.dat does not say which number the next storage manager gets"))
+    }
+}
+
+/// `table.dat` of a new table, with the kind, the columns and the notes of each storage manager.
+pub(crate) fn new_table(
+    rows: u32,
+    keywords: &Record,
+    columns: &[ColumnDescription],
+    managers: &[Manager],
+) -> Result<Vec<u8>> {
+    let mut io = Writer::new(true);
+    // 1 says that numbers have their lowest byte first.
+    io.start("Table", 2).u32(rows).u32(1).string("PlainTable");
+    io.start("TableDesc", 2).string("").string("").string("");
+    keywords.write(&mut io, "TableRecord")?;
+    Record::default().write(&mut io, "TableRecord")?;
+    io.count(columns.len());
+    let manager = |column: usize| {
+        let manager = managers.iter().find(|manager| manager.columns.contains(&column));
+        manager.expect("every column has a storage manager")
+    };
+    for (i, column) in columns.iter().enumerate() {
+        column.write(&mut io, &manager(i).kind)?;
+    }
+    io.end().i32(-2).u32(rows).count(managers.len()).count(managers.len());
+    for manager in managers {
+        io.string(&manager.kind).u32(manager.number);
+    }
+    for (i, column) in columns.iter().enumerate() {
+        column.bind(&mut io, manager(i).number);
+    }
+    for manager in managers {
+        io.count(manager.notes.len()).put(&manager.notes);
+    }
+    io.end();
+    Ok(io.finish())
+}
+
+impl ColumnDescription {
+    fn write(&self, io: &mut Writer, manager: &str) -> Result<()> {
+        use DataType::*;
+        let dtype = match self.dtype {
+            Bool => "Bool    ",
+            UChar => "uChar   ",
+            Short => "Short   ",
+            UShort => "uShort  ",
+            Int => "Int     ",
+            UInt => "uInt    ",
+            Int64 => "Int64   ",
+            Float => "float   ",
+            Double => "double  ",
+            Complex => "Complex ",
+            DComplex => "DComplex",
+            String => "String  ",
+            Char | Record => return Err(argument!("casacore has no columns of the type {:?}", self.dtype)),
+        };
+        let kind = if self.is_array {
+            "ArrayColumnDesc"
+        } else {
+            "ScalarColumnDesc"
+        };
+        io.u32(1).string(&format!("{kind}<{dtype}")).u32(1);
+        io.string(&self.name)
+            .string(&self.comment)
+            .string(manager)
+            .string(manager);
+        // A fixed shape is another option than cells that are where the row is.
+        let options = i32::from(self.is_direct) | if self.shape.is_some() { 4 } else { 0 };
+        io.i32(self.dtype.code()).i32(options);
+        match self.ndim {
+            Some(ndim) => io.count(ndim),
+            None => io.i32(if self.is_array { -1 } else { 0 }),
+        };
+        if self.is_array {
+            io.position(self.shape.as_deref().unwrap_or_default());
+        }
+        io.count(self.max_length);
+        self.keywords
+            .write(io, "TableRecord")
+            .map_err(|error| error.at(format_args!("the column {}", self.name)))?;
+        io.u32(1);
+        // What cells have before somebody writes them, or something about arrays that nothing uses.
+        match self.dtype.dtype().filter(|_| !self.is_array) {
+            Some(dtype) => io.put(&vec![0; dtype.size()]),
+            None if self.is_array => io.u8(0),
+            None => io.string(""),
+        };
+        Ok(())
+    }
+
+    /// Which storage manager has the column.
+    fn bind<'a>(&self, io: &'a mut Writer, manager: u32) -> &'a mut Writer {
+        io.u32(2).string(&self.name).u32(1).u32(manager);
+        match &self.shape {
+            _ if !self.is_array => io,
+            None => io.u8(0),
+            Some(shape) => io.u8(1).position(shape),
+        }
+    }
 }
 
 fn column(io: &mut AipsIo) -> Result<ColumnDescription> {

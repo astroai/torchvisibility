@@ -6,6 +6,8 @@ from typing import Any, Literal, SupportsIndex
 # A path, an address such as `s3://bucket/name`, or an object of fsspec, Zarr or universal_pathlib that names a place there.
 Source = str | pathlib.Path | Any
 Library = Literal["torch", "jax", "numpy"] | None
+# To read, or to change what is there as well.
+Mode = Literal["r", "r+"]
 Quantity = Literal[
     "vis", "flags", "weights", "uvw", "time", "integration_time", "antenna1", "antenna2", "field", "scan", "direction"
 ]
@@ -97,9 +99,21 @@ class Part:
 class Table:
     """A table of casacore."""
 
-    def __new__(cls, path: Source) -> Table: ...
+    def __new__(cls, path: Source, mode: Mode = "r") -> Table: ...
+    @staticmethod
+    def create(
+        path: str | pathlib.Path,
+        columns: Mapping[str, Any],
+        *,
+        keywords: Mapping[str, Any] | None = None,
+        column_keywords: Mapping[str, Mapping[str, Any]] | None = None,
+        kind: str = "",
+        overwrite: bool = False,
+    ) -> Table: ...
     @property
     def path(self) -> pathlib.Path | str: ...
+    @property
+    def mode(self) -> Mode: ...
     @property
     def columns(self) -> list[str]: ...
     @property
@@ -107,6 +121,17 @@ class Table:
     @property
     def keywords(self) -> dict[str, Any]: ...
     def subtable(self, name: str) -> Table: ...
+    def add_column(
+        self,
+        name: str,
+        values: Any | None = None,
+        *,
+        like: str | None = None,
+        comment: str | None = None,
+        keywords: Mapping[str, Any] | None = None,
+        replace: bool = False,
+        threads: int | None = None,
+    ) -> Column: ...
     def __getitem__(self, name: str) -> Column: ...
     def __contains__(self, name: str) -> bool: ...
     def __len__(self) -> int: ...
@@ -129,6 +154,15 @@ class Column:
     def shape(self, row: int) -> tuple[int, ...] | None: ...
     def __len__(self) -> int: ...
     def __getitem__(self, key: Any) -> Any: ...
+    def __setitem__(self, key: Any, values: Any) -> None: ...
+    def write(
+        self,
+        values: Any,
+        rows: Rows | None = None,
+        section: tuple[Place, ...] | None = None,
+        *,
+        threads: int | None = None,
+    ) -> None: ...
     def read(
         self,
         rows: Rows | None = None,

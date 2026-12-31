@@ -13,5 +13,8 @@ bolide-gather.workspace = true
 libm.workspace = true
 smallvec.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [lints]
 workspace = true

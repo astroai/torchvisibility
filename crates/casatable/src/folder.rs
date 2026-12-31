@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::SystemTime;
 
+use bolide_base::changing::{self, Changing};
 use bolide_base::lock::Once;
 use bolide_base::slow::{self, Timed};
 use bolide_base::steady::steady;
@@ -12,6 +13,7 @@ use bolide_base::{Error, File, Result, Source, Version};
 use bolide_gather::{Disk, Origin};
 
 use crate::error::unsupported;
+use crate::lock::PATIENCE;
 
 /// Before anything is read, no more bytes than this are asked for from a file.
 const SMALL: u64 = 1 << 20;
@@ -44,6 +46,14 @@ pub trait Folder: Send + Sync {
     /// these is right for a single request.
     fn fresh(&self) -> u64 {
         0
+    }
+
+    /// Open a file to write into it. Those who open it with this library wait until that is done.
+    fn change(&self, _name: &str) -> Result<Changing> {
+        Err(unsupported!(
+            "{}: only tables on a disk of this machine can be changed",
+            self.path().display()
+        ))
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>> {
@@ -116,6 +126,12 @@ impl Folder for Directory {
             self.fresh.fetch_add(1, SeqCst);
         }
         Ok(Arc::new(file))
+    }
+
+    fn change(&self, name: &str) -> Result<Changing> {
+        self.check()?;
+        let path = self.path.join(name);
+        changing::open(&path, PATIENCE).map_err(|error| Error::io(&path, &error))
     }
 
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {

@@ -102,7 +102,10 @@ impl Files {
         let sizes = match self.store.sizes(&names) {
             // Some servers say that nobody may read what is not there, and nobody may need that file.
             Err(_) if names.len() > 1 => {
-                let one = |i: usize| Ok(drop(self.bring(vec![names[i].clone()])));
+                let one = |i: usize| {
+                    drop(self.bring(vec![names[i].clone()]));
+                    Ok(())
+                };
                 return slow::wait_for_all(names.len(), one).map(drop);
             }
             sizes => sizes?,

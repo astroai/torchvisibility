@@ -5,15 +5,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use bolide_base::{Array, DType, Element, Error, Result, pool, slow, steady, stores};
+use bolide_base::system::FileExt;
+use bolide_base::{Array, DType, Element, Error, Result, pool, publish, slow, steady, stores};
 use bolide_gather::{Goal, past_the_cache};
 
 use crate::cells::{Rows, Section, volume};
-use crate::description::{ColumnDescription, Manager, Plain, TableFile, rows_in_lock};
+use crate::create::{Cells, NewColumn, storage};
+use crate::description::{ColumnDescription, Manager, Plain, TableFile};
 use crate::dysco::Dysco;
 use crate::error::{argument, damaged, unsupported};
 use crate::folder::{Directory, Folder};
 use crate::incremental::Incremental;
+use crate::lock::{Locked, rows_in_lock};
 use crate::manager::{Context, Lazy, StorageManager};
 use crate::record::{Record, Value};
 use crate::standard::Standard;
@@ -374,6 +377,93 @@ impl Table {
         }
     }
 
+    /// Add a column with these values, and open the table again, because this one does not know the column. The values
+    /// of [tiles](crate::Cells::Tiles) are one cell after the other; without any, they are zero. If there is a column with this
+    /// name, it is an error, or the new one takes its place.
+    ///
+    /// The table has its old columns until all values are written, whatever happens meanwhile.
+    pub fn with_column(&self, new: &NewColumn, values: &[u8], replaces: bool, threads: usize) -> Result<Table> {
+        let explain = |error: Error| error.at(format_args!("{}, column {}", self.path().display(), new.name));
+        self.add_column(new, values, replaces, threads).map_err(explain)
+    }
+
+    fn add_column(&self, new: &NewColumn, values: &[u8], replaces: bool, threads: usize) -> Result<Table> {
+        let folder = &self.0.folder;
+        if !matches!(self.0.content, Content::Plain(_)) || folder.is_far() {
+            return Err(unsupported!(
+                "only a table on a disk of this machine gets new columns, and no choice of its rows"
+            ));
+        }
+        let lock = Locked::new(folder.path())?;
+        // Another program can have changed it since it was opened.
+        let bytes = folder.read("table.dat")?;
+        let TableFile::Plain(plain) = TableFile::read(&bytes)? else {
+            return Err(unsupported!("it is no plain table any more"));
+        };
+        let old = plain.columns.iter().position(|column| column.name == new.name);
+        if old.is_some() && !replaces {
+            return Err(argument!("there is such a column already"));
+        }
+        let rows = Table::plain(folder.clone(), TableFile::read(&bytes)?.into_plain()?)?.rows;
+        new.check(rows)?;
+        let (number, description) = (plain.next(&bytes)?, new.description());
+        let manager = storage(folder.path(), number, rows, plain.is_big, &[(0, new)])?;
+        let made = plain.with_column(&bytes, &description, &manager.kind, &manager.notes)?;
+        let gone = old.and_then(|old| plain.managers.iter().position(|manager| manager.columns.contains(&old)));
+        let unused = gone.map(|gone| plain.managers[gone].number);
+
+        // The values are written before anybody else can know of the column.
+        let table = Table(Arc::new(Table::plain(
+            folder.clone(),
+            TableFile::read(&made)?.into_plain()?,
+        )?));
+        let column = table.column(&new.name)?;
+        match &new.cells {
+            Cells::Same { shape, values, .. } if !values.is_empty() => {
+                column.write_locked(&Rows::Range(0..rows), &Section::all(shape), values, threads)?;
+            }
+            Cells::Tiles { shapes, dtype, .. } if !values.is_empty() => {
+                let size = dtype.dtype().map_or(0, DType::size);
+                let (mut row, mut values) = (0, values);
+                for (count, shape) in shapes {
+                    let Some(shape) = shape else {
+                        row += count;
+                        continue;
+                    };
+                    let bytes = (*count as usize).saturating_mul(volume(shape)?).saturating_mul(size);
+                    let these = values.split_off(..bytes);
+                    let these = these.ok_or_else(|| argument!("there are too few values for all of its rows"))?;
+                    column.write_locked(&Rows::Range(row..row + count), &Section::all(shape), these, threads)?;
+                    row += count;
+                }
+                if !values.is_empty() {
+                    return Err(argument!("there are more values than its rows have"));
+                }
+            }
+            _ => (),
+        }
+        let path = folder.path().join("table.dat");
+        let failed = |error: std::io::Error| Error::io(&path, &error);
+        let (draft, file) = publish::Draft::new(&path, true, ".tmp").map_err(failed)?;
+        file.write_all_at(&made, 0).map_err(failed)?;
+        // Without this file, nobody could read anything of the table, so it has to be there after a power failure.
+        draft.publish(file, true).map_err(failed)?;
+        lock.column_added(gone)?;
+        if let Some(unused) = unused {
+            let start = format!("table.f{unused}");
+            for entry in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let rest = name.to_str().and_then(|name| name.strip_prefix(&start));
+                if rest.is_some_and(|rest| ["", "i"].contains(&rest) || rest.starts_with("_TSM")) {
+                    // Nobody needs it, so it is no error if it stays.
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        drop(lock);
+        Table::open_in(folder.clone())
+    }
+
     /// The names of the subtables.
     pub fn subtables(&self) -> impl Iterator<Item = &str> {
         let fields = self.keywords().fields.iter();
@@ -459,6 +549,21 @@ impl Column {
         })
     }
 
+    /// How many rows after each other have cells of the same shape, and which one. There is none where nobody has written.
+    pub fn shapes(&self) -> Result<Vec<(u64, Option<Vec<usize>>)>> {
+        self.table.steady(|| {
+            let mut shapes: Vec<(u64, Option<Vec<usize>>)> = Vec::new();
+            for row in 0..self.table.rows() {
+                let shape = self.shape_once(row)?;
+                match shapes.last_mut() {
+                    Some((count, last)) if *last == shape => *count += 1,
+                    _ => shapes.push((1, shape)),
+                }
+            }
+            Ok(shapes)
+        })
+    }
+
     /// Do something with a row in the table that really has it.
     fn follow<T>(&self, row: u64, work: &dyn Fn(&Column, u64) -> Result<T>) -> Result<T> {
         Rows::Range(row..row.saturating_add(1))
@@ -540,6 +645,54 @@ impl Column {
             |i| drop(self.read_part(&part(i), section, Goal::Ask)),
             |(i, out): (usize, &mut [u8])| self.read_part(&part(i), section, goal(out)),
         )
+    }
+
+    /// Write a section of the cell in each of these rows, from memory that has exactly that. The rows come first, and then
+    /// the axes of the section. All cells have to be there already, and to have the shape that the section is about.
+    ///
+    /// Nobody else reads or writes the table meanwhile, if they use this library, or casacore with its locks. If the
+    /// machine stops in the middle, some of the values are new and some are not.
+    pub fn write(&self, rows: &Rows, section: &Section, values: &[u8], threads: usize) -> Result<()> {
+        rows.check(self.table.rows()).map_err(|error| self.explain(error))?;
+        let (row_values, size) = (section.len(), self.dtype()?.size());
+        let wanted = row_values.saturating_mul(size).saturating_mul(rows.len());
+        if values.len() != wanted {
+            return Err(argument!("{wanted} bytes are wanted, and there are {}", values.len()));
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        if let Content::Plain(managers) = &self.table.0.content {
+            let write = || {
+                if self.table.is_far() {
+                    return Err(unsupported!("only tables on a disk of this machine can be changed"));
+                }
+                let lock = Locked::new(self.table.path())?;
+                // Somebody else can have changed the files since they were opened, and does not do so any more.
+                self.table.renew(self.table.renewals());
+                self.write_locked(rows, section, values, threads)?;
+                let number = managers
+                    .iter()
+                    .position(|bound| bound.manager.columns.contains(&self.number));
+                lock.values_changed(number.expect("it was found before"))
+            };
+            let written = write().map_err(|error| self.explain(error));
+            self.table.renew(self.table.renewals());
+            return written;
+        }
+        let mut done = 0;
+        for (column, rows) in self.behind(rows)? {
+            let next = done + rows.len() * row_values * size;
+            column.write(&rows, section, &values[done..next], threads)?;
+            done = next;
+        }
+        Ok(())
+    }
+
+    /// The same for somebody who has the lock.
+    fn write_locked(&self, rows: &Rows, section: &Section, values: &[u8], threads: usize) -> Result<()> {
+        let (manager, place) = self.bound()?;
+        manager.write(&self.table, place, rows, section, values, threads)
     }
 
     /// Everything in these rows, one cell after the other, for columns that are small. All cells need the same shape.

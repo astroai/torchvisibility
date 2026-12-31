@@ -1,10 +1,10 @@
 //! The module `torchvisibility._core`.
 
 mod far;
-mod goal;
 mod observation;
 mod select;
 mod table;
+mod values;
 mod zarr;
 
 use pyo3::prelude::*;

@@ -42,30 +42,37 @@ def packages():
     return sorted(theirs, key=lambda package: package["name"]), ours - {ROOT}
 
 
-def licence(package):
-    """The names of its licences, and their texts, also that of a library in C which lies in the package."""
-    offers = [offer.split(" AND ") for offer in (package["license"] or "").replace("/", " OR ").split(" OR ")]
-    offers = [offer for offer in offers if set(offer) <= set(ALLOWED)]
-    if not offers:
-        sys.exit(f"{package['name']} {package['version']}: a wheel cannot have {package['license']!r}")
-    names = min(offers, key=lambda offer: ALLOWED.index(offer[0]))
+def texts(package, names):
+    """The texts of these licences, also that of a library in C which lies in the package."""
     folder = pathlib.Path(package["manifest_path"]).parent
     own = ["license", "license.txt", "copying", *(f"license{sign}{name.lower()}" for name in names for sign in "-.")]
     files = sorted((file for file in folder.iterdir() if file.name.lower() in own), key=lambda file: file.name)
     for inner in sorted(folder.glob("*/")):
         files += [inner / name for name in ("LICENSE", "COPYING") if (inner / name).is_file()][:1]
-    if not files:
+    return [file.read_text("utf-8") for file in files]
+
+
+def licence(package, all_of_them):
+    """The names of its licences, and their texts. A small part of a larger project can have its text there."""
+    offers = [offer.split(" AND ") for offer in (package["license"] or "").replace("/", " OR ").split(" OR ")]
+    offers = [offer for offer in offers if set(offer) <= set(ALLOWED)]
+    if not offers:
+        sys.exit(f"{package['name']} {package['version']}: a wheel cannot have {package['license']!r}")
+    names = min(offers, key=lambda offer: ALLOWED.index(offer[0]))
+    project = [other for other in all_of_them if other["repository"] and other["repository"] == package["repository"]]
+    found = next(filter(None, (texts(other, names) for other in [package, *project])), None)
+    if not found:
         sys.exit(f"{package['name']} {package['version']} has no text of its licence")
-    return " AND ".join(names), [file.read_text("utf-8") for file in files]
+    return " AND ".join(names), found
 
 
 def notices():
     text = ABOUT
     theirs, ours = packages()
     for package in theirs:
-        name, texts = licence(package)
+        name, found = licence(package, theirs)
         text += f"\n{'=' * 78}\n{package['name']} {package['version']} ({name})\n{package['repository']}\n"
-        text += "".join(f"{'-' * 78}\n\n{words.strip()}\n" for words in texts)
+        text += "".join(f"{'-' * 78}\n\n{words.strip()}\n" for words in found)
     # Our own packages can have code that follows that of other people, and say so in such a file.
     for file in sorted(file for folder in ours for file in folder.glob("LICENSE-*") if file.name != NOTICES.name):
         text += f"\n{'=' * 78}\n{file.read_text('utf-8').strip()}\n"

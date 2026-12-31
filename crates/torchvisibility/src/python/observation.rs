@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bolide_base::python::{Library, View};
+use bolide_base::python::{Goal, Library, View};
 use bolide_base::{Array, DType, Element, Error, pool};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyEllipsis, PyTuple};
 
 use super::far::{Name, Source, away, name};
-use super::goal::Goal;
 use super::select;
 use crate::{Observation, Options, Part, Quantity, Selection, Span};
 
@@ -322,7 +321,7 @@ impl PyPart {
         device: Option<Bound<'py, PyAny>>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let goal = Goal::new(py, library.unwrap_or(self.library), device)?;
+        let goal = Goal::new(library.unwrap_or(self.library), device)?;
         let part = &*self.part;
         let (rows, is_single) = select::rows(rows, part.rows)?;
         let (channels, keeps_channels) = select::axis(channels, part.channels())?;
@@ -394,7 +393,7 @@ impl PyPart {
         let result = PyDict::new(py);
         for ((name, given), (.., target)) in names.iter().zip(givens).zip(made) {
             match target {
-                Target::Own(array) => result.set_item(name, goal.give(array)?)?,
+                Target::Own(array) => result.set_item(name, goal.give(py, array)?)?,
                 Target::Given(_) => result.set_item(name, given)?,
             }
         }
