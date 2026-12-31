@@ -10,8 +10,10 @@ import sys
 import numpy as np
 import pytest
 import torchvisibility as tv
+from casacore.tables import maketabdesc
 from casacore.tables import table as open_table
 from casacore_compare import assert_same_table
+from conftest import DATA
 from test_tables import EXAMPLES, describe, make, some
 
 RANDOM = np.random.default_rng(1)
@@ -266,6 +268,30 @@ def test_rows_of_sisco_in_any_order(large, threads):
     for key in keys:
         np.testing.assert_array_equal(column.read(key, threads=threads).numpy(), values[key])
         np.testing.assert_array_equal(column[key, 3:600:7, 1:3].numpy(), values[key][..., 3:600:7, 1:3])
+
+
+def test_an_observation_in_sisco(tmp_path):
+    """Batches of an observation, in their order and in any other one."""
+    source, target = DATA / "small_meerkat.ms", tmp_path / "sisco.ms"
+    if not source.exists():
+        pytest.skip(f"{source} is not here")
+    shutil.copytree(source, target)
+    with open_table(str(target), ack=False, readonly=False) as table:
+        values = table.getcol("DATA")
+        table.removecols("DATA")
+        columns = maketabdesc([describe("DATA", "complex", values.shape[1:], "SiscoStMan")])
+        table.addcols(
+            columns, {"*1": {"TYPE": "SiscoStMan", "NAME": "S", "SEQNR": 50, "SPEC": {}, "COLUMNS": ["DATA"]}}
+        )
+        table.putcol("DATA", values)
+    old, new = (tv.open(path, library="numpy").parts for path in (source, target))
+    assert tv.Table(target)["DATA"].manager == "SiscoStMan"
+    for ours, theirs in zip(new, old, strict=True):
+        batches = [slice(start, start + 100) for start in range(0, len(ours), 100)]
+        batches += [RANDOM.integers(0, len(ours), 64) for _ in range(3)]
+        for batch in batches:
+            for name, value in theirs[batch].items():
+                np.testing.assert_array_equal(ours[batch][name], value, err_msg=name)
 
 
 def test_sisco_in_tables_of_tables(large, tmp_path):

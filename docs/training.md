@@ -121,13 +121,14 @@ waterfall = part[mine, :, "RR"]["vis"].abs()  # times, channels
 
 ## JAX
 
-`tv.open(path, "jax")` gives arrays of JAX, on its CPU. `jax.device_put` brings them to where they are needed:
+`tv.open(path, "jax")` gives arrays of JAX, on its CPU. `device=` says where else they go: a device of JAX, a name such
+as "gpu" or "cuda:1", or a sharding, which gives each device its part of the rows:
 
 ```python
 import jax
 
-batch = tv.open("observation.ms", "jax").parts[0].read(slice(0, 4096), quantities=["vis", "flags"])
-batch = jax.device_put(batch, jax.devices()[0])
+part = tv.open("observation.ms", "jax").parts[0]
+batch = part.read(slice(0, 4096), quantities=["vis", "flags"], device=jax.devices()[0])
 power = jax.jit(lambda vis, flags: jax.numpy.where(flags, 0, abs(vis) ** 2).sum())(batch["vis"], batch["flags"])
 ```
 

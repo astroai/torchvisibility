@@ -9,14 +9,14 @@ rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
-# These are repositories of their own, which have to share one commit of bolide, or their arrays are of another type. The
-# patch below sees to it. The Rust code of torchfits is on the branch torchfits-2.0 of this fork, until it is merged.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "8eddc0d08674efdb797b31f5393834ef62449bf2" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "bd695b2febf5b562bd59f452eb78001612e3f418" }
-torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "fcede5a2df23b7d392fe4955da844e19450aca08" }
+# These are repositories of their own, which have to name the same commit of bolide, or their arrays are of another type.
+# The Rust code of torchfits is on the branch torchfits-2.0 of this fork, until it is merged.
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "e9f95600e82e8a18c24baf3e38102a9d7a05428d" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "68be78c0017654ddb99dc8b89d2419d23069f1ac" }
+torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "38b9d9dc3a90f6e22e1cdbd75524c432db028b4a" }
 casatable = { path = "crates/casatable" }
 # The error function and the gamma function, for Dysco.
 libm = "0.2"
@@ -31,16 +31,6 @@ nix = { version = "0.31", default-features = false, features = ["fs"] }
 # Lists that are mostly short, without a trip to the allocator.
 smallvec = { version = "1.15", features = ["const_generics"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
-
-# torchfits and torchhdf5 still name an older commit of bolide. This gives them the one from above, and can go when they
-# name it themselves. Cargo wants another address for a patch, so this one has two slashes.
-[patch."https://github.com/astroai/bolide"]
-bolide-base = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-codecs = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-far = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-gather = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-map = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
-bolide-pack = { git = "https://github.com//astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

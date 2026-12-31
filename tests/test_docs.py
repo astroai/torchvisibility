@@ -18,7 +18,7 @@ from uvdata_compare import read
 FOLDER = pathlib.Path(__file__).parent.parent
 DOCUMENTS = [
     "README.md",
-    *(f"docs/{name}.md" for name in ("coming-from", "training", "servers", "functional", "storage")),
+    *(f"docs/{name}.md" for name in ("coming-from", "training", "servers", "functional", "storage", "writing")),
 ]
 # What stands for the observations in the documents.
 OBSERVATIONS = {

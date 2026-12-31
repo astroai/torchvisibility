@@ -1,7 +1,8 @@
 # torchvisibility
 
-Reads radio visibilities straight into tensors of PyTorch and JAX: Measurement Sets of version 2 and 4, UVFITS and UVH5.
-It is written in Rust from the descriptions of the formats, and needs neither casacore, HDF5, dask nor NumPy.
+Reads radio visibilities straight into tensors of PyTorch and JAX, and writes them: Measurement Sets of version 2 and 4,
+UVFITS and UVH5. It is written in Rust from the descriptions of the formats, and needs neither casacore, HDF5, dask nor
+NumPy.
 
 ```python
 import torchvisibility as tv
@@ -19,6 +20,8 @@ batch = part[:512]
 part.read(slice(512, 1024), out=batch)  # into tensors that are there already
 part.read(slice(512, 1024), device="cuda")  # to a GPU
 part.read(data="CORRECTED_DATA")  # part.data has the names
+
+observation.write("observation.uvh5")  # or .ms, .ps.zarr, .uvfits
 ```
 
 Whatever the file is, the numbers mean the same: one sign for the phases, metres, seconds and hertz.
@@ -28,6 +31,7 @@ move.
 
 - [Coming from another library](docs/coming-from.md): what casacore, pyuvdata and XRADIO call it, and what it is here
 - [Training](docs/training.md): batches, processes, GPUs, JAX
+- [Writing](docs/writing.md): new files, other numbers in a file, observations from tensors
 - [Servers](docs/servers.md): observations that stay in a cloud
 - [Phases, gains and polarizations](docs/functional.md): a model of an observation that one can differentiate
 - Examples: [an image of the sky](examples/image.py), [a network that finds interference](examples/learn_flags.py), [the
@@ -134,16 +138,15 @@ the Rust code of [torchhdf5](https://github.com/astroai/torchhdf5) for UVH5 and 
     python tests/variants_ms4.py SET FOLDER  # writes one of these in all ways that the standard allows
     maturin develop --release
     pytest -n 4                     # compares every table, observation and store with casacore, pyuvdata and zarr-python
-    python benchmarks/read.py FILE  # speed, next to other libraries; far.py is for stores on a server
+    python benchmarks/read.py FILE  # speed, next to other libraries; far.py is for stores on a server, write.py for writing
     cargo test --release && cargo clippy --all-targets --features torchvisibility/python
     cargo run --release --example damage -- 1 60 FILE...  # reads damaged copies for a minute
     python tools/licences.py        # writes LICENSE-CRATES, after Cargo.lock has changed
 
 `Cargo.toml` names one commit each of [bolide](https://github.com/astroai/bolide),
-[torchhdf5](https://github.com/astroai/torchhdf5) and [torchfits](https://github.com/sfabbro/torchfits). The last two have
-to name the same commit of bolide. As long as they are private, cargo needs `CARGO_NET_GIT_FETCH_WITH_CLI=true` to fetch
-them with the login of git. To change them together with this library, clone them next to it, and write into
-`.cargo/config.toml` of the folder that has all four:
+[torchhdf5](https://github.com/astroai/torchhdf5), [torchzarr](https://github.com/astroai/torchzarr) and
+[torchfits](https://github.com/sfabbro/torchfits). The last three have to name the same commit of bolide. To change them
+together with this library, clone them next to it, and write into `.cargo/config.toml` of the folder that has all five:
 
 ```toml
 [patch."https://github.com/astroai/bolide"]
@@ -164,4 +167,5 @@ With that, cargo takes the commits out of `Cargo.lock`. Leave this change out of
 
 [docs/speed.md](docs/speed.md) says how fast it is: on average about 7 times as fast as casacore, 4.5 times as fast
 as arcae and 10 times as fast as xradio, and 20 to 30 times as fast as pyuvdata. [docs/tiled.md](docs/tiled.md) and
-[docs/dysco.md](docs/dysco.md) describe files of casacore that no other document does.
+[docs/dysco.md](docs/dysco.md) describe files of casacore that no other document does, and
+[docs/storage.md](docs/storage.md) says which of its storage managers can be read.

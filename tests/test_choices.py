@@ -52,7 +52,7 @@ def test_lists_of_rows(made, make_list):
 def test_rows_without_signs(made, dtype):
     found, values = chosen(made, np.array([3, 59, 0], dtype))
     np.testing.assert_array_equal(found, values[[3, 59, 0]], strict=True)
-    with pytest.raises(IndexError, match="outside of an axis"):
+    with pytest.raises(IndexError, match="is not on axis 0|too large"):
         chosen(made, np.array([np.iinfo(dtype).max], dtype))
 
 
@@ -62,7 +62,7 @@ def test_booleans(made, make_list):
     wanted = [row % 7 == 3 for row in range(ROWS)]
     found, values = chosen(made, make_list(wanted))
     np.testing.assert_array_equal(found, values[wanted], strict=True)
-    with pytest.raises(ValueError, match="there are 60 rows, and a choice for 59 of them"):
+    with pytest.raises(IndexError, match="has 59 entries, and the axis has 60"):
         chosen(made, make_list(wanted[1:]))
 
 
@@ -91,10 +91,10 @@ def test_no_rows(made, rows):
         (1.5, TypeError),
         ("TIME", TypeError),
         (np.array([1.0, 2.0]), TypeError),
-        (torch.ones(2, 2, dtype=torch.int64), ValueError),
+        (torch.ones(2, 2, dtype=torch.int64), IndexError),
         (60, IndexError),
         ([0, -61], IndexError),
-        ([10**30], TypeError),
+        ([10**30], IndexError),
         (slice(None, None, -1), ValueError),
     ],
     ids=repr,
@@ -116,7 +116,7 @@ def test_other_axes(made):
             part[:, channels]
         with pytest.raises(TypeError, match="only rows can be a list or a tensor"):
             column[:, channels]
-    with pytest.raises(TypeError, match="a single boolean"):
+    with pytest.raises(TypeError, match="an index has numbers, slices"):
         column[:, True]
     with pytest.raises(IndexError, match="a part has rows, channels and polarizations"):
         part[0, 0, 0, 0]

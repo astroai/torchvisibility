@@ -1,6 +1,8 @@
 //! Columns that have no files of their own. Their values are made from those of another column in the same table, such as
 //! numbers of 16 bits with a scale and an offset, or are those of a column in another table.
 
+use std::sync::Arc;
+
 use bolide_base::{Array, DType, Element, Result};
 use bolide_gather::Goal;
 
@@ -523,13 +525,9 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    pub fn open(
-        context: Context,
-        columns: &[std::sync::Arc<ColumnDescription>],
-        rows: Option<String>,
-    ) -> Result<Forward> {
+    pub fn open(context: Context, columns: &[Arc<ColumnDescription>], rows: Option<String>) -> Result<Forward> {
         // The keyword can have the name of the engine behind this.
-        let path = |column: &std::sync::Arc<ColumnDescription>| {
+        let path = |column: &Arc<ColumnDescription>| {
             let mut fields = column.keywords.fields.iter();
             let path = fields.find(|(name, _)| name.starts_with("_ForwardColumn_TableName"));
             let path = path.and_then(|(_, value)| value.as_str());
