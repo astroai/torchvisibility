@@ -18,6 +18,10 @@ compared with casacore in the tests:
 | `BitFlagsEngine` | flags that come from the bits of another column | no |
 | `ForwardColumnEngine`, `ForwardColumnIndexedRowEngine` | columns of another table | no |
 
+A table can have new rows if all of its managers are in the first three lines, without `TiledDataStMan`, or make their
+column from another one, as those from `CompressFloat` to `BitFlagsEngine` do. Any other one gives an error, and the table
+stays as it is.
+
 A table can also have the files of all its managers in one, `table.mf`. Those can be read, too.
 
 `Adios2StMan`, `VirtualTaQLColumn` and the manager of ALMA that casacore does not have itself give an error that names them. So do tables whose files are all in one file of HDF5.

@@ -64,6 +64,19 @@ table["MODEL_DATA"][:100] = 1 + 0j
 tv.open("cleaned.ms").parts[0].read(data="MODEL_DATA")
 ```
 
+So are new rows. Their numbers are zero until somebody writes them, and their arrays have the shapes of the last row, or those
+of the row `like`:
+
+```python
+rows = table.add_rows(50, like=0)  # a slice for the new rows
+table["DATA"][rows] = torch.ones(50, *table["DATA"].shape(0))
+table["TIME"][rows] = table["TIME"][-51] + 8.0
+```
+
+`shapes={"DATA": (64, 4)}` gives them other ones, and is needed where a table has no rows yet. Columns of
+`IncrementalStMan` have the value of the row before, as with casacore. If something goes wrong, such as a full disk, the
+table stays as it was.
+
 casacore and this library wait for each other's locks. [Storage managers](storage.md) says which columns can be written.
 
 ## From tensors

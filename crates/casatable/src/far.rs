@@ -202,6 +202,17 @@ impl Folder for Far {
             unsupported!("{path}: it needs the table {name}, which lies outside of what was opened")
         };
         // The same rules as on a disk: `./` is the folder that this table is in, and `././` the table itself.
+        if let Some(place) = name.strip_suffix("/.")
+            && let Some(around) = self.inside.strip_suffix(place)
+            && (around.is_empty() || around.ends_with('/'))
+        {
+            let depth = place.split('/').count();
+            return Ok(Arc::new(Far {
+                files: self.files.clone(),
+                path: self.path.ancestors().nth(depth).unwrap_or(&self.path).to_owned(),
+                inside: around.trim_end_matches('/').to_owned(),
+            }));
+        }
         let rest = name.strip_prefix("./").ok_or_else(outside)?;
         let (inside, path) = match rest.strip_prefix("./") {
             Some(rest) => {

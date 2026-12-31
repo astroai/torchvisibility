@@ -53,6 +53,8 @@ pub(crate) struct Plain {
 pub(crate) struct Places {
     /// The version of the table, and that of the list of storage managers.
     versions: (u32, u32),
+    /// The number of rows, once for the table and once for the storage managers.
+    rows: [Range<usize>; 2],
     /// The description of the columns, and the number of them.
     description: usize,
     count: usize,
@@ -94,14 +96,16 @@ impl TableFile {
         if !(1..=3).contains(&object.version) {
             return Err(unsupported!("table.dat has version {}", object.version));
         }
+        let start = io.at();
         let rows = if object.version > 2 {
             io.u64()?
         } else {
             io.u32()?.into()
         };
+        let place = start..io.at();
         let is_big = io.u32()? == 0;
         let table = match io.string()?.as_str() {
-            "PlainTable" => TableFile::Plain(plain(&mut io, object.version, rows, is_big)?),
+            "PlainTable" => TableFile::Plain(plain(&mut io, object.version, (rows, place), is_big)?),
             "RefTable" => TableFile::Reference(reference(&mut io)?),
             "ConcatTable" => concatenated(&mut io)?,
             kind => return Err(unsupported!("a table of the kind {kind:?}")),
@@ -111,7 +115,8 @@ impl TableFile {
     }
 }
 
-fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain> {
+/// `rows` is how many there are, and where that is in the file.
+fn plain(io: &mut AipsIo, version: u32, rows: (u64, Range<usize>), is_big: bool) -> Result<Plain> {
     let mut places = Places {
         description: io.at(),
         ..Places::default()
@@ -139,11 +144,18 @@ fn plain(io: &mut AipsIo, version: u32, rows: u64, is_big: bool) -> Result<Plain
         version if version < 0 => version.unsigned_abs(),
         _ => 1,
     };
+    // The first version has the number of rows in this place.
+    let start = if set == 1 { io.at() - 4 } else { io.at() };
     match set {
         1 => (),
         2 => drop(io.u32()?),
-        3 => drop((io.u64()?, io.i32()?, io.i32()?)),
+        3 => drop(io.u64()?),
         version => return Err(unsupported!("the storage managers are listed in version {version}")),
+    }
+    let (rows, first) = rows;
+    places.rows = [first, start..io.at()];
+    if set == 3 {
+        io.take(8)?;
     }
     places.versions = (version, set);
     places.next = io.at();
@@ -283,6 +295,16 @@ impl Plain {
             *word = (length as u32).to_be_bytes();
         }
         Ok(made)
+    }
+
+    /// `table.dat` with another number of rows.
+    pub fn with_rows(&self, bytes: &[u8], rows: u32) -> Vec<u8> {
+        let mut made = bytes.to_vec();
+        for place in &self.places.rows {
+            let number = u64::from(rows).to_be_bytes();
+            made[place.clone()].copy_from_slice(&number[8 - place.len()..]);
+        }
+        made
     }
 
     /// The number that the next storage manager gets.

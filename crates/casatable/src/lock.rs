@@ -151,6 +151,16 @@ impl Locked {
         })
     }
 
+    /// Say that there are so many rows now, for which all files have changed.
+    pub fn rows_added(&self, rows: u64) -> Result<()> {
+        self.tell(|counts| {
+            counts.rows = rows;
+            for count in &mut counts.managers {
+                *count = count.wrapping_add(1);
+            }
+        })
+    }
+
     /// Say that there is a new column with a storage manager of its own, in the place of one that has gone, if any.
     pub fn column_added(&self, gone: Option<usize>) -> Result<()> {
         self.tell(|counts| {

@@ -177,8 +177,19 @@ impl Folder for Directory {
     }
 }
 
-/// `./` in front of a name means the folder that `table` lies in, and `././` means `table` itself.
+/// `./` in front of a name means the folder that `table` lies in, and `././` means `table` itself. `/.` at the end means the
+/// table that has this one in a place with this name, such as a Measurement Set for its own rows in another order.
 fn relative(name: &str, table: &Path) -> PathBuf {
+    // `.` and `..` do not say where they are.
+    let known = table.file_name().is_none().then(|| table.canonicalize().ok()).flatten();
+    let table = known.as_deref().unwrap_or(table);
+    if let Some(inside) = name.strip_suffix("/.") {
+        let whole = std::path::absolute(table).unwrap_or_default();
+        if let Some(table) = [table, &whole].into_iter().find(|table| table.ends_with(inside)) {
+            let around = table.ancestors().nth(Path::new(inside).components().count());
+            return around.unwrap_or(Path::new("")).to_owned();
+        }
+    }
     let (mut rest, mut removed) = (name, 0);
     while let Some(shorter) = rest.strip_prefix("./") {
         (rest, removed) = (shorter, removed + 1);
@@ -201,5 +212,11 @@ mod tests {
         assert_eq!(relative("./b.ms", table), Path::new("/data/b.ms"));
         assert_eq!(relative("/other/b.ms", table), Path::new("/other/b.ms"));
         assert_eq!(relative("./b.ms", Path::new("a.ms")), Path::new("b.ms"));
+        assert_eq!(
+            relative("SORTED/.", Path::new("/data/a.ms/SORTED")),
+            Path::new("/data/a.ms")
+        );
+        assert_eq!(relative("a/SORTED/.", Path::new("b.ms/a/SORTED")), Path::new("b.ms"));
+        assert_eq!(relative("SORTED/.", Path::new("SORTED")), Path::new(""));
     }
 }

@@ -1,5 +1,6 @@
 //! `Table` and `Column`: any table of casacore.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bolide_base::lock::Lock;
@@ -8,9 +9,9 @@ use bolide_base::{Array, DType, Error, pool};
 use casatable::{
     Cells, Column, DataType, Far, Folder, NewColumn, NewTable, Record, Rows, Section, Table, Value, Values,
 };
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySlice, PyTuple};
 
 use super::far::{Name, Source, away, name};
 use super::select;
@@ -57,21 +58,38 @@ impl Mode {
 /// A table of casacore, such as a Measurement Set, one of its subtables, a calibration table or an image of CASA.
 #[pyclass(frozen, name = "Table", module = "torchvisibility")]
 pub struct PyTable {
-    table: Table,
-    /// The same with a new column. This one counts when there is one.
-    newer: Lock<Option<Table>>,
+    now: Arc<Now>,
     mode: Mode,
+}
+
+/// The table as it is after the last change of its rows and columns, for itself and for its columns.
+struct Now {
+    first: Table,
+    /// This one counts when there is one.
+    newer: Lock<Option<Table>>,
+}
+
+impl Now {
+    fn get(&self) -> Table {
+        self.newer.lock().clone().unwrap_or_else(|| self.first.clone())
+    }
+
+    fn set(&self, table: Table) {
+        *self.newer.lock() = Some(table);
+    }
 }
 
 impl PyTable {
     fn table(&self) -> Table {
-        self.newer.lock().clone().unwrap_or_else(|| self.table.clone())
+        self.now.get()
     }
 
     fn of(table: Table, mode: Mode) -> PyTable {
         PyTable {
-            table,
-            newer: Lock::default(),
+            now: Arc::new(Now {
+                first: table,
+                newer: Lock::default(),
+            }),
             mode,
         }
     }
@@ -277,8 +295,44 @@ impl PyTable {
             }
             table.with_column(&column, values, replace, threads)
         })?;
-        *self.newer.lock() = Some(table);
+        self.now.set(table);
         self.__getitem__(name)
+    }
+
+    /// Add rows at the end. Their numbers are zero, and their strings empty. Columns of IncrementalStMan have the value of
+    /// the row before.
+    ///
+    /// Args:
+    ///     count: how many.
+    ///     like: the row whose arrays have the shapes that those of the new rows get. The last one, if nobody says.
+    ///     shapes: other shapes for some columns, by their names.
+    ///
+    /// Returns:
+    ///     A slice with the new rows, such as for `table["DATA"][rows] = values`.
+    #[pyo3(signature = (count, *, like=None, shapes=None))]
+    fn add_rows<'py>(
+        &self,
+        py: Python<'py>,
+        count: u64,
+        like: Option<i64>,
+        shapes: Option<HashMap<String, Vec<usize>>>,
+    ) -> PyResult<Bound<'py, PySlice>> {
+        self.mode.check()?;
+        let table = self.table();
+        let before = table.rows();
+        let row = |like: i64| match u64::try_from(like) {
+            Ok(like) => Ok(like),
+            Err(_) => before.checked_sub(like.unsigned_abs()).ok_or_else(|| {
+                PyIndexError::new_err(format!("there is no row {like}, because the table has {before} rows"))
+            }),
+        };
+        let like = like.map(row).transpose()?;
+        let shapes: Vec<_> = shapes.into_iter().flatten().collect();
+        let table = away(py, || table.with_rows(count, like, &shapes))?;
+        // Another program can have added some as well.
+        let after = table.rows() as isize;
+        self.now.set(table);
+        Ok(PySlice::new(py, after - count as isize, after, 1))
     }
 
     fn __getitem__(&self, name: &str) -> PyResult<PyColumn> {
@@ -288,8 +342,8 @@ impl PyTable {
             return Err(PyKeyError::new_err(text));
         }
         Ok(PyColumn {
-            column: table.column(name)?,
-            rows: table.rows(),
+            table: self.now.clone(),
+            name: name.to_owned(),
             mode: self.mode,
         })
     }
@@ -314,11 +368,11 @@ impl PyTable {
     }
 }
 
-/// A column of a table. `column[rows, ...]` reads from it, as from a tensor.
+/// A column of a table. `column[rows, ...]` reads from it, as from a tensor. It has the new rows of its table as well.
 #[pyclass(frozen, name = "Column", module = "torchvisibility")]
 pub struct PyColumn {
-    column: Column,
-    rows: u64,
+    table: Arc<Now>,
+    name: String,
     mode: Mode,
 }
 
@@ -326,47 +380,47 @@ pub struct PyColumn {
 impl PyColumn {
     #[getter]
     fn name(&self) -> &str {
-        &self.column.description().name
+        &self.name
     }
 
     #[getter]
-    fn comment(&self) -> &str {
-        &self.column.description().comment
+    fn comment(&self) -> PyResult<String> {
+        Ok(self.column()?.description().comment.clone())
     }
 
     /// The type of the numbers, `string`, or `record`, which cannot be read.
     #[getter]
-    fn dtype(&self) -> &'static str {
-        match self.column.description().dtype {
+    fn dtype(&self) -> PyResult<&'static str> {
+        Ok(match self.column()?.description().dtype {
             DataType::String => "string",
             dtype => dtype.dtype().map_or("record", DType::name),
-        }
+        })
     }
 
     #[getter]
-    fn is_array(&self) -> bool {
-        self.column.description().is_array
+    fn is_array(&self) -> PyResult<bool> {
+        Ok(self.column()?.description().is_array)
     }
 
     #[getter]
     fn keywords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        dictionary(py, &self.column.description().keywords)
+        dictionary(py, &self.column()?.description().keywords)
     }
 
     /// How casacore has written the column, such as `TiledShapeStMan`.
     #[getter]
-    fn manager(&self) -> Option<&str> {
-        self.column.manager()
+    fn manager(&self) -> PyResult<Option<String>> {
+        Ok(self.column()?.manager().map(str::to_owned))
     }
 
     /// The shape of the cell in a row, or None if nobody wrote it.
     fn shape<'py>(&self, py: Python<'py>, row: u64) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let shape = away(py, || self.column.shape(row))?;
+        let shape = away(py, || self.column()?.shape(row))?;
         shape.map(|shape| PyTuple::new(py, shape)).transpose()
     }
 
     fn __len__(&self) -> usize {
-        self.rows as usize
+        self.table.get().rows() as usize
     }
 
     fn __bool__(&self) -> bool {
@@ -395,9 +449,10 @@ impl PyColumn {
         threads: Option<usize>,
     ) -> PyResult<()> {
         self.mode.check()?;
-        let (rows, is_single) = select::rows(rows, self.rows)?;
-        let (dtype, threads) = (self.column.dtype()?, threads.unwrap_or_else(pool::available));
-        let cell = away(py, || self.cell_shape(&rows))?;
+        let column = self.column()?;
+        let (rows, is_single) = select::rows(rows, column.table().rows())?;
+        let (dtype, threads) = (column.dtype()?, threads.unwrap_or_else(pool::available));
+        let cell = away(py, || cell_shape(&column, &rows))?;
         let (spans, stays) = select::spans(section, &cell)?;
         let section = Section::new(&cell, spans)?;
         let axes = section.counts().into_iter().zip(stays).filter(|axis| axis.1);
@@ -407,7 +462,7 @@ impl PyColumn {
             .chain(axes.map(|axis| axis.0))
             .collect();
         let given = Given::of(values)?.with(dtype, &shape, threads)?;
-        away(py, || self.column.write(&rows, &section, given.bytes()?, threads))
+        away(py, || column.write(&rows, &section, given.bytes()?, threads))
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -437,23 +492,24 @@ impl PyColumn {
         threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let goal = Goal::new(library, device)?;
-        let (rows, is_single) = select::rows(rows, self.rows)?;
-        if self.is_text() {
+        let column = self.column()?;
+        let (rows, is_single) = select::rows(rows, column.table().rows())?;
+        if column.description().dtype == DataType::String {
             let is_whole =
                 |section: &Bound<'_, PyTuple>| section.iter().all(|item| item.is_instance_of::<PyEllipsis>());
             if out.is_some() || !section.is_none_or(is_whole) {
                 let text = "text comes as a list. It takes rows, but no parts of cells, and no tensor for the result";
                 return Err(PyTypeError::new_err(text));
             }
-            return self.read_text(py, &rows, is_single);
+            return read_text(py, &column, &rows, is_single);
         }
-        let cell = away(py, || self.cell_shape(&rows))?;
+        let cell = away(py, || cell_shape(&column, &rows))?;
         let (spans, stays) = select::spans(section, &cell)?;
         let section = Section::new(&cell, spans)?;
         let counts = section.counts();
         let axes = counts.into_iter().zip(stays).filter(|axis| axis.1).map(|axis| axis.0);
         let shape: Vec<_> = (!is_single).then_some(rows.len()).into_iter().chain(axes).collect();
-        let (dtype, threads) = (self.column.dtype()?, threads.unwrap_or_else(pool::available));
+        let (dtype, threads) = (column.dtype()?, threads.unwrap_or_else(pool::available));
         if out.is_none() {
             goal.check(py, dtype)?;
         }
@@ -461,55 +517,64 @@ impl PyColumn {
             let mut view = View::of(out)?;
             select::check_out(&view, dtype, &shape)?;
             let bytes = view.bytes_mut()?;
-            away(py, || self.column.read(&rows, &section, bytes, threads))?;
+            away(py, || column.read(&rows, &section, bytes, threads))?;
             return Ok(out.clone().unbind());
         }
         let array = away(py, || {
             let mut array = Array::new(dtype, &shape)?;
-            self.column.read(&rows, &section, array.bytes_mut(), threads)?;
+            column.read(&rows, &section, array.bytes_mut(), threads)?;
             Ok::<_, Error>(array)
         })?;
         Ok(goal.give(py, array)?.unbind())
     }
 
-    fn __repr__(&self) -> String {
-        format!("Column({}, {}, {} rows)", self.name(), self.dtype(), self.rows)
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!(
+            "Column({}, {}, {} rows)",
+            self.name,
+            self.dtype()?,
+            self.__len__()
+        ))
     }
 }
 
 impl PyColumn {
-    fn is_text(&self) -> bool {
-        self.column.description().dtype == DataType::String
+    fn column(&self) -> bolide_base::Result<Column> {
+        self.table.get().column(&self.name)
     }
+}
 
-    /// The shape of the cells in these rows, which is the one of the first. Reading checks the others. When there is no
-    /// row, it is what one would expect from the column.
-    fn cell_shape(&self, rows: &Rows) -> bolide_base::Result<Vec<usize>> {
-        let row = if rows.is_empty() { 0 } else { rows.get(0) };
-        let shape = if row < self.rows { self.column.shape(row)? } else { None };
-        let description = self.column.description();
-        if let (None, true) = (&shape, rows.is_empty()) {
-            let unknown = || vec![0; description.ndim.unwrap_or(0)];
-            return Ok(description.shape.clone().unwrap_or_else(unknown));
-        }
-        shape.ok_or_else(|| {
-            let (path, name) = (self.column.table().path().display(), self.name());
-            Error::Argument(format!(
-                "{path}, column {name}: nobody has written the cell in row {row}"
-            ))
-        })
+/// The shape of the cells in these rows, which is the one of the first. Reading checks the others. When there is no row, it
+/// is what one would expect from the column.
+fn cell_shape(column: &Column, rows: &Rows) -> bolide_base::Result<Vec<usize>> {
+    let row = if rows.is_empty() { 0 } else { rows.get(0) };
+    let shape = if row < column.table().rows() {
+        column.shape(row)?
+    } else {
+        None
+    };
+    let description = column.description();
+    if let (None, true) = (&shape, rows.is_empty()) {
+        let unknown = || vec![0; description.ndim.unwrap_or(0)];
+        return Ok(description.shape.clone().unwrap_or_else(unknown));
     }
+    shape.ok_or_else(|| {
+        let (path, name) = (column.table().path().display(), &description.name);
+        Error::Argument(format!(
+            "{path}, column {name}: nobody has written the cell in row {row}"
+        ))
+    })
+}
 
-    /// A string for each row, or a list of them if the cells are arrays. PyTorch and JAX have no tensors of strings.
-    fn read_text(&self, py: Python<'_>, rows: &Rows, is_single: bool) -> PyResult<Py<PyAny>> {
-        let cells = away(py, || self.column.strings(rows))?;
-        let cells = if self.is_array() {
-            cells.into_pyobject(py)?
-        } else {
-            cells.concat().into_pyobject(py)?
-        };
-        Ok(if is_single { cells.get_item(0)? } else { cells }.unbind())
-    }
+/// A string for each row, or a list of them if the cells are arrays. PyTorch and JAX have no tensors of strings.
+fn read_text(py: Python<'_>, column: &Column, rows: &Rows, is_single: bool) -> PyResult<Py<PyAny>> {
+    let cells = away(py, || column.strings(rows))?;
+    let cells = if column.description().is_array {
+        cells.into_pyobject(py)?
+    } else {
+        cells.concat().into_pyobject(py)?
+    };
+    Ok(if is_single { cells.get_item(0)? } else { cells }.unbind())
 }
 
 /// The rows, and the rest of what somebody writes between brackets.

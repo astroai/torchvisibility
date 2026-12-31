@@ -135,7 +135,7 @@ impl Values {
     }
 
     /// Write them in this type, which is an error if it cannot have them.
-    fn write(&self, io: &mut Writer, dtype: DataType) -> Result<()> {
+    pub(crate) fn write(&self, io: &mut Writer, dtype: DataType) -> Result<()> {
         use DataType::*;
         let wrong = || argument!("{self:?} cannot be a keyword of the type {dtype:?}");
         /// Whole numbers that fit into another type.

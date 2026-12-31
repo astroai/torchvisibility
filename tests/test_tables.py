@@ -240,6 +240,23 @@ def test_tables_of_tables(selected, tmp_path):
     np.testing.assert_array_equal(tv.Table(tmp_path / "all")[name][chosen].numpy(), together[chosen])
 
 
+@pytest.mark.parametrize("place", ["t/SORTED", "t/by/time", "beside"])
+def test_where_a_table_of_tables_is(selected, tmp_path, monkeypatch, place):
+    """A selection can lie inside its own table. Both can move, and somebody can open it from any folder."""
+    path, values = selected
+    shutil.copytree(path, tmp_path / "old/t")
+    (tmp_path / "old/t/by").mkdir()
+    rows, name = [80, 3, 4, 77], "StandardStMan_complex"
+    with open_table(str(tmp_path / "old/t"), ack=False) as table:
+        table.selectrows(rows).copy(str(tmp_path / "old" / place))
+    (tmp_path / "old").rename(tmp_path / "new")
+    place = tmp_path / "new" / place
+    for folder in [tmp_path, place.parent, place]:
+        monkeypatch.chdir(folder)
+        for path in (place, os.path.relpath(place)):
+            np.testing.assert_array_equal(tv.Table(path)[name][:].numpy(), values[name][rows])
+
+
 @pytest.mark.parametrize("manager", ["StandardStMan", "IncrementalStMan"])
 def test_another_program_writes_while_a_table_is_open(tmp_path, manager):
     """casacore moves the values of IncrementalStMan to other buckets when it needs more room."""

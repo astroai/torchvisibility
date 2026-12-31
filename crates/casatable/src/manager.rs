@@ -1,5 +1,7 @@
 //! What a table needs from a storage manager, the part of casacore that decides how columns are written.
 
+use std::fs::File;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::changing::Changing;
@@ -50,6 +52,15 @@ pub(crate) trait StorageManager: Send + Sync {
         ))
     }
 
+    /// Get the files ready for these new rows at the end, and say which bytes make them count, and where these go in the
+    /// main file. Nobody has a reason to look at anything that is written before that, so an error does no harm. New
+    /// numbers are zero. `shapes` has the shape of the arrays in the new rows for each column, or nothing.
+    ///
+    /// If somebody was interrupted, the files can have more rows than the table. The new ones take their place.
+    fn extend(&self, _table: &Table, _rows: Range<u64>, _shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        Err(unsupported!("its storage manager cannot have new rows"))
+    }
+
     /// The same as [`read`](Self::read) for a manager whose rows depend on those before them, and which has to know about
     /// all of them at once.
     fn read_in_order(
@@ -70,6 +81,9 @@ pub(crate) trait StorageManager: Send + Sync {
     /// So many rows are written next to each other. Threads should not share them.
     fn rows_together(&self, table: &Table, column: usize) -> u64;
 }
+
+/// Bytes, and where they go in a file.
+pub(crate) type Edit = (u64, Vec<u8>);
 
 /// Where a storage manager has its files.
 #[derive(Clone)]
@@ -141,6 +155,28 @@ impl Context {
             .iter()
             .try_for_each(write)
             .map_err(|error| damaged!("{name}: {error}"))
+    }
+
+    /// Let a file, which should have so many bytes, have more of them, which are zero.
+    pub fn grow(&self, suffix: &str, from: u64, to: u64) -> Result<()> {
+        let name = self.file(suffix);
+        let file = self.change(&name)?;
+        let failed = |error: std::io::Error| damaged!("{name}: {error}");
+        let size = file.metadata().map_err(failed)?.len();
+        if size < from {
+            return Err(damaged!("{name}: it should have {from} bytes, and has {size}"));
+        }
+        // What somebody was interrupted with can be behind it.
+        if size > from {
+            file.set_len(from).map_err(failed)?;
+        }
+        file.set_len(to).map_err(failed)
+    }
+
+    /// A new file without anything.
+    pub fn create(&self, suffix: &str) -> Result<()> {
+        let path = self.folder.path().join(self.file(suffix));
+        File::create(&path).map(drop).map_err(|error| Error::io(&path, &error))
     }
 
     /// Write a file anew that others may have open, and find it changed then.

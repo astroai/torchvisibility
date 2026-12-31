@@ -295,6 +295,13 @@ def test_tables(server, tmp_path):
         table.selectrows([3, 5]).copy(str(tmp_path / "few"))
     with pytest.raises(NotImplementedError, match="outside of what was opened"):
         tv.Table(server / "few")
+    # Old Measurement Sets have their own rows in another order inside.
+    shutil.copytree(TABLE, tmp_path / "old.ms")
+    with ct.table(str(tmp_path / "old.ms"), readonly=False, ack=False) as table:
+        table.selectrows([3, 5]).copy(str(tmp_path / "old.ms/SORTED_TABLE")).close()
+        table.putkeyword("SORTED_TABLE", f"Table: {tmp_path / 'old.ms/SORTED_TABLE'}")
+    rows = tv.Table(server / "old.ms").subtable("SORTED_TABLE")
+    np.testing.assert_array_equal(rows["UVW"][:], near["UVW"][[3, 5]])
 
 
 @pytest.mark.parametrize("name", ["venus_ephem_test.ms", "small_lofar.ms"])

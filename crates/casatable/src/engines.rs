@@ -1,6 +1,7 @@
 //! Columns that have no files of their own. Their values are made from those of another column in the same table, such as
 //! numbers of 16 bits with a scale and an offset, or are those of a column in another table.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element, Result};
@@ -9,7 +10,7 @@ use bolide_gather::Goal;
 use crate::cells::{Rows, Section, Span};
 use crate::description::ColumnDescription;
 use crate::error::{damaged, unsupported};
-use crate::manager::{Context, Lazy, StorageManager};
+use crate::manager::{Context, Edit, Lazy, StorageManager};
 use crate::record::{DataType, Record, Value, Values};
 use crate::table::{Column, Table};
 
@@ -327,6 +328,11 @@ fn single_dish(number: i32, scale: f32, offset: f32) -> [u8; 8] {
 impl StorageManager for Engine {
     fn rows(&self) -> Option<u64> {
         None
+    }
+
+    /// The columns that it computes from have their own.
+    fn extend(&self, _table: &Table, _rows: Range<u64>, _shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        Ok(None)
     }
 
     fn shape(&self, table: &Table, _column: usize, row: u64) -> Result<Option<Vec<usize>>> {

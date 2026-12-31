@@ -13,7 +13,7 @@ use crate::arrays::ArrayFile;
 use crate::cells::{Rows, Section, volume};
 use crate::description::{ColumnDescription, Manager};
 use crate::error::{damaged, unsupported};
-use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
+use crate::manager::{Context, Edit, Lazy, StorageManager, encoding, other_shape};
 use crate::put::collect;
 use crate::record::DataType;
 use crate::table::Table;
@@ -28,6 +28,8 @@ pub(crate) struct Incremental {
     /// The first row in each bucket, and the first one behind the last bucket.
     first_rows: Vec<u64>,
     buckets: Vec<u64>,
+    /// Where the last of these rows is in the file, and in how many bytes.
+    end: (u64, usize),
     /// Whether all columns share the file with arrays.
     is_shared: bool,
     arrays: Lazy<ArrayFile>,
@@ -67,7 +69,8 @@ impl Incremental {
         }
         io.end(object)?;
 
-        let index = source.read_range((HEADER + n * bucket_bytes).min(source.size())..source.size())?;
+        let index_start = (HEADER + n * bucket_bytes).min(source.size());
+        let index = source.read_range(index_start..source.size())?;
         let mut io = AipsIo::new(&index, context.is_big);
         let object = io.start("ISMIndex")?;
         let used = io.u32()? as usize;
@@ -75,6 +78,7 @@ impl Incremental {
             1 => io.block(4, |io| Ok(io.u32()?.into()))?,
             _ => io.block(8, AipsIo::u64)?,
         };
+        let (behind, row_bytes) = (io.at(), if object.version == 1 { 4 } else { 8 });
         let mut buckets = io.block(4, |io| Ok(io.u32()?.into()))?;
         io.end(object)?;
         if first_rows.len() <= used || buckets.len() < used {
@@ -83,6 +87,7 @@ impl Incremental {
                 buckets.len()
             ));
         }
+        let end = index_start + (behind - (first_rows.len() - used) * row_bytes) as u64;
         first_rows.truncate(used + 1);
         buckets.truncate(used);
         if !first_rows.is_sorted() || buckets.iter().any(|&bucket| bucket >= n) {
@@ -98,6 +103,7 @@ impl Incremental {
             bucket_bytes,
             first_rows,
             buckets,
+            end: (end, row_bytes),
             is_shared,
             arrays,
         })
@@ -277,8 +283,8 @@ impl Incremental {
         runs
     }
 
-    /// Write the file anew, with these runs for each column.
-    fn rewrite(&self, columns: &[Runs], rows: u64) -> Result<()> {
+    /// The whole file with these runs for each column.
+    fn with_runs(&self, columns: &[Runs], rows: u64) -> Result<Vec<u8>> {
         let is_big = self.context.is_big;
         let u32_of = |number: u64| {
             if is_big {
@@ -371,8 +377,32 @@ impl Incremental {
             header[start + 16..start + 20].copy_from_slice(&u32_of(0));
             header[start + 20..start + 24].copy_from_slice(&[0xff; 4]);
         }
-        let bytes = [header, made].concat();
-        self.context.replace("", &bytes)
+        Ok([header, made].concat())
+    }
+
+    /// What a cell has before somebody writes it, as it is in a bucket.
+    fn zero(&self, column: usize) -> Result<Vec<u8>> {
+        let about = &self.columns[column];
+        if about.dtype != DataType::String || self.is_indirect(column) {
+            return Ok(vec![0; self.value_bytes(column)?]);
+        }
+        // The length of everything, with its own four bytes. Several strings also have a length each.
+        let n = match volume(about.shape.as_deref().filter(|_| about.is_array).unwrap_or_default())? {
+            1 => 0,
+            n => n,
+        };
+        let mut value = self.word(4 * (n as u64 + 1), 4);
+        value.resize(4 * (n + 1), 0);
+        Ok(value)
+    }
+
+    /// The lowest bytes of a number, as they are in the file.
+    fn word(&self, number: u64, bytes: usize) -> Vec<u8> {
+        if self.context.is_big {
+            number.to_be_bytes()[8 - bytes..].to_vec()
+        } else {
+            number.to_le_bytes()[..bytes].to_vec()
+        }
     }
 }
 
@@ -451,7 +481,52 @@ impl StorageManager for Incremental {
             false => self.runs(other),
         };
         let runs = (0..self.columns.len()).map(runs).collect::<Result<Vec<_>>>()?;
-        self.rewrite(&runs, all.len() as u64)
+        self.context.replace("", &self.with_runs(&runs, all.len() as u64)?)
+    }
+
+    /// New rows have the values of the last one, because a value belongs to all rows up to the next one. That also is what
+    /// casacore does.
+    fn extend(&self, table: &Table, rows: Range<u64>, shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        // Only arrays of another shape need a new value.
+        let mut starts = vec![None; self.columns.len()];
+        for (column, shape) in shapes.iter().enumerate() {
+            let about = &self.columns[column];
+            let Some(shape) = shape
+                .as_ref()
+                .filter(|_| about.dtype != DataType::String && self.is_indirect(column))
+            else {
+                continue;
+            };
+            if rows.start > 0 && self.shape(table, column, rows.start - 1)?.as_ref() == Some(shape) {
+                continue;
+            }
+            let n = volume(shape)?;
+            let array = vec![
+                0;
+                match encoding(about.dtype, self.context.is_big)? {
+                    Encoding::Bits => n.div_ceil(8),
+                    Encoding::Plain { size, .. } => n * size,
+                }
+            ];
+            starts[column] = Some(self.arrays()?.append(&self.context, "i", shape, &[&array])?[0]);
+        }
+        if rows.start > 0 && starts.iter().all(Option::is_none) {
+            let (at, bytes) = self.end;
+            return Ok(Some((at, self.word(rows.end, bytes))));
+        }
+        let mut columns = Vec::new();
+        for (column, start) in starts.into_iter().enumerate() {
+            let mut runs = match rows.start {
+                0 => vec![(0, self.zero(column)?)],
+                _ => self.runs(column)?,
+            };
+            if let Some(start) = start {
+                runs.retain(|run| run.0 < rows.start);
+                runs.push((rows.start, self.word(start, 8)));
+            }
+            columns.push(runs);
+        }
+        Ok(Some((0, self.with_runs(&columns, rows.end)?)))
     }
 
     fn rows(&self) -> Option<u64> {

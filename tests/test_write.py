@@ -353,7 +353,12 @@ def test_other_programs(two):
         ask("unlock")
         table["A"][0] = 100
         assert ask("read")[1]["A"][0] == 100
-        table.add_column("C", torch.ones(5000))
+        table["A"][table.add_rows(3000)] = 9
+        table["B"][5000:] = 5.0
+        rows, found = ask("read")
+        assert rows == 8000 and found["A"][4999:5001] == [4999, 9] and found["I"][-1] == 49
+        assert found["B"][-1] == [5] * 4 and found["B"][4999] == [1] * 4
+        table.add_column("C", torch.ones(8000))
         table["A"][0] = 101
     finally:
         orders.put(None)

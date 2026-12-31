@@ -7,7 +7,10 @@
 #include <casacore/tables/DataMan/ScaledArrayEngine.h>
 #include <casacore/tables/DataMan/ScaledComplexData.h>
 #include <casacore/tables/DataMan/StManAipsIO.h>
+#include <casacore/tables/DataMan/TiledDataStMan.h>
+#include <casacore/tables/DataMan/TiledDataStManAccessor.h>
 #include <casacore/tables/Tables.h>
+#include <algorithm>
 #include <filesystem>
 using namespace casacore;
 
@@ -113,6 +116,52 @@ int main(int, char** argv) {
       ScalarColumn<uShort>(t, "SCALAR").put(row, 65535 - row);
       ArrayColumn<uShort>(t, "DIRECT").put(row, a);
       ArrayColumn<uShort>(t, "INDIRECT").put(row, a);
+    }
+  }
+  // Cubes that somebody has made one by one. In the first two, rows go along baselines and then times.
+  for (Bool is_big : {False, True}) {
+    TableDesc d;
+    d.addColumn(ArrayColumnDesc<Float>("DATA", 2));
+    d.addColumn(ArrayColumnDesc<Bool>("FLAG", 2));
+    d.addColumn(ArrayColumnDesc<Int>("CORRELATION", 1));
+    d.addColumn(ArrayColumnDesc<Double>("FREQUENCY", 1));
+    d.addColumn(ScalarColumnDesc<Int>("BASELINE"));
+    d.addColumn(ScalarColumnDesc<Double>("TIME"));
+    d.addColumn(ScalarColumnDesc<Int>("ID"));
+    d.defineHypercolumn("CUBES", 4, stringToVector("DATA,FLAG"), stringToVector("CORRELATION,FREQUENCY,BASELINE,TIME"), stringToVector("ID"));
+    SetupNewTable setup(is_big ? "big_cubes" : "cubes", d, Table::New);
+    TiledDataStMan manager("CUBES");
+    setup.bindAll(manager);
+    Table t(setup, 5 * 3 + 5 * 2 + 4 * 3 + 5 * 1, False, is_big ? Table::BigEndian : Table::LittleEndian);
+    TiledDataStManAccessor accessor(t, "CUBES");
+    auto values = [](Int id, Int channels, Int baselines, Int first, Int times) {
+      Record r;
+      Vector<Double> frequencies(channels), all_times(times);
+      Vector<Int> all_baselines(baselines), correlations(2);
+      indgen(frequencies, 1e9 * (id + 1), 1e6);
+      indgen(all_baselines, 100 * id);
+      indgen(correlations, 5 + id, 3);
+      indgen(all_times, Double(first), 0.5);
+      r.define("ID", id);
+      r.define("CORRELATION", correlations);
+      if (channels) r.define("FREQUENCY", frequencies);
+      if (baselines) r.define("BASELINE", all_baselines);
+      r.define("TIME", all_times);
+      return r;
+    };
+    accessor.addHypercube(IPosition(4, 2, 6, 5, 3), IPosition(4, 2, 4, 3, 2), values(0, 6, 5, 10, 3));
+    accessor.addHypercube(IPosition(4, 2, 9, 5, 0), IPosition(4, 1, 9, 5, 1), values(1, 9, 5, 20, 0));
+    accessor.extendHypercube(2, values(1, 0, 0, 20, 2));
+    accessor.addHypercube(IPosition(4, 2, 1, 4, 3), IPosition(4, 2, 1, 4, 8), values(2, 1, 4, 40, 3));
+    accessor.extendHypercube(1, values(1, 0, 0, 30, 1));
+    for (uInt row = 0; row < t.nrow(); ++row) {
+      ArrayColumn<Float> data(t, "DATA");
+      Array<Float> a(data.shape(row));
+      indgen(a, Float(100 * row));
+      data.put(row, a);
+      Array<Bool> flags(a.shape());
+      std::transform(a.begin(), a.end(), flags.begin(), [](Float x) { return Int(x) % 3 == 0; });
+      ArrayColumn<Bool>(t, "FLAG").put(row, flags);
     }
   }
 }

@@ -43,6 +43,14 @@ impl<'a> AipsIo<'a> {
         }
     }
 
+    /// For something that was in an object, with the highest byte first.
+    pub fn part(bytes: &'a [u8]) -> Self {
+        AipsIo {
+            depth: 1,
+            ..AipsIo::new(bytes, true)
+        }
+    }
+
     /// How many bytes come before the next one.
     pub fn at(&self) -> usize {
         self.at

@@ -17,7 +17,9 @@ use crate::description::{ColumnDescription, Manager, new_table};
 use crate::error::argument;
 use crate::lock::new_lock;
 use crate::record::{DataType, Record, Value};
+use crate::standard;
 use crate::table::Table;
+use crate::tiled_header::{About, CubeHeader, Header, Run, SHAPE};
 
 /// Bytes in front of the buckets of StandardStMan.
 const HEADER: usize = 512;
@@ -417,23 +419,21 @@ fn standard(folder: &Path, number: u32, rows: u64, is_big: bool, columns: &[(usi
         index_bucket as i32 - 1
     };
 
-    let mut io = Writer::new(is_big);
-    io.start("StandardStMan", 3)
-        .u8(u8::from(is_big))
-        .count(bucket)
-        .count(all);
-    // The size of the cache, and no buckets that nobody uses.
-    io.u32(2).u32(0).i32(-1);
-    let offset = if index_buckets == 1 { 8 } else { 0 };
-    io.count(index_buckets)
-        .count(index_bucket)
-        .u32(offset)
-        .i32(last_strings)
-        .count(index.len())
-        .u32(1)
-        .end();
+    let header = standard::Header {
+        bucket_bytes: bucket as u32,
+        buckets: all as u32,
+        cache: 2,
+        unused: 0,
+        first_unused: -1,
+        index_buckets: index_buckets as u32,
+        first_index: index_bucket as i32,
+        index_offset: if index_buckets == 1 { 8 } else { 0 },
+        last_strings,
+        index_bytes: index.len() as u32,
+        sets: 1,
+    };
     file.grow((HEADER + all * bucket) as u64)?;
-    file.write(&io.finish(), 0)?;
+    file.write(&header.write(is_big), 0)?;
     for (i, strings) in heap.bytes.chunks(heap.room).enumerate() {
         let is_last = i + 1 == heap.buckets();
         let next = if is_last { -1 } else { (data_buckets + i + 1) as i32 };
@@ -488,7 +488,7 @@ fn encoded(dtype: DataType, values: &[u8], is_big: bool) -> Vec<u8> {
 
 /// The shape of a tile, with the rows as its last axis and the fastest axis first. A cell that is large is cut along its
 /// slowest axis, which are the channels.
-fn tile(shape: &[usize], bits: usize, rows: u64) -> Vec<usize> {
+pub(crate) fn tile(shape: &[usize], bits: usize, rows: u64) -> Vec<i64> {
     let mut tile: Vec<_> = shape.iter().rev().copied().collect();
     let row_bits = TILE * 8 / ROWS_IN_TILE;
     for axis in (0..tile.len()).rev() {
@@ -503,7 +503,7 @@ fn tile(shape: &[usize], bits: usize, rows: u64) -> Vec<usize> {
     let row = tile.iter().product::<usize>() * bits;
     let most = usize::try_from(rows).unwrap_or(usize::MAX).max(1);
     tile.push((TILE * 8 / row).max(1).min(most));
-    tile
+    tile.into_iter().map(|n| n as i64).collect()
 }
 
 fn tiled(folder: &Path, number: u32, rows: u64, is_big: bool, column: &NewColumn) -> Result<Vec<u8>> {
@@ -523,7 +523,11 @@ fn tiled(folder: &Path, number: u32, rows: u64, is_big: bool, column: &NewColumn
         before += count;
         let Some(shape) = shape else {
             // They are in the first cube, which has no place for them.
-            runs.push((before - 1, 0, 0));
+            runs.push(Run {
+                last: before - 1,
+                cube: 0,
+                place: 0,
+            });
             continue;
         };
         let cube = cubes.iter().position(|cube| cube.0 == shape).unwrap_or_else(|| {
@@ -531,61 +535,52 @@ fn tiled(folder: &Path, number: u32, rows: u64, is_big: bool, column: &NewColumn
             cubes.len() - 1
         });
         cubes[cube].1 += count;
-        runs.push((before - 1, cube + 1, cubes[cube].1 - 1));
+        runs.push(Run {
+            last: before - 1,
+            cube: cube + 1,
+            place: cubes[cube].1 - 1,
+        });
     }
     let tiles: Vec<_> = cubes.iter().map(|&(shape, rows)| tile(shape, bits, rows)).collect();
-    let mut io = Writer::new(true);
-    io.start("TiledShapeStMan", 1)
-        .start("TiledStMan", 2)
-        .u8(u8::from(is_big))
-        .u32(number)
-        .u32(rows as u32);
-    io.u32(1).i32(dtype.code()).string(&column.name).u32(0).count(ndim + 1);
+    let axes = |shape: &[usize], rows: u64| shape.iter().rev().map(|&n| n as i64).chain([rows as i64]).collect();
     // The first cube has rows that nobody has written, and no file.
-    io.count(cubes.len() + 1).u8(0);
+    let mut header = Header {
+        kind: SHAPE.to_owned(),
+        version: 1,
+        base_version: 2,
+        is_big,
+        number,
+        rows,
+        about: About {
+            types: vec![dtype.code()],
+            name: column.name.clone(),
+            cache: 0,
+            axes: ndim + 1,
+        },
+        files: vec![None],
+        cubes: vec![CubeHeader::new(Vec::new(), Vec::new(), None, 0)?],
+        tile: tiles.first().cloned().unwrap_or_default(),
+        runs,
+        chunks: Vec::new(),
+    };
     for (i, (&(shape, rows), tile)) in cubes.iter().zip(&tiles).enumerate() {
-        let in_tile = tile.iter().product::<usize>() * bits;
-        let axes = shape.iter().rev().map(|&n| n as u64).chain([rows]);
-        let count: u64 = axes.zip(tile).map(|(n, &tile)| n.div_ceil(tile as u64)).product();
+        let in_tile = tile.iter().product::<i64>() as usize * bits;
+        let shape: Vec<i64> = axes(shape, rows);
+        let count: u64 = shape
+            .iter()
+            .zip(tile)
+            .map(|(&n, &tile)| (n as u64).div_ceil(tile as u64))
+            .product();
         let bytes = count * in_tile.div_ceil(8) as u64;
         create(folder, format!("table.f{number}_TSM{}", i + 1))?.grow(bytes)?;
-        io.u8(1);
-        match u32::try_from(bytes) {
-            Ok(bytes) => io.u32(1).count(i + 1).u32(bytes),
-            Err(_) => io.u32(2).count(i + 1).number(bytes.to_le_bytes()),
-        };
-    }
-    io.count(cubes.len() + 1);
-    let none = (&Vec::new(), 0);
-    for (i, &(shape, rows)) in [none].iter().chain(&cubes).enumerate() {
-        io.u32(1);
-        Record::default().write(&mut io, "Record")?;
+        header.files.push(Some(bytes));
         // The rows are the slowest axis, along which a cube can grow.
-        let shape: Vec<usize> = if i == 0 {
-            Vec::new()
-        } else {
-            [&[rows as usize], shape.as_slice()].concat()
-        };
-        let tile: Vec<_> = tiles
-            .get(i.wrapping_sub(1))
-            .into_iter()
-            .flatten()
-            .rev()
-            .copied()
-            .collect();
-        io.u8(u8::from(i > 0))
-            .count(shape.len())
-            .position(&shape)
-            .position(&tile);
-        io.i32(if i == 0 { -1 } else { i as i32 }).u32(0);
+        header.cubes.push(CubeHeader {
+            is_extensible: true,
+            ..CubeHeader::new(shape, tile.clone(), Some(i + 1), 0)?
+        });
     }
-    io.end();
-    let first: Vec<_> = tiles.first().into_iter().flatten().rev().copied().collect();
-    io.position(&first).count(runs.len());
-    io.block(runs.iter().map(|run| run.0 as u32))
-        .block(runs.iter().map(|run| run.1 as u32));
-    io.block(runs.iter().map(|run| run.2 as u32)).end();
-    create(folder, format!("table.f{number}"))?.write(&io.finish(), 0)?;
+    create(folder, format!("table.f{number}"))?.write(&header.write()?, 0)?;
     Ok(Vec::new())
 }
 

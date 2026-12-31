@@ -27,9 +27,14 @@ column of booleans takes one bit for a pixel, the lowest bit of a byte first, an
 | `TiledColumnStMan` | one for all rows | the row itself |
 | `TiledCellStMan` | one for every row | there is no axis for rows |
 | `TiledShapeStMan` | one for every shape of a cell | a list of runs in the header |
+| `TiledDataStMan` | whatever a program has asked for | a list of chunks in the header |
 
 A run of `TiledShapeStMan` has three numbers: its last row, its cube, and the place of that last row in the cube. The
 rows before it count down from there. The first cube is empty, and stands for rows that nobody wrote.
+
+A chunk of `TiledDataStMan` has three numbers as well: its first row, its cube, and the place of that first row on the
+last axis of the cube. In all other managers the last axis is the only one for rows. Here a cube such as
+`[4, 64, baselines, times]` can have several: the rows go along the first one of them, then along the next.
 
 ## Files
 
@@ -37,4 +42,6 @@ The header is `table.fN`, in the format of AipsIO with the order of bytes of the
 with tiles (`table.fN_TSM0`, `table.fN_TSM1` and so on), and for every cube its shape, the shape of its tiles, its file
 and its offset there. Cubes with a file number of -1 have nothing written.
 
-Values of coordinates can be in the header instead of the tiles. This version says so, and does not read them.
+A column can also be a coordinate of the cubes, such as the frequencies of a cube of visibilities. Its values are in the
+header, in a record for each cube: one value for the whole cube, or one for each place on an axis. If that is an axis of
+a cell, the cell is the whole list. If it is one for rows, the cell is the value for the place of the row.

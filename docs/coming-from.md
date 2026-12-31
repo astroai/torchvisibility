@@ -53,9 +53,11 @@ To write, open it with `t = tv.Table("observation.ms", mode="r+")`:
 
 - `t["DATA"][...] = values` is `t.putcol("DATA", values)`, and `t["DATA"][5] = value` is `t.putcell("DATA", 5, value)`;
 - `t.add_column("MODEL_DATA", like="DATA")` is `t.addcols(...)`, without a description of the column;
+- `rows = t.add_rows(50)` is `t.addrows(50)`, and `t["DATA"][rows] = values` fills them. All arrays have a shape from the
+  start, which is that of the last row if nobody says another one;
 - `tv.Table.create("new", {"NAME": tensor})` makes a table.
 
-There is no way to add rows to a table, or to sort it.
+There is no way to remove rows from a table, or to sort it.
 
 ## pyuvdata: `UVData`
 

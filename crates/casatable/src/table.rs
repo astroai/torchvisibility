@@ -87,7 +87,7 @@ impl Bound {
             Ok(match manager.kind.as_str() {
                 "StandardStMan" => Box::new(Standard::open(context, manager, columns)?),
                 "IncrementalStMan" => Box::new(Incremental::open(context, manager, columns)?),
-                "TiledShapeStMan" | "TiledColumnStMan" | "TiledCellStMan" => {
+                "TiledShapeStMan" | "TiledColumnStMan" | "TiledCellStMan" | "TiledDataStMan" => {
                     Box::new(Tiled::open(context, manager, columns, &self.hypercolumns)?)
                 }
                 "DyscoStMan" => Box::new(Dysco::open(context, columns)?),
@@ -419,19 +419,129 @@ impl Table {
         self.add_column(new, values, replaces, threads).map_err(explain)
     }
 
-    fn add_column(&self, new: &NewColumn, values: &[u8], replaces: bool, threads: usize) -> Result<Table> {
+    /// Keep everybody else away from the table, and read `table.dat` again, because another program can have changed it
+    /// since this one was opened.
+    fn lock(&self) -> Result<(Locked, Vec<u8>, Plain)> {
         let folder = &self.0.folder;
         if !matches!(self.0.content, Content::Plain(_)) || folder.is_far() {
             return Err(unsupported!(
-                "only a table on a disk of this machine gets new columns, and no choice of its rows"
+                "only a table on a disk of this machine gets new rows and columns, and no choice of its rows"
             ));
         }
         let lock = Locked::new(folder.path())?;
-        // Another program can have changed it since it was opened.
         let bytes = folder.read("table.dat")?;
-        let TableFile::Plain(plain) = TableFile::read(&bytes)? else {
-            return Err(unsupported!("it is no plain table any more"));
+        let plain = TableFile::read(&bytes)?.into_plain()?;
+        Ok((lock, bytes, plain))
+    }
+
+    /// Put another `table.dat` in the place of the one that is there. Without this file, nobody could read anything of the
+    /// table, so it has to be there after a power failure.
+    fn publish(&self, bytes: &[u8]) -> Result<()> {
+        let path = self.0.folder.path().join("table.dat");
+        let failed = |error: std::io::Error| Error::io(&path, &error);
+        let (draft, file) = publish::Draft::new(&path, true, ".tmp").map_err(failed)?;
+        file.write_all_at(bytes, 0).map_err(failed)?;
+        draft.publish(file, true).map_err(failed)
+    }
+
+    /// Add rows at the end, and open the table again, because this one does not know them. Their numbers are zero, and
+    /// their strings empty. Columns of `IncrementalStMan` have the value of the row before, as with casacore.
+    ///
+    /// Arrays get the shape that `shapes` has for their column, or else the shape that they have in the row `like`,
+    /// which is the last one if there is none. All of them can be written then.
+    pub fn with_rows(&self, count: u64, like: Option<u64>, shapes: &[(String, Vec<usize>)]) -> Result<Table> {
+        let added = self.add_rows(count, like, shapes);
+        added.map_err(|error| error.at(self.path().display()))
+    }
+
+    fn add_rows(&self, count: u64, like: Option<u64>, shapes: &[(String, Vec<usize>)]) -> Result<Table> {
+        let folder = &self.0.folder;
+        let (lock, bytes, plain) = self.lock()?;
+        let table = Table(Arc::new(Table::plain(folder.clone(), plain)?));
+        let before = table.rows();
+        let after = before.checked_add(count).and_then(|rows| i32::try_from(rows).ok());
+        let after = after.ok_or_else(|| unsupported!("a table with more than {} rows", i32::MAX))? as u32;
+        if let Some(like) = like.filter(|&like| like >= before) {
+            return Err(argument!("there is no row {like}, because it has {before} rows"));
+        }
+        let like = like.or(before.checked_sub(1));
+        for (name, _) in shapes {
+            let about = table.column(name)?.description().clone();
+            if !about.is_array || about.dtype.dtype().is_none() {
+                return Err(argument!(
+                    "the column {name} has no arrays of numbers, so nobody can choose a shape"
+                ));
+            }
+        }
+        if count == 0 {
+            return Ok(table);
+        }
+        let Content::Plain(managers) = &table.0.content else {
+            unreachable!("it was just opened as such")
         };
+        // Everything that can go wrong comes before the few bytes that make the rows count.
+        let mut edits = Vec::new();
+        for bound in managers {
+            let names = || {
+                bound
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let extend = || {
+                let manager = bound.open()?;
+                let is_stored = manager.rows().is_some();
+                let shape = |(place, about): (usize, &Arc<ColumnDescription>)| {
+                    let given = shapes
+                        .iter()
+                        .find(|(name, _)| *name == about.name)
+                        .map(|(_, shape)| shape);
+                    if given.is_some() && !is_stored {
+                        return Err(argument!(
+                            "it is computed from other columns, and gets its shape from them"
+                        ));
+                    }
+                    let is_right = |shape: &&Vec<usize>| {
+                        about.shape.as_ref().is_none_or(|fixed| fixed == *shape)
+                            && about.ndim.is_none_or(|ndim| ndim == shape.len())
+                    };
+                    if let Some(shape) = given.filter(|shape| !is_right(shape)) {
+                        return Err(argument!("its cells cannot have the shape {shape:?}"));
+                    }
+                    Ok(match (given.or(about.shape.as_ref()), like) {
+                        _ if !is_stored || !about.is_array => None,
+                        (Some(shape), _) => Some(shape.clone()),
+                        (None, Some(like)) => manager.shape(&table, place, like)?,
+                        (None, None) => None,
+                    })
+                };
+                let shapes = bound
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(shape)
+                    .collect::<Result<Vec<_>>>()?;
+                manager.extend(&table, before..after.into(), &shapes)
+            };
+            let edit = extend().map_err(|error: Error| error.at(format_args!("column {}", names())))?;
+            edits.extend(edit.map(|(at, bytes)| (&bound.context, at, bytes)));
+        }
+        for (context, at, bytes) in &edits {
+            context.write("", &[(*at, bytes)])?;
+        }
+        // The first one went to its managers.
+        let plain = TableFile::read(&bytes)?.into_plain()?;
+        self.publish(&plain.with_rows(&bytes, after))?;
+        lock.rows_added(after.into())?;
+        drop(lock);
+        Table::open_in(folder.clone())
+    }
+
+    fn add_column(&self, new: &NewColumn, values: &[u8], replaces: bool, threads: usize) -> Result<Table> {
+        let folder = &self.0.folder;
+        let (lock, bytes, plain) = self.lock()?;
         let old = plain.columns.iter().position(|column| column.name == new.name);
         if old.is_some() && !replaces {
             return Err(argument!("there is such a column already"));
@@ -474,12 +584,7 @@ impl Table {
             }
             _ => (),
         }
-        let path = folder.path().join("table.dat");
-        let failed = |error: std::io::Error| Error::io(&path, &error);
-        let (draft, file) = publish::Draft::new(&path, true, ".tmp").map_err(failed)?;
-        file.write_all_at(&made, 0).map_err(failed)?;
-        // Without this file, nobody could read anything of the table, so it has to be there after a power failure.
-        draft.publish(file, true).map_err(failed)?;
+        self.publish(&made)?;
         lock.column_added(gone)?;
         if let Some(unused) = unused {
             let start = format!("table.f{unused}");

@@ -5,23 +5,29 @@
 //! the files and from what casacore does with them, and docs/tiled.md has it in words.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use bolide_base::Result;
 use bolide_base::lock::Lock;
-use bolide_gather::{Block, Encoding, Gather, Goal, Origin};
+use bolide_base::{DType, Result};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, scatter};
 use smallvec::{SmallVec, smallvec};
 
-use crate::aips::AipsIo;
+use crate::aips::{AipsIo, Writer};
 use crate::cells::{Rows, Section};
+use crate::create::tile;
 use crate::description::{ColumnDescription, Manager, shape};
-use crate::error::{damaged, unsupported};
-use crate::manager::{Context, StorageManager, encoding};
-use crate::record::{Record, Value, Values};
+use crate::error::{argument, damaged, unsupported};
+use crate::manager::{Context, Edit, StorageManager, encoding, other_shape};
+use crate::record::{DataType, Record, Value, Values};
 use crate::table::Table;
+use crate::tiled_header::{CubeHeader, DATA, Header, Run, SHAPE};
 
 /// A cube, the first place in it, the number of rows from there on, and how many rows come before these.
 type Part<'a> = (&'a Cube, u64, usize, usize);
+
+/// The one that has a cube for every row.
+const CELL: &str = "TiledCellStMan";
 
 /// Something for each axis. Cells hardly ever have more than three, and the rows are one more.
 type Axes<T> = SmallVec<[T; 4]>;
@@ -46,20 +52,29 @@ enum Places {
     One,
     /// Every row has a cube of its own.
     Each,
-    /// Up to each of these rows, there is a cube, and the place of that row in it.
-    Runs {
-        last: Vec<u64>,
-        cubes: Vec<usize>,
-        places: Vec<u64>,
-    },
+    Runs(Vec<Run>),
+}
+
+/// A column whose values are in the header.
+struct Coordinate {
+    /// The axis with a value for each of its places. Without one, there is one value for the whole cube.
+    axis: Option<usize>,
+    dtype: DataType,
+    /// The values for each cube, if somebody has given some.
+    values: Vec<Option<Vec<u8>>>,
 }
 
 pub(crate) struct Tiled {
     context: Context,
     rows: u64,
+    kind: String,
     encodings: Vec<Encoding>,
+    /// Those of the columns that are in tiles, in the order in which a tile has them.
+    in_tiles: Vec<Encoding>,
     /// The place of a column of the manager in [`Cube::columns`], unless its values are in the header.
     order: Vec<Option<usize>>,
+    /// The other columns, which say something about each cube or about the places on one of its axes.
+    coordinates: Vec<Option<Coordinate>>,
     /// The number of axes that a cell has.
     ndim: usize,
     cubes: Vec<Cube>,
@@ -74,37 +89,21 @@ impl Tiled {
         columns: &[Arc<ColumnDescription>],
         hypercolumns: &Record,
     ) -> Result<Tiled> {
-        let bytes = context.read("")?;
-        let mut io = AipsIo::new(&bytes, true);
-        let object = io.start(&manager.kind)?;
-        if manager.kind != "TiledShapeStMan" {
-            io.position_object()?; // the shape of the tiles of new cubes
-        }
-        let base = io.start("TiledStMan")?;
-        let is_big = base.version < 2 || io.bool()?;
-        if is_big != context.is_big {
+        let header = Header::read(&context.read("")?, &manager.kind)?;
+        if header.is_big != context.is_big {
             return Err(damaged!("it has another order of bytes than the table"));
         }
-        let is_long = base.version > 2;
-        let number = |io: &mut AipsIo| if is_long { io.u64() } else { Ok(io.u32()?.into()) };
-        io.u32()?; // the number of this manager
-        let rows = number(&mut io)?;
-        let n = io.u32()? as usize;
+        let n = header.about.types.len();
         if n != columns.len() {
             return Err(damaged!("it has {n} columns, but the table gives it {}", columns.len()));
         }
-        io.list(n, 4, AipsIo::i32)?; // their types
-        let name = io.string()?;
-        number(&mut io)?; // the size of the cache
-        let axes = io.u32()? as usize;
-
         // Of the columns that share tiles, the one with the largest values comes first. Among equals it is the last one,
         // because casacore sorts them the other way round and then reverses them.
-        let data = data_columns(hypercolumns, &name, columns)?;
         let encodings = columns
             .iter()
-            .map(|column| encoding(column.dtype, is_big))
+            .map(|column| encoding(column.dtype, header.is_big))
             .collect::<Result<Vec<_>>>()?;
+        let (data, coordinates) = data_columns(hypercolumns, &header.about.name, columns)?;
         let mut sorted = data.clone();
         let size = |&column: &usize| {
             if encodings[column] == Encoding::Bits {
@@ -115,77 +114,77 @@ impl Tiled {
         };
         sorted.sort_by_key(size);
         sorted.reverse();
-        let order = (0..n)
+        let order: Vec<_> = (0..n)
             .map(|column| sorted.iter().position(|&other| other == column))
             .collect();
+        let in_tiles: Vec<_> = sorted.iter().map(|&column| encodings[column]).collect();
 
-        let n = number(&mut io)? as usize;
-        let files = io.list(n, 1, |io| {
-            if !io.bool()? {
-                return Ok(None);
-            }
-            let version = io.u32()?;
-            let number = io.u32()?;
-            io.take(if version == 1 { 4 } else { 8 })?; // its length
-            Ok(Some(number))
-        })?;
-        let n = number(&mut io)? as usize;
-        let mut cubes = io.list(n, 20, |io| {
-            let version = io.u32()?;
-            Record::read(io)?; // the values of coordinates
-            io.bool()?; // whether it can grow
-            io.u32()?;
-            let (shape, tile) = (io.position_object()?, io.position_object()?);
-            let file = usize::try_from(io.i32()?).ok();
-            let offset = if version == 1 { io.u32()?.into() } else { io.u64()? };
-            let sizes = sorted.iter().map(|&column| encodings[column]);
-            Cube::new(
-                &shape,
-                &tile,
-                file.filter(|&file| files.get(file).is_some_and(Option::is_some)),
-                offset,
-                sizes,
-            )
-        })?;
-        io.end(base)?;
-
-        let places = match manager.kind.as_str() {
-            "TiledColumnStMan" => Places::One,
-            "TiledCellStMan" => Places::Each,
-            _ => {
-                io.position_object()?;
-                let n = io.u32()? as usize;
-                let long = |io: &mut AipsIo| number(io);
-                let last = io.block(4, long)?;
-                let cubes_of_rows = io.block(4, |io| Ok(io.u32()? as usize))?;
-                let places = io.block(4, long)?;
-                let is_right = last.len() == n && cubes_of_rows.len() == n && places.len() == n;
-                if !is_right || !last.is_sorted() || cubes_of_rows.iter().any(|&cube| cube >= cubes.len()) {
-                    return Err(damaged!("its map of rows contradicts itself"));
-                }
-                Places::Runs {
-                    last,
-                    cubes: cubes_of_rows,
-                    places,
-                }
-            }
+        let mut cubes = header
+            .cubes
+            .iter()
+            .map(|cube| Cube::new(cube, &in_tiles))
+            .collect::<Result<Vec<_>>>()?;
+        // Everything that is no axis of a cell is one for rows, of which most have a single one or none.
+        let axes = header.about.axes;
+        let ndim = match manager.kind.as_str() {
+            CELL => Some(axes),
+            DATA => data
+                .first()
+                .and_then(|&column| columns[column].ndim)
+                .filter(|&ndim| ndim < axes),
+            _ => axes.checked_sub(1),
         };
-        io.end(object)?;
-        // The cube without data, which holds rows that nobody wrote, has no axes.
-        let ndim = axes.checked_sub(if matches!(places, Places::Each) { 0 } else { 1 });
         let ndim = ndim
             .filter(|&n| n > 0)
             .ok_or_else(|| damaged!("its cells have no axes"))?;
         for cube in &mut cubes {
+            // The cube without data, which holds rows that nobody wrote, has no axes.
             if cube.shape.len() != axes {
                 cube.file = None;
             }
         }
+        let places = match manager.kind.as_str() {
+            "TiledColumnStMan" => Places::One,
+            CELL => Places::Each,
+            DATA => {
+                let run = |pair: &[(u64, usize, u64)]| {
+                    let (first, cube, place) = pair[0];
+                    let last = pair[1].0.checked_sub(1).filter(|&last| last >= first)?;
+                    let before = cubes[cube].rows_apart(ndim).checked_mul(place)?;
+                    let place = before.checked_add(last - first)?;
+                    Some(Run { last, cube, place })
+                };
+                Places::Runs(header.chunks.windows(2).filter_map(run).collect())
+            }
+            _ => Places::Runs(header.runs),
+        };
+        let coordinate = |(column, order): (usize, &Option<usize>)| {
+            if order.is_some() {
+                return Ok(None);
+            }
+            let about = &columns[column];
+            let values = header.cubes.iter().map(|cube| {
+                let record = Record::read(&mut AipsIo::part(&cube.values))?;
+                record
+                    .get(&about.name)
+                    .map(|value| native(value, about.dtype))
+                    .transpose()
+            });
+            Ok(Some(Coordinate {
+                axis: coordinates.iter().position(|name| *name == about.name),
+                dtype: about.dtype,
+                values: values.collect::<Result<_>>()?,
+            }))
+        };
+        let coordinates = order.iter().enumerate().map(coordinate).collect::<Result<_>>()?;
         Ok(Tiled {
             context,
-            rows,
+            rows: header.rows,
+            kind: header.kind,
             encodings,
+            in_tiles,
             order,
+            coordinates,
             ndim,
             cubes,
             places,
@@ -208,18 +207,19 @@ impl Tiled {
         let (cube, place, rows) = match &self.places {
             Places::One => (self.cubes.first(), row, u64::MAX),
             Places::Each => (self.cubes.get(row as usize), 0, 1),
-            Places::Runs { last, cubes, places } => {
-                let i = last.partition_point(|&last| last < row);
-                if i == last.len() {
+            Places::Runs(runs) => {
+                let i = runs.partition_point(|run| run.last < row);
+                let Some(run) = runs.get(i) else {
                     return Ok((None, 0, u64::MAX));
-                }
-                let left = last[i] - row;
+                };
+                let left = run.last - row;
                 // For rows that nobody has written, the place says nothing.
-                let cube = self.cubes.get(cubes[i]).filter(|cube| cube.file.is_some());
+                let cube = self.cubes.get(run.cube).filter(|cube| cube.file.is_some());
                 if cube.is_none() {
                     return Ok((None, 0, left + 1));
                 }
-                let place = places[i]
+                let place = run
+                    .place
                     .checked_sub(left)
                     .ok_or_else(|| damaged!("row {row} is in front of its cube"))?;
                 (cube, place, left + 1)
@@ -227,7 +227,8 @@ impl Tiled {
         };
         let cube = cube.filter(|cube| cube.file.is_some());
         if let (Some(cube), false) = (cube, matches!(self.places, Places::Each)) {
-            let left = cube.shape[self.ndim].checked_sub(place).filter(|&left| left > 0);
+            let in_cube: u64 = cube.shape[self.ndim..].iter().product();
+            let left = in_cube.checked_sub(place).filter(|&left| left > 0);
             let left = left.ok_or_else(|| damaged!("row {row} is behind its cube"))?;
             return Ok((Some(cube), place, rows.min(left)));
         }
@@ -246,7 +247,7 @@ impl Tiled {
                 let cube = cube.ok_or_else(|| damaged!("row {row} has no value"))?;
                 let lengths = section.shape.iter().map(|&n| n as u64);
                 if !cube.shape[..self.ndim].iter().rev().copied().eq(lengths) {
-                    return Err(crate::manager::other_shape(row, &cube.cell(self.ndim)?, &section.shape));
+                    return Err(other_shape(row, &cube.cell(self.ndim)?, &section.shape));
                 }
                 let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
                 // Each window of frequencies has a cube of its own, and there its rows follow each other.
@@ -262,13 +263,16 @@ impl Tiled {
 }
 
 impl Cube {
-    fn new(
-        shape: &[i64],
-        tile: &[i64],
-        file: Option<usize>,
-        offset: u64,
-        columns: impl Iterator<Item = Encoding>,
-    ) -> Result<Cube> {
+    /// `columns` are in the order in which a tile has them.
+    fn new(header: &CubeHeader, columns: &[Encoding]) -> Result<Cube> {
+        let CubeHeader {
+            shape,
+            tile,
+            file,
+            offset,
+            ..
+        } = header;
+        let (file, offset) = (*file, *offset);
         let cannot_be = || damaged!("a cube has the shape {shape:?} and tiles of {tile:?}");
         let lengths = |axes: &[i64]| axes.iter().map(|&n| u64::try_from(n).ok()).collect::<Option<Vec<_>>>();
         let (Some(axes), Some(mut tile_axes)) = (lengths(shape), lengths(tile)) else {
@@ -291,10 +295,14 @@ impl Cube {
             .try_fold(1u64, |all, &n| all.checked_mul(n))
             .filter(|&n| n < 1 << 40);
         let pixels = pixels.ok_or_else(cannot_be)?;
+        // From here on, no product of lengths can be too large.
+        axes.iter()
+            .try_fold(1u64, |all, &n| all.checked_mul(n.max(1)))
+            .ok_or_else(cannot_be)?;
         let mut tile_bytes = 0;
-        let columns = columns.map(|encoding| {
+        let columns = columns.iter().map(|encoding| {
             let start = tile_bytes;
-            tile_bytes += if encoding == Encoding::Bits {
+            tile_bytes += if *encoding == Encoding::Bits {
                 pixels.div_ceil(8)
             } else {
                 pixels * encoding.size() as u64
@@ -318,6 +326,18 @@ impl Cube {
         })
     }
 
+    /// So many bytes have all of its tiles.
+    fn bytes(&self) -> u64 {
+        let tiles = self.shape.iter().zip(&self.tile);
+        tiles.map(|(length, tile)| length.div_ceil(*tile)).product::<u64>() * self.tile_bytes
+    }
+
+    /// How many rows are between two places on the last axis, if cells have so many axes.
+    fn rows_apart(&self, ndim: usize) -> u64 {
+        let axes = self.shape.get(ndim..).unwrap_or_default();
+        axes.split_last().map_or(1, |(_, others)| others.iter().product())
+    }
+
     fn cell(&self, ndim: usize) -> Result<Vec<usize>> {
         let axes: Vec<i64> = self.shape[..ndim].iter().map(|&n| n as i64).collect();
         shape(&axes)
@@ -333,8 +353,21 @@ impl Cube {
         mut rows: impl Iterator<Item = (u64, usize, usize)>,
     ) -> Result<()> {
         let ndim = section.spans.len();
-        if self.shape.len() == ndim || self.tile[..ndim] != self.shape[..ndim] {
-            return rows.try_for_each(|rows| self.each_tile(&mut add, column, section, rows));
+        if self.shape.len() != ndim + 1 || self.tile[..ndim] != self.shape[..ndim] {
+            // If rows have several axes, they go along the first one of these at a time.
+            let length = if self.shape.len() > ndim + 1 {
+                self.shape[ndim]
+            } else {
+                u64::MAX
+            };
+            return rows.try_for_each(|(mut place, mut count, mut first)| {
+                while count > 0 {
+                    let here = count.min(usize::try_from(length - place % length).unwrap_or(usize::MAX));
+                    self.each_tile(&mut add, column, section, (place, here, first))?;
+                    (place, count, first) = (place + here as u64, count - here, first + here);
+                }
+                Ok(())
+            });
         }
         // The cells follow each other in a tile. That is worth its own way, because rows often alternate with others.
         let (size, tile) = (section.len(), self.tile[ndim]);
@@ -374,8 +407,12 @@ impl Cube {
             axes.push((span.start as u64, span.count as u64, span.step as u64, size));
             size *= span.count;
         }
-        if self.shape.len() > ndim {
-            axes.push((place, count as u64, 1, size));
+        let mut place = place;
+        for (axis, &length) in self.shape.iter().enumerate().skip(ndim) {
+            let is_last = axis + 1 == self.shape.len();
+            let at = if is_last { place } else { place % length };
+            axes.push((at, if axis == ndim { count as u64 } else { 1 }, 1, size));
+            place /= length;
         }
         let mut pixels_apart = Axes::<u64>::new();
         self.tile.iter().fold(1, |apart, &length| {
@@ -421,16 +458,170 @@ impl Cube {
     }
 }
 
+impl Tiled {
+    fn read_coordinate(&self, coordinate: &Coordinate, rows: &Rows, section: &Section, out: &mut [u8]) -> Result<()> {
+        let size = coordinate.dtype.dtype().map_or(0, DType::size);
+        let as_it_is = Encoding::Plain { size, swapped: None };
+        let mut done = 0;
+        for (mut row, mut n) in rows.runs() {
+            while n > 0 {
+                let (cube, place, left) = self.find(row)?;
+                let cube = cube.ok_or_else(|| damaged!("row {row} has no value"))?;
+                let number = self.cubes.iter().position(|other| std::ptr::eq(other, cube));
+                let values = number.and_then(|number| coordinate.values[number].as_ref());
+                let values = values.ok_or_else(|| damaged!("the coordinates of row {row} have no values"))?;
+                let count = n.min(usize::try_from(left).unwrap_or(usize::MAX));
+                for i in 0..count {
+                    // The first value for this row.
+                    let from = match coordinate.axis {
+                        None => 0,
+                        Some(axis) if axis < self.ndim => {
+                            let length = cube.shape[axis] as usize;
+                            if section.shape != [length] {
+                                return Err(other_shape(row, &[length], &section.shape));
+                            }
+                            0
+                        }
+                        Some(axis) => {
+                            let apart: u64 = cube.shape[self.ndim..axis].iter().product();
+                            let at = (place + i as u64) / apart;
+                            if axis + 1 < cube.shape.len() {
+                                at % cube.shape[axis]
+                            } else {
+                                at
+                            }
+                        }
+                    };
+                    let block = section.block(0, from, (done + i) * section.len(), 1);
+                    scatter(values, 0, &block, as_it_is, out)?;
+                }
+                (row, n, done) = (row + count as u64, n - count, done + count);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What it takes to have more rows.
+impl Tiled {
+    /// More rows for a cube, whose cells are zero. It can only grow at the end of its file.
+    fn grow(&self, header: &mut Header, cube: usize, rows: u64) -> Result<()> {
+        let about = &mut header.cubes[cube];
+        let (before, axis) = (Cube::new(about, &self.in_tiles)?, self.ndim);
+        about.shape[axis] = rows as i64;
+        let after = Cube::new(about, &self.in_tiles)?;
+        let file = about.file.ok_or_else(|| damaged!("a cube has no file"))?;
+        let [start, end] = [&before, &after].map(|cube| cube.offset + cube.bytes());
+        if !about.is_extensible || header.files[file] != Some(start) {
+            return Err(unsupported!("one of its cubes cannot grow"));
+        }
+        header.files[file] = Some(end);
+        self.context.grow(&format!("_TSM{file}"), start, end)
+    }
+
+    /// The shape of the tiles of a new cube, which has so many rows if they are one of its axes. Both have the fastest
+    /// axis first.
+    fn new_tile(&self, header: &Header, shape: &[usize], rows: Option<u64>) -> Vec<i64> {
+        let axes = shape.iter().rev().map(|&n| Some(n as i64));
+        let axes: Vec<_> = axes.chain(rows.map(|_| None)).collect();
+        if header.tile.len() == axes.len() {
+            // casacore takes it as it is, but no axis is longer than that of the cube. A zero stands for all of it.
+            let length = |(&tile, axis): (&i64, &Option<i64>)| match axis {
+                Some(n) if tile <= 0 || tile > *n => *n,
+                _ => tile.max(1),
+            };
+            return header.tile.iter().zip(&axes).map(length).collect();
+        }
+        let bits = self.in_tiles.iter().map(|encoding| match encoding {
+            Encoding::Bits => 1,
+            Encoding::Plain { size, .. } => size * 8,
+        });
+        let mut tile = tile(shape, bits.sum(), rows.unwrap_or(1));
+        tile.truncate(axes.len());
+        tile
+    }
+
+    /// The new rows are in a cube with this shape.
+    fn add_run(&self, header: &mut Header, rows: &Range<u64>, shape: &[usize]) -> Result<()> {
+        let axes: Vec<i64> = shape.iter().rev().map(|&n| n as i64).collect();
+        let is_same = |cube: &CubeHeader| cube.file.is_some() && cube.shape.get(..self.ndim) == Some(&axes);
+        let number = header.cubes.iter().position(is_same).unwrap_or(header.cubes.len());
+        let count = rows.end - rows.start;
+        if number == header.cubes.len() {
+            let tile = self.new_tile(header, shape, Some(count));
+            let file = header.files.len().max(number);
+            let mut cube = CubeHeader::new([&axes[..], &[0]].concat(), tile, Some(file), 0)?;
+            cube.is_extensible = true;
+            header.cubes.push(cube);
+            header.files.resize(file, None);
+            header.files.push(Some(0));
+            self.context.create(&format!("_TSM{file}"))?;
+        }
+        let place = header.cubes[number].shape[self.ndim] as u64;
+        self.grow(header, number, place + count)?;
+        let next = header.runs.last().map_or(0, |run| run.last + 1);
+        if next < rows.start {
+            // Nobody has written these.
+            header.runs.push(Run {
+                last: rows.start - 1,
+                cube: 0,
+                place: 0,
+            });
+        }
+        match header.runs.last_mut() {
+            Some(run) if run.cube == number && run.place + 1 == place => {
+                (run.last, run.place) = (rows.end - 1, place + count - 1)
+            }
+            _ => header.runs.push(Run {
+                last: rows.end - 1,
+                cube: number,
+                place: place + count - 1,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Every new row has a cube of its own, all in the first file.
+    fn add_cells(&self, header: &mut Header, rows: &Range<u64>, shape: Option<&Vec<usize>>) -> Result<()> {
+        let nothing = Vec::new();
+        let shape = shape.unwrap_or(&nothing);
+        let tile = self.new_tile(header, shape, None);
+        let axes: Vec<i64> = shape.iter().rev().map(|&n| n as i64).collect();
+        let first = header.files.first().copied().flatten();
+        let start = first.ok_or_else(|| damaged!("it has no file for its cubes"))?;
+        let mut end = start;
+        for _ in rows.clone() {
+            let offset = if shape.is_empty() { 0 } else { end };
+            let cube = CubeHeader::new(axes.clone(), tile.clone(), Some(0), offset)?;
+            if !shape.is_empty() {
+                end += Cube::new(&cube, &self.in_tiles)?.bytes();
+            }
+            header.cubes.push(cube);
+        }
+        header.files[0] = Some(end);
+        self.context.grow("_TSM0", start, end)
+    }
+}
+
 impl StorageManager for Tiled {
     fn rows(&self) -> Option<u64> {
         Some(self.rows)
     }
 
-    fn shape(&self, _table: &Table, _column: usize, row: u64) -> Result<Option<Vec<usize>>> {
-        self.find(row)?.0.map(|cube| cube.cell(self.ndim)).transpose()
+    fn shape(&self, _table: &Table, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
+        let Some(cube) = self.find(row)?.0 else { return Ok(None) };
+        match &self.coordinates[column] {
+            None => cube.cell(self.ndim).map(Some),
+            Some(Coordinate { axis: Some(axis), .. }) => Ok(Some(vec![cube.shape[*axis] as usize])),
+            Some(_) => Err(damaged!("nothing says which axis has these arrays")),
+        }
     }
 
     fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, mut goal: Goal) -> Result<()> {
+        if let Some(coordinate) = &self.coordinates[column] {
+            let Some(out) = goal.memory() else { return Ok(()) };
+            return self.read_coordinate(coordinate, rows, section, out);
+        }
         let (encoding, size) = (self.encodings[column], section.len());
         let (place_in_tile, parts) = self.parts(column, rows, section)?;
         let bytes = encoding.size() * size;
@@ -483,6 +674,72 @@ impl StorageManager for Tiled {
         Ok(())
     }
 
+    fn extend(&self, _table: &Table, rows: Range<u64>, shapes: &[Option<Vec<usize>>]) -> Result<Option<Edit>> {
+        if self.order.contains(&None) {
+            return Err(unsupported!(
+                "its tiles have coordinates, and new rows would need some as well"
+            ));
+        }
+        if self.kind == DATA {
+            return Err(unsupported!(
+                "somebody would have to say in which of its cubes new rows are"
+            ));
+        }
+        let mut header = Header::read(&self.context.read("")?, &self.kind)?;
+        if header.rows < rows.start {
+            return Err(damaged!(
+                "it has {} rows, and the table has {}",
+                header.rows,
+                rows.start
+            ));
+        }
+        header.rows = rows.end;
+        // All of its columns have cells of the same shape.
+        let mut given = shapes.iter().flatten();
+        let shape = given.next();
+        if let Some(other) = given.find(|other| Some(*other) != shape) {
+            return Err(argument!(
+                "its columns share their tiles, so their shapes cannot be {shape:?} and {other:?}"
+            ));
+        }
+        if let Some(shape) = shape
+            && (shape.len() != self.ndim || shape.iter().any(|n| !(1..=i32::MAX as usize).contains(n)))
+        {
+            return Err(argument!(
+                "its cells have {} axes, and none can have the shape {shape:?}",
+                self.ndim
+            ));
+        }
+        // An earlier try can have left rows that the table does not know.
+        match (self.kind.as_str(), shape) {
+            (SHAPE, _) => {
+                let i = header.runs.partition_point(|run| run.last < rows.start);
+                let first = i.checked_sub(1).map_or(0, |i| header.runs[i].last + 1);
+                if let Some(run) = header.runs.get_mut(i).filter(|_| first < rows.start) {
+                    run.place = run.place.saturating_sub(run.last + 1 - rows.start);
+                    run.last = rows.start - 1;
+                }
+                header.runs.truncate(if first < rows.start { i + 1 } else { i });
+                if let Some(shape) = shape {
+                    self.add_run(&mut header, &rows, shape)?;
+                }
+            }
+            (CELL, _) => {
+                header.cubes.truncate(rows.start as usize);
+                self.add_cells(&mut header, &rows, shape)?;
+            }
+            _ => {
+                let cube = self.cubes.first().ok_or_else(|| damaged!("it has no cube"))?;
+                let cell = cube.cell(self.ndim)?;
+                if let Some(shape) = shape.filter(|shape| **shape != cell) {
+                    return Err(other_shape(0, &cell, shape));
+                }
+                self.grow(&mut header, 0, rows.end)?;
+            }
+        }
+        Ok(Some((0, header.write()?)))
+    }
+
     fn strings(&self, _table: &Table, _column: usize, _rows: &Rows) -> Result<Vec<Vec<String>>> {
         Err(unsupported!("tiles have no strings"))
     }
@@ -499,24 +756,42 @@ impl StorageManager for Tiled {
     }
 }
 
-/// The columns that have their values in tiles, in the order of the hypercolumn, if the table describes it.
-fn data_columns(hypercolumns: &Record, name: &str, columns: &[Arc<ColumnDescription>]) -> Result<Vec<usize>> {
+/// The columns that have their values in tiles, in the order of the hypercolumn, if the table describes it, and the names
+/// of those that have the coordinates of its axes.
+fn data_columns<'a>(
+    hypercolumns: &'a Record,
+    name: &str,
+    columns: &[Arc<ColumnDescription>],
+) -> Result<(Vec<usize>, &'a [String])> {
     let Some(Value::Record(hypercolumn)) = hypercolumns.get(&format!("Hypercolumn_{name}")) else {
-        return Ok((0..columns.len()).collect());
+        return Ok(((0..columns.len()).collect(), &[]));
     };
-    let Some(Value::Array {
-        values: Values::String(names),
-        ..
-    }) = hypercolumn.get("data")
-    else {
-        return Err(damaged!("the hypercolumn {name} does not name its columns"));
+    let names = |field: &str| match hypercolumn.get(field) {
+        Some(Value::Array {
+            values: Values::String(names),
+            ..
+        }) => Some(names.as_slice()),
+        _ => None,
     };
+    let data = names("data").ok_or_else(|| damaged!("the hypercolumn {name} does not name its columns"))?;
     let place = |name: &String| columns.iter().position(|column| column.name == *name);
     let missing = |name: &String| damaged!("the column {name} is not in its hypercolumn");
-    names
-        .iter()
-        .map(|name| place(name).ok_or_else(|| missing(name)))
-        .collect()
+    let data = data.iter().map(|name| place(name).ok_or_else(|| missing(name)));
+    Ok((data.collect::<Result<_>>()?, names("coord").unwrap_or_default()))
+}
+
+/// The numbers of a keyword as this machine has them, with a byte for each boolean.
+fn native(value: &Value, dtype: DataType) -> Result<Vec<u8>> {
+    let values = match value {
+        Value::Scalar(_, values) | Value::Array { values, .. } => values,
+        _ => return Err(damaged!("a coordinate has no numbers")),
+    };
+    if let Values::Bool(values) = values {
+        return Ok(values.iter().map(|&value| value.into()).collect());
+    }
+    let mut io = Writer::new(cfg!(target_endian = "big"));
+    values.write(&mut io, dtype)?;
+    Ok(io.finish())
 }
 
 #[cfg(test)]
@@ -525,7 +800,10 @@ mod tests {
 
     #[test]
     fn a_cube_that_cannot_be() {
-        let new = |shape: &[i64], tile: &[i64]| Cube::new(shape, tile, Some(0), 0, [Encoding::Bits].into_iter());
+        let new = |shape: &[i64], tile: &[i64]| {
+            let header = CubeHeader::new(shape.to_vec(), tile.to_vec(), Some(0), 0).unwrap();
+            Cube::new(&header, &[Encoding::Bits])
+        };
         assert!(new(&[4, 64, 100], &[4, 32, 10]).is_ok());
         assert!(new(&[4, 64], &[4, 0]).is_err());
         assert!(new(&[-4, 64], &[4, 2]).is_err());
