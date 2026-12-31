@@ -16,7 +16,7 @@ bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532
 bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
 torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "e9f95600e82e8a18c24baf3e38102a9d7a05428d" }
 torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "68be78c0017654ddb99dc8b89d2419d23069f1ac" }
-torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "38b9d9dc3a90f6e22e1cdbd75524c432db028b4a" }
+torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "9858d11b4a99cbacd4255abe33df7419a8728bd5" }
 casatable = { path = "crates/casatable" }
 # The error function and the gamma function, for Dysco.
 libm = "0.2"

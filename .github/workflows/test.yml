@@ -35,9 +35,10 @@ jobs:
       - run: ruff format --check && ruff check
       - run: python tools/licences.py --check
       # The public observations are too large to fetch them each time, so tests make their own files here.
-      - if: runner.os != 'Windows'
+      - if: matrix.os == 'ubuntu-24.04'
         run: pytest -n 4
-      - if: runner.os == 'Windows'
+      # The other tests ask casacore, which nobody has built for other systems and processors.
+      - if: matrix.os != 'ubuntu-24.04'
         run: |
           pytest -n 4 tests/test_engines.py tests/test_far.py tests/test_ms4.py tests/test_new.py tests/test_stubs.py \
             tests/test_uvfits.py tests/test_uvh5.py tests/test_zarr.py

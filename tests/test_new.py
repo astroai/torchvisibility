@@ -12,7 +12,7 @@ from conftest import DATA
 
 try:
     from casacore import tables as ct
-except ImportError:  # Nobody has built it for Windows.
+except ImportError:  # Nobody has built it for other systems than Linux on x86-64.
     ct = None
 
 xradio = pytest.importorskip("xradio.measurement_set")

@@ -26,15 +26,15 @@ test = [
     "numpy",
     "pytest",
     "pytest-xdist",
-    # Nobody has built it for Windows.
-    "python-casacore; platform_system != 'Windows'",
+    # Nobody has built it for other systems and processors.
+    "python-casacore; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "pyuvdata",
     "ruff",
     "s3fs",
     "torch",
-    # What it needs to convert a Measurement Set. Nobody has built that for Windows either.
-    "xradio[casacore]; platform_system != 'Windows'",
-    "xradio[zarr]; platform_system == 'Windows'",
+    # What it needs to convert a Measurement Set. Nobody has built that for others either.
+    "xradio[casacore]; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "xradio[zarr]; platform_system != 'Linux' or platform_machine != 'x86_64'",
     "zarr",
 ]
 

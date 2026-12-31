@@ -323,35 +323,49 @@ impl Cube {
         shape(&axes)
     }
 
-    /// Whether a section has everything of a cell, and every tile has whole cells and nothing next to them.
-    fn has_whole(&self, section: &Section) -> bool {
-        let ndim = section.spans.len();
-        section.len() == section.shape.iter().product::<usize>() && self.tile[..ndim] == self.shape[..ndim]
-    }
-
-    /// Call `add` for all that `count` rows from `place` on have in the tiles of this cube.
+    /// Call `add` for all that rows of this cube have in its tiles. `rows` says where some of them begin, how many follow
+    /// each other there, and which of the results they are.
     fn each_block(
         &self,
         mut add: impl FnMut(Block) -> Result<()>,
         column: usize,
         section: &Section,
-        (place, count): (u64, usize),
-        to: usize,
+        mut rows: impl Iterator<Item = (u64, usize, usize)>,
     ) -> Result<()> {
         let ndim = section.spans.len();
-        if self.shape.len() > ndim && self.has_whole(section) {
-            // The cells follow each other in a tile. That is worth its own way, because rows often alternate with others.
-            let (size, tile) = (section.len(), self.tile[ndim]);
-            let (mut place, mut done) = (place, 0);
+        if self.shape.len() == ndim || self.tile[..ndim] != self.shape[..ndim] {
+            return rows.try_for_each(|rows| self.each_tile(&mut add, column, section, rows));
+        }
+        // The cells follow each other in a tile. That is worth its own way, because rows often alternate with others.
+        let (size, tile) = (section.len(), self.tile[ndim]);
+        let apart = self.tile[..ndim].iter().product::<u64>();
+        let cell = section.block(self.offset + self.columns[column], 0, 0, 1);
+        for (mut place, count, first) in rows {
+            let mut done = 0;
             while done < count {
                 let inside = place % tile;
                 let here = (count - done).min(usize::try_from(tile - inside).unwrap_or(usize::MAX));
-                let base = self.offset + place / tile * self.tile_bytes + self.columns[column];
-                add(Block::run(base, inside * size as u64, to + done * size, here * size))?;
+                let mut block = cell.clone();
+                block.base += place / tile * self.tile_bytes;
+                block.from += inside * apart;
+                block.to = (first + done) * size;
+                block.repeat(here, apart, size);
+                add(block)?;
                 (place, done) = (place + here as u64, done + here);
             }
-            return Ok(());
         }
+        Ok(())
+    }
+
+    /// The same for tiles that do not have whole cells, or only one.
+    fn each_tile(
+        &self,
+        mut add: impl FnMut(Block) -> Result<()>,
+        column: usize,
+        section: &Section,
+        (place, count, first): (u64, usize, usize),
+    ) -> Result<()> {
+        let (ndim, to) = (section.spans.len(), first * section.len());
         // One entry per axis, the fastest one first: where the section starts, how many places it has, how far they are
         // apart, and how far apart the results are.
         let mut size = 1;
@@ -430,14 +444,11 @@ impl StorageManager for Tiled {
             let (first, last) = (same[0].3, same[same.len() - 1]);
             let goal = goal.part(first * bytes..(last.3 + last.2) * bytes);
             let mut gather = Gather::new(source, encoding, goal);
-            for &(cube, place, count, done) in same {
-                cube.each_block(
-                    |block| gather.add(block),
-                    place_in_tile,
-                    section,
-                    (place, count),
-                    (done - first) * size,
-                )?;
+            for same in same.chunk_by(|a, b| std::ptr::eq(a.0, b.0)) {
+                let rows = same.iter().map(|&(_, place, count, done)| (place, count, done - first));
+                same[0]
+                    .0
+                    .each_block(|block| gather.add(block), place_in_tile, section, rows)?;
             }
             gather.finish()?;
         }
@@ -463,7 +474,7 @@ impl StorageManager for Tiled {
                 Ok(())
             };
             for &(cube, place, count, done) in same {
-                cube.each_block(&mut add, place_in_tile, section, (place, count), done * section.len())?;
+                cube.each_block(&mut add, place_in_tile, section, [(place, count, done)].into_iter())?;
             }
             let file = format!("_TSM{number}");
             self.context
