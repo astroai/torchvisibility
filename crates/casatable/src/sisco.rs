@@ -132,10 +132,10 @@ enum Guess {
 /// Guess the mantissa of the next number with this exponent from the last ones, the latest one first.
 #[inline]
 fn guess(how: Guess, last: &[Parts], exponent: i8) -> i64 {
-    match last {
-        &[a, b] => guess_from(how, [a, b], exponent),
-        &[a, b, c] => guess_from(how, [a, b, c], exponent),
-        &[a, b, c, d] => guess_from(how, [a, b, c, d], exponent),
+    match *last {
+        [a, b] => guess_from(how, [a, b], exponent),
+        [a, b, c] => guess_from(how, [a, b, c], exponent),
+        [a, b, c, d] => guess_from(how, [a, b, c, d], exponent),
         _ => guess_from_fewer(last, exponent),
     }
 }
