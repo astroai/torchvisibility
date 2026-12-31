@@ -2,8 +2,9 @@
 
 use bolide_base::{DType, Result};
 
-use crate::aips::AipsIo;
-use crate::error::{damaged, unsupported};
+use crate::aips::{AipsIo, Writer};
+use crate::cells::volume;
+use crate::error::{argument, damaged, unsupported};
 
 /// Records in records. No table comes close, and a damaged one could use up the stack.
 const DEEPEST: usize = 50;
@@ -40,6 +41,35 @@ impl DataType {
             29 => Ok(Int64),
             _ => Err(damaged!("there is no data type {code}")),
         }
+    }
+
+    pub(crate) fn code(self) -> i32 {
+        use DataType::*;
+        match self {
+            Bool => 0,
+            Char => 1,
+            UChar => 2,
+            Short => 3,
+            UShort => 4,
+            Int => 5,
+            UInt => 6,
+            Float => 7,
+            Double => 8,
+            Complex => 9,
+            DComplex => 10,
+            String => 11,
+            Record => 25,
+            Int64 => 29,
+        }
+    }
+
+    /// The type of columns for tensors of this one, if casacore has such numbers.
+    pub fn of(dtype: DType) -> Option<DataType> {
+        use DataType::*;
+        let all = [
+            Bool, UChar, Short, UShort, Int, UInt, Int64, Float, Double, Complex, DComplex,
+        ];
+        all.into_iter().find(|here| here.dtype() == Some(dtype))
     }
 
     /// The type that tensors have for it. There is none for strings and records.
@@ -93,6 +123,71 @@ impl Values {
             Record => return Err(damaged!("a record cannot be the value of an array")),
         })
     }
+
+    fn len(&self) -> usize {
+        match self {
+            Values::Bool(values) => values.len(),
+            Values::Int(values) => values.len(),
+            Values::Float(values) => values.len(),
+            Values::Complex(values) => values.len(),
+            Values::String(values) => values.len(),
+        }
+    }
+
+    /// Write them in this type, which is an error if it cannot have them.
+    fn write(&self, io: &mut Writer, dtype: DataType) -> Result<()> {
+        use DataType::*;
+        let wrong = || argument!("{self:?} cannot be a keyword of the type {dtype:?}");
+        /// Whole numbers that fit into another type.
+        macro_rules! whole {
+            ($values:expr, $type:ty) => {
+                for &value in $values {
+                    io.number(<$type>::try_from(value).map_err(|_| wrong())?.to_le_bytes());
+                }
+            };
+        }
+        match (self, dtype) {
+            (Values::Bool(values), Bool) => {
+                for bits in values.chunks(8) {
+                    io.u8(bits.iter().rev().fold(0, |byte, &bit| byte << 1 | u8::from(bit)));
+                }
+            }
+            (Values::Int(values), Char) => whole!(values, i8),
+            (Values::Int(values), UChar) => whole!(values, u8),
+            (Values::Int(values), Short) => whole!(values, i16),
+            (Values::Int(values), UShort) => whole!(values, u16),
+            (Values::Int(values), Int) => whole!(values, i32),
+            (Values::Int(values), UInt) => whole!(values, u32),
+            (Values::Int(values), Int64) => whole!(values, i64),
+            (Values::Float(values), Float) => {
+                for &value in values {
+                    io.number((value as f32).to_le_bytes());
+                }
+            }
+            (Values::Float(values), Double) => {
+                for &value in values {
+                    io.number(value.to_le_bytes());
+                }
+            }
+            (Values::Complex(values), Complex) => {
+                for &(re, im) in values {
+                    io.number((re as f32).to_le_bytes()).number((im as f32).to_le_bytes());
+                }
+            }
+            (Values::Complex(values), DComplex) => {
+                for &(re, im) in values {
+                    io.number(re.to_le_bytes()).number(im.to_le_bytes());
+                }
+            }
+            (Values::String(values), String) => {
+                for value in values {
+                    io.string(value);
+                }
+            }
+            _ => return Err(wrong()),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +205,18 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn text(text: impl Into<String>) -> Value {
+        Value::Scalar(DataType::String, Values::String(vec![text.into()]))
+    }
+
+    pub fn texts(texts: Vec<String>) -> Value {
+        Value::Array {
+            dtype: DataType::String,
+            shape: vec![texts.len()],
+            values: Values::String(texts),
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Scalar(_, Values::String(values)) => values.first().map(String::as_str),
@@ -142,6 +249,64 @@ impl Record {
 
     pub(crate) fn read(io: &mut AipsIo) -> Result<Record> {
         Record::read_at_depth(io, 0)
+    }
+
+    /// Set a field, in the place of the one that has this name.
+    pub fn set(&mut self, name: &str, value: Value) {
+        match self.fields.iter_mut().find(|field| field.0 == name) {
+            Some(field) => field.1 = value,
+            None => self.fields.push((name.to_owned(), value)),
+        }
+    }
+
+    /// Write it as `name`, which is `TableRecord`, or `Record` outside of the keywords of tables.
+    pub(crate) fn write(&self, io: &mut Writer, name: &str) -> Result<()> {
+        io.start(name, 1).start("RecordDesc", 2).count(self.fields.len());
+        for (name, value) in &self.fields {
+            io.string(name);
+            match value {
+                Value::Scalar(dtype, _) => io.i32(dtype.code()),
+                Value::Array { dtype, .. } => {
+                    // Arrays of any shape have this one.
+                    let code = if *dtype == DataType::Int64 {
+                        30
+                    } else {
+                        dtype.code() + 13
+                    };
+                    io.i32(code).start("IPosition", 1).u32(1).i32(-1).end()
+                }
+                Value::Table(_) => io.i32(12).string(""),
+                // An empty description stands for a record that brings its own.
+                Value::Record(_) => io.i32(25).start("RecordDesc", 2).u32(0).end(),
+            };
+            io.string("");
+        }
+        // Fields can be added later.
+        io.end().i32(1);
+        for (name, value) in &self.fields {
+            let mut write = || match value {
+                Value::Scalar(dtype, values) if values.len() == 1 => values.write(io, *dtype),
+                Value::Array { dtype, shape, values } if volume(shape)? == values.len() && !shape.is_empty() => {
+                    io.start("Array", 3).count(shape.len());
+                    for &n in shape.iter().rev() {
+                        io.count(n);
+                    }
+                    io.count(values.len());
+                    values.write(io, *dtype)?;
+                    io.end();
+                    Ok(())
+                }
+                Value::Table(name) => {
+                    io.string(name);
+                    Ok(())
+                }
+                Value::Record(record) => record.write(io, "TableRecord"),
+                _ => Err(argument!("the values do not have the shape that the keyword says")),
+            };
+            write().map_err(|error| error.at(format_args!("the keyword {name}")))?;
+        }
+        io.end();
+        Ok(())
     }
 
     fn read_at_depth(io: &mut AipsIo, depth: usize) -> Result<Record> {

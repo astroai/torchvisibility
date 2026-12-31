@@ -9,7 +9,7 @@ use bolide_gather::{Block, Encoding, Gather, Goal, Origin, swap};
 
 use crate::cells::{Section, volume};
 use crate::description::shape;
-use crate::error::damaged;
+use crate::error::{argument, damaged, unsupported};
 use crate::manager::{Context, encoding, other_shape};
 use crate::record::DataType;
 
@@ -59,15 +59,18 @@ impl ArrayFile {
         Ok((shape(&axes)?, start + length as u64))
     }
 
-    /// Read a section of each of these arrays. In front of each of them has to be the shape that the section is about.
-    pub fn read(
+    /// Where a section of each of these arrays is. In front of each of them has to be the shape that the section is
+    /// about. An array that starts at 0 is one that nobody has written.
+    pub fn each_block(
         &self,
         rows: impl Fn(usize) -> u64,
         starts: &[u64],
-        encoding: Encoding,
         section: &Section,
-        out: &mut [u8],
+        mut add: impl FnMut(Block, u32) -> Result<()>,
     ) -> Result<()> {
+        if let Some(i) = starts.iter().position(|&start| start == 0) {
+            return Err(damaged!("row {} has no value", rows(i)));
+        }
         let words = if self.is_counted { 1 } else { 0 } + 1 + section.shape.len();
         let mut heads = vec![0; starts.len() * words * 4];
         let mut gather = Gather::new(
@@ -84,8 +87,6 @@ impl ArrayFile {
             gather.add(Block::run(start, 0, i * words, words.min(left as usize)))?;
         }
         gather.finish()?;
-        let size = section.len();
-        let mut gather = Gather::new(&self.source, encoding, Goal::Read(out));
         for (i, &start) in starts.iter().enumerate() {
             let head = &heads[i * words * 4..][..words * 4];
             let first = words - section.shape.len();
@@ -99,9 +100,90 @@ impl ArrayFile {
             if !is_same {
                 return Err(other_shape(rows(i), &self.shape(start)?.0, &section.shape));
             }
-            gather.add(section.block(start + words as u64 * 4, 0, i * size, 1))?;
+            let sharers = if self.is_counted { self.number(head, 0) } else { 1 };
+            add(
+                section.block(start + words as u64 * 4, 0, i * section.len(), 1),
+                sharers,
+            )?;
         }
+        Ok(())
+    }
+
+    /// Read a section of each of these arrays.
+    pub fn read(
+        &self,
+        rows: impl Fn(usize) -> u64,
+        starts: &[u64],
+        encoding: Encoding,
+        section: &Section,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let mut gather = Gather::new(&self.source, encoding, Goal::Read(out));
+        self.each_block(rows, starts, section, |block, _| gather.add(block))?;
         gather.finish()
+    }
+
+    /// Where a section of each of these arrays is, for somebody who writes it.
+    pub fn blocks(&self, rows: impl Fn(usize) -> u64, starts: &[u64], section: &Section) -> Result<Vec<Block>> {
+        let mut blocks = Vec::with_capacity(starts.len());
+        self.each_block(rows, starts, section, |block, sharers| {
+            if sharers > 1 {
+                return Err(unsupported!(
+                    "some of its arrays belong to several rows, and stay as they are"
+                ));
+            }
+            blocks.push(block);
+            Ok(())
+        })?;
+        Ok(blocks)
+    }
+
+    /// Write new arrays of one shape behind all others, and say where they start. The bytes are as the table has them.
+    pub fn append(&self, context: &Context, suffix: &str, shape: &[usize], arrays: &[&[u8]]) -> Result<Vec<u64>> {
+        let word = |number: u32| {
+            if self.is_big {
+                number.to_be_bytes()
+            } else {
+                number.to_le_bytes()
+            }
+        };
+        let long = |number: u64| {
+            if self.is_big {
+                number.to_be_bytes()
+            } else {
+                number.to_le_bytes()
+            }
+        };
+        let mut head = Vec::new();
+        if self.is_counted {
+            head.extend(word(1));
+        }
+        head.extend(word(shape.len() as u32));
+        for &n in shape.iter().rev() {
+            let n = i32::try_from(n).map_err(|_| argument!("an axis with {n} places is too long"))?;
+            head.extend(word(n as u32));
+        }
+        // The file says itself how long it is.
+        let end = self.source.read_range(4..12)?.try_into().expect("it has eight bytes");
+        let end = if self.is_big {
+            u64::from_be_bytes(end)
+        } else {
+            u64::from_le_bytes(end)
+        };
+        if end < 12 || end > self.source.size() {
+            return Err(damaged!(
+                "the file with arrays says that it has {end} bytes, and has {}",
+                self.source.size()
+            ));
+        }
+        let (mut new, mut starts) = (Vec::new(), Vec::new());
+        for array in arrays {
+            starts.push(end + new.len() as u64);
+            new.extend_from_slice(&head);
+            new.extend_from_slice(array);
+        }
+        context.write(suffix, &[(end, &new), (4, &long(end + new.len() as u64))])?;
+        Ok(starts)
     }
 
     pub fn strings(&self, start: u64) -> Result<Vec<String>> {

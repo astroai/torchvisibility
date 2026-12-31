@@ -8,8 +8,14 @@ license.workspace = true
 
 [dependencies]
 bolide-base.workspace = true
+bolide-far.workspace = true
 bolide-gather.workspace = true
+libdeflater.workspace = true
+libm.workspace = true
 smallvec.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

@@ -47,8 +47,15 @@ with table("observation.ms", ack=False) as t:
 new = tv.open("observation.ms").parts[1].read(quantities=["vis"])["vis"]
 ```
 
-What `flags` has are `FLAG` and `FLAG_ROW` together, and `weights` have a number for each channel. There is no way to write
-or to sort a table.
+What `flags` has are `FLAG` and `FLAG_ROW` together, and `weights` have a number for each channel.
+
+To write, open it with `t = tv.Table("observation.ms", mode="r+")`:
+
+- `t["DATA"][...] = values` is `t.putcol("DATA", values)`, and `t["DATA"][5] = value` is `t.putcell("DATA", 5, value)`;
+- `t.add_column("MODEL_DATA", like="DATA")` is `t.addcols(...)`, without a description of the column;
+- `tv.Table.create("new", {"NAME": tensor})` makes a table.
+
+There is no way to add rows to a table, or to sort it.
 
 ## pyuvdata: `UVData`
 

@@ -89,6 +89,25 @@ quantities of 64 random rows, one thread, the mean of an epoch:
 These blocks take up to 256 MB in each process, which `keep_unpacked` changes. If blocks do not fit, reads take
 as long as without them.
 
+## Writing
+
+`benchmarks/write.py` on a virtual machine with 4 cores, on 31 December 2026, with xradio 1.4.1 and pyuvdata 3.2.9.
+Milliseconds, the best of a few runs, as long as nobody waits for the disk. This library and xradio also read the old
+file in this time. pyuvdata has it in memory before:
+
+| from Antennae, 200 MB, to | 1 thread | 4 threads | others |
+| --- | --- | --- | --- |
+| visibilities in the place of the old ones | 60 | 36 | casacore 100 |
+| a new Measurement Set v2 | 240 | 130 | |
+| a new Measurement Set v4 | 1,030 | 570 | xradio 3,660 |
+| UVH5 | 490 | 220 | pyuvdata 1,130 |
+| UVFITS | 410 | 250 | pyuvdata 1,520 |
+
+VLASS, 53 MB in 4 parts, takes 0.3 seconds to version 4, and 20 with xradio.
+
+Reading 400 MB of visibilities that casacore has packed with Sisco takes 3.3 seconds with one thread and 1.0 with 4.
+casacore needs 3.9.
+
 ## Files on a quick disk
 
 Seconds from opening to the end on a disk of a node of CANFAR that gives up to 6 GB/s, with nothing in memory

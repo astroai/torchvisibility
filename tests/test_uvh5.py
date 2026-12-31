@@ -233,7 +233,9 @@ def test_a_file_that_is_still_written(tmp_path):
 def test_a_file_that_nobody_has_closed(tmp_path):
     """The program that wrote it was killed, and its mark is still there."""
     make(tmp_path / "a.uvh5")
-    with h5py.File(tmp_path / "a.uvh5") as whole, h5py.File(tmp_path / "b.uvh5", "w", libver="latest") as file:
+    # Windows lets nobody read what is locked.
+    options = {"libver": "latest", "locking": False}
+    with h5py.File(tmp_path / "a.uvh5") as whole, h5py.File(tmp_path / "b.uvh5", "w", **options) as file:
         for name in whole:
             whole.copy(name, file)
         file.flush()

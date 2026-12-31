@@ -1,6 +1,7 @@
 //! Numbers of one type as numbers of another.
 
 use bolide_base::{Array, DType, Element, Error, Result, pool};
+use half::f16;
 
 use crate::error::unsupported;
 
@@ -16,6 +17,8 @@ pub fn convert(from: &[u8], from_type: DType, to: &mut [u8], to_type: DType, thr
             &each::<4, 8>(|x| f64::from(f32::from_ne_bytes(x)).to_ne_bytes())
         }
         (Float16, Float32) => &each::<2, 4>(|x| from_half(x).to_ne_bytes()),
+        (Float32, Float16) => &each::<4, 2>(|x| f16::from_f32(f32::from_ne_bytes(x)).to_ne_bytes()),
+        (Float64, Float16) => &each::<8, 2>(|x| f16::from_f64(f64::from_ne_bytes(x)).to_ne_bytes()),
         (Float16, Float64) => &each::<2, 8>(|x| f64::from(from_half(x)).to_ne_bytes()),
         (Int8 | UInt8, Bool) => &each::<1, 1>(is_any),
         (Int16 | UInt16, Bool) => &each::<2, 1>(is_any),
@@ -85,8 +88,8 @@ impl Number for i64 {
 }
 
 /// The same part of an axis, for arrays of Zarr.
-pub fn span(span: casatable::Span) -> zarray::Span {
-    zarray::Span {
+pub fn span(span: casatable::Span) -> torchzarr::Span {
+    torchzarr::Span {
         start: span.start,
         count: span.count,
         step: span.step,

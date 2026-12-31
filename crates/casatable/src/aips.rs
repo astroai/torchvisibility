@@ -42,6 +42,11 @@ impl<'a> AipsIo<'a> {
         }
     }
 
+    /// How many bytes come before the next one.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     numbers!(u8 u8, i8 i8, i16 i16, u16 u16, i32 i32, u32 u32, i64 i64, u64 u64, f32 f32, f64 f64);
 
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -146,5 +151,111 @@ impl<'a> AipsIo<'a> {
         let items = self.list(n, least, read)?;
         self.end(object)?;
         Ok(items)
+    }
+}
+
+/// Writes such objects. Lengths of strings and lists fit into 32 bits, because nobody has longer ones in a table.
+pub struct Writer {
+    bytes: Vec<u8>,
+    is_big: bool,
+    /// Where the objects start that have no end yet.
+    starts: Vec<usize>,
+    /// Whether all of it goes into another object, so that no magic number comes first.
+    is_part: bool,
+}
+
+impl Writer {
+    pub fn new(is_big: bool) -> Writer {
+        Writer {
+            bytes: Vec::new(),
+            is_big,
+            starts: Vec::new(),
+            is_part: false,
+        }
+    }
+
+    /// For something that goes into an object that is there already, with the highest byte first.
+    pub fn part() -> Writer {
+        Writer {
+            is_part: true,
+            ..Writer::new(true)
+        }
+    }
+
+    pub fn put(&mut self, bytes: &[u8]) -> &mut Self {
+        self.bytes.extend_from_slice(bytes);
+        self
+    }
+
+    /// The bytes of a number with the lowest one first, in the order of the file.
+    pub fn number<const N: usize>(&mut self, mut bytes: [u8; N]) -> &mut Self {
+        if self.is_big {
+            bytes.reverse();
+        }
+        self.put(&bytes)
+    }
+
+    pub fn u8(&mut self, value: u8) -> &mut Self {
+        self.put(&[value])
+    }
+
+    pub fn u32(&mut self, value: u32) -> &mut Self {
+        self.number(value.to_le_bytes())
+    }
+
+    pub fn i32(&mut self, value: i32) -> &mut Self {
+        self.number(value.to_le_bytes())
+    }
+
+    /// A length or a count.
+    pub fn count(&mut self, n: usize) -> &mut Self {
+        self.u32(u32::try_from(n).expect("nothing in a table is so long"))
+    }
+
+    pub fn string(&mut self, text: &str) -> &mut Self {
+        self.count(text.len()).put(text.as_bytes())
+    }
+
+    pub fn start(&mut self, name: &str, version: u32) -> &mut Self {
+        if self.starts.is_empty() && !self.is_part {
+            self.u32(MAGIC);
+        }
+        self.starts.push(self.bytes.len());
+        // The length comes when the object ends.
+        self.u32(0).string(name).u32(version)
+    }
+
+    pub fn end(&mut self) -> &mut Self {
+        let start = self.starts.pop().expect("an object has begun");
+        let length = u32::try_from(self.bytes.len() - start).expect("nothing in a table is so long");
+        let length = if self.is_big {
+            length.to_be_bytes()
+        } else {
+            length.to_le_bytes()
+        };
+        self.bytes[start..start + 4].copy_from_slice(&length);
+        self
+    }
+
+    /// Lengths of axes, the slowest one first.
+    pub fn position(&mut self, shape: &[usize]) -> &mut Self {
+        self.start("IPosition", 1).count(shape.len());
+        for &n in shape.iter().rev() {
+            self.count(n);
+        }
+        self.end()
+    }
+
+    pub fn block(&mut self, numbers: impl ExactSizeIterator<Item = u32>) -> &mut Self {
+        self.start("Block", 1).count(numbers.len());
+        for number in numbers {
+            self.u32(number);
+        }
+        self.end()
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        assert!(self.starts.is_empty(), "every object has an end");
+        self.bytes
     }
 }

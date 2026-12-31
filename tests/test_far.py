@@ -31,6 +31,9 @@ pytest.importorskip("aiohttp")
 SMALL = DATA / "ms4" / "small_meerkat.ps.zarr"
 VERSION_2 = DATA / "Antennae_North.cal.lsrk.ps.zarr"
 UVH5 = DATA / "rasg/visibility_data/HERA/zen.2458098.45361.HH_downselected.uvh5"
+UVFITS = DATA / "rasg/visibility_data/VLA/day2_TDEM0003_10s_norx_1src_1spw.uvfits"
+TABLE = DATA / "small_meerkat.ms"
+EVERY = {"version 3": SMALL, "version 2": VERSION_2, "uvh5": UVH5, "uvfits": UVFITS, "table": TABLE}
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -127,26 +130,27 @@ def assert_same(found, expected):
             np.testing.assert_array_equal(one[name], other[name])
 
 
-@pytest.mark.parametrize("path", [SMALL, VERSION_2, UVH5], ids=["version 3", "version 2", "uvh5"])
+@pytest.mark.parametrize("path", EVERY.values(), ids=EVERY)
 def test_same_as_on_the_disk(server, path):
     address = link(server, path)
     far, near = tv.open(address), tv.open(path)
     assert (far.path, far.format, far.telescope) == (address, near.format, near.telescope)
     assert far.antenna_names == near.antenna_names and far.field_names == near.field_names
     assert torch.equal(far.antenna_positions, near.antenna_positions)
-    if path != UVH5:
+    if path in (SMALL, VERSION_2):
         assert [part.path for part in far.parts] == [f"{address}/{part.path.name}" for part in near.parts]
     for selection in [(slice(None),), (slice(3, 200, 7), slice(1, 3), 0), ([5, 1, 100],)]:
         assert_same(everything(far, *selection), everything(near, *selection))
 
 
+@pytest.mark.parametrize("path", [UVH5, UVFITS], ids=["uvh5", "uvfits"])
 @pytest.mark.parametrize("kind", ["memory", "disk", "server"])
-def test_a_file_that_is_open(server, kind):
-    address = link(server, UVH5)
-    ways = {"memory": lambda: io.BytesIO(UVH5.read_bytes()), "disk": lambda: UVH5.open("rb")}
+def test_a_file_that_is_open(server, kind, path):
+    address = link(server, path)
+    ways = {"memory": lambda: io.BytesIO(path.read_bytes()), "disk": lambda: path.open("rb")}
     with ways.get(kind, lambda: fsspec.open(address).open())() as file:
         file.seek(5)
-        assert_same(everything(tv.open(file)), everything(tv.open(UVH5)))
+        assert_same(everything(tv.open(file)), everything(tv.open(path)))
         if kind == "disk":
             # The place in the file belongs to whoever has opened it.
             assert file.tell() == 5
@@ -232,6 +236,77 @@ def test_one_round_trip_for_a_small_file(server):
     server.take()
     everything(tv.open(address))
     assert len(server.take()) == 3
+
+
+@pytest.mark.parametrize("name", ["small_meerkat.ms", "gmrt.ms", "ska_low_sim_18s.ms"])
+def test_few_round_trips_for_a_table(server, name):
+    """Two for the descriptions, two for the sizes of about 100 files and for what they have, and one for any read."""
+    address = link(server, DATA / name)
+    fsspec.filesystem("http")
+    server.delay = 0.2
+    observation = in_time(server, 6.5, lambda: tv.open(address))
+    part, rows = observation.parts[0], iter([slice(i, i + 3) for i in range(30, 60, 3)])
+    in_time(server, 1.9, lambda: part.read(next(rows), quantities=["vis", "flags", "weights", "uvw", "time", "scan"]))
+
+
+def test_few_round_trips_for_uvfits(server):
+    address = link(server, UVFITS)
+    fsspec.filesystem("http")
+    server.delay = 0.2
+    observation = in_time(server, 3.5, lambda: tv.open(address))
+    in_time(server, 1.9, lambda: observation.parts[0].read(slice(100, 104)))
+
+
+def test_a_long_file_of_a_table(server, tmp_path):
+    """Files over a megabyte do not come as a whole."""
+    ct = pytest.importorskip("casacore.tables")
+    options = {"datamanagertype": "StandardStMan"}
+    columns = [ct.makescacoldesc("A", 0.0, **options), ct.makearrcoldesc("B", 0, ndim=1, **options)]
+    columns += [ct.makescacoldesc("C", "", datamanagertype="IncrementalStMan")]
+    with ct.table(str(tmp_path / "t"), ct.maketabdesc(columns), nrow=300_000, ack=False) as table:
+        table.putcol("A", np.arange(300_000.0))
+        table.putcol("C", [str(i // 5) for i in range(300_000)])
+        for row in range(0, 300_000, 1000):
+            table.putcell("B", row, np.arange(row, row + 7))
+    far, near = tv.Table(server / "t"), tv.Table(tmp_path / "t")
+    sizes = {file.name: file.stat().st_size for file in (tmp_path / "t").glob("table.f*")}
+    assert sum(size > 1 << 20 for size in sizes.values()) == 2
+    server.take()
+    assert far["A"][123_456] == 123_456 and far["C"].read(slice(123_456, 123_459)) == ["24691"] * 3
+    asked = [part.removeprefix("bytes=").split("-") for _, part in server.take()]
+    assert sum(int(end) - int(start) + 1 for start, end in asked) < 1 << 20
+    np.testing.assert_array_equal(far["A"][:], near["A"][:])
+    assert far["C"].read() == near["C"].read()
+    np.testing.assert_array_equal(far["B"][5000], np.arange(5000, 5007))
+
+
+def test_tables(server, tmp_path):
+    ct = pytest.importorskip("casacore.tables")
+    address, near = link(server, TABLE), tv.Table(TABLE)
+    far = tv.Table(address)
+    assert far.path == address and far.subtables == near.subtables and len(far) == len(near)
+    names, expected = far.subtable("ANTENNA"), near.subtable("ANTENNA")
+    assert names.path == f"{address}/ANTENNA" and names["NAME"].read() == expected["NAME"].read()
+    assert tv.Table(f"{address}/ANTENNA")["NAME"].read() == expected["NAME"].read()
+    with pytest.raises(FileNotFoundError, match=r"table\.dat"):
+        tv.Table(server / "nothing")
+    # The rows are in another table, next to this one.
+    with ct.table(str(TABLE), ack=False) as table:
+        table.selectrows([3, 5]).copy(str(tmp_path / "few"))
+    with pytest.raises(NotImplementedError, match="outside of what was opened"):
+        tv.Table(server / "few")
+
+
+@pytest.mark.parametrize("name", ["venus_ephem_test.ms", "small_lofar.ms"])
+def test_a_table_in_a_store_that_lists_its_files(tmp_path, name):
+    """No keyword names the table with an ephemeris."""
+    path = DATA / name
+    if not path.exists():
+        pytest.skip(f"{path} is not here")
+    shutil.make_archive(tmp_path / "a", "zip", path)
+    mapper = fsspec.get_mapper(f"zip://::{tmp_path / 'a.zip'}")
+    observation = pickle.loads(pickle.dumps(tv.open(mapper)))
+    assert_same(everything(observation), everything(tv.open(path)))
 
 
 @pytest.mark.parametrize("cores", ["one core", "all cores"])
@@ -326,8 +401,9 @@ def test_a_store_without_a_summary(tmp_path):
         memory.rm(name, recursive=True)
 
 
-def test_several_threads(server):
-    far, near = tv.open(link(server, SMALL)), tv.open(SMALL)
+@pytest.mark.parametrize("path", [SMALL, TABLE, UVFITS], ids=["zarr", "table", "uvfits"])
+def test_several_threads(server, path):
+    far, near = tv.open(link(server, path)), tv.open(path)
     expected = everything(near)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for found in pool.map(lambda _: everything(far), range(24)):
@@ -439,7 +515,7 @@ def test_an_error_is_no_missing_file(server, status):
 
 def test_nobody_may_know_what_is_missing(server):
     """S3 says so about every file that is not there, unless one may list the files."""
-    for path in SMALL, VERSION_2, UVH5:
+    for path in EVERY.values():
         address = link(server, path)
         server.change = lambda path, times, body: None if body else (403, b"")
         assert_same(everything(tv.open(address), slice(9)), everything(tv.open(path), slice(9)))
@@ -546,13 +622,15 @@ def test_what_is_not_there(server, tmp_path):
         tv.open(3)
 
 
-def test_damaged_answers(server):
+@pytest.mark.parametrize("path", [SMALL, TABLE, UVFITS], ids=["zarr", "table", "uvfits"])
+def test_damaged_answers(server, path):
     """Bytes that are wrong or missing give an error, or the same numbers."""
-    address, near = link(server, SMALL), everything(tv.open(SMALL))
-    rng = random.Random(3)
+    address, near = link(server, path), everything(tv.open(path))
+    # One file takes a few questions, and the others many.
+    rng, chance = random.Random(3), 0.2 if path == UVFITS else 0.02
 
     def change(path, times, body):
-        if not body or rng.random() > 0.02:
+        if not body or rng.random() > chance:
             return None
         body = bytearray(body)
         if rng.random() < 0.5:

@@ -105,6 +105,24 @@ def test_all_types_and_random_parts(tmp_path, version, compressor):
             same(variable[key], array[key])
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_times(tmp_path, version):
+    """They are whole numbers here, and somebody has to know of what."""
+    for i, name in enumerate(["datetime64[ns]", "timedelta64[s]", "datetime64[D]", "datetime64[10ms]"]):
+        values = np.array([0, -5, 2**62, np.iinfo("i8").min]).astype(name)
+        zarr.create_array(tmp_path / f"{i}.zarr/x", data=values, zarr_format=version)
+        zarr.open_group(tmp_path / f"{i}.zarr", mode="a", zarr_format=version)
+        variable = tv.Group(tmp_path / f"{i}.zarr")["x"]
+        assert (variable.time, variable.dtype) == (name, "int64")
+        same(variable[...], values.view("i8"))
+        np.testing.assert_array_equal(variable.read(library="numpy").view(variable.time), values)
+
+
+def test_what_is_no_time(tmp_path):
+    write(tmp_path / "a.zarr", 3, numbers("<i8", (5,)), (5,), "nothing")
+    assert tv.Group(tmp_path / "a.zarr")["values"].time is None
+
+
 @pytest.mark.parametrize(("version", "compressor"), CASES)
 def test_large_chunks(tmp_path, version, compressor):
     """Chunks with many blocks, of which some are not needed."""
@@ -362,7 +380,8 @@ def test_out_and_libraries(tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore")
-def test_what_it_refuses(tmp_path):
+def test_rare_descriptions(tmp_path):
+    """Filters, several compressors, and shards in shards."""
     group = zarr.open_group(tmp_path / "2", mode="w", zarr_format=2)
     group.create_array("filter", shape=(2, 2), dtype="f4", filters=[numcodecs.Delta("f4")])
     group.create_array("lzma", shape=(2, 2), dtype="f4", compressors=numcodecs.LZMA())
@@ -375,11 +394,11 @@ def test_what_it_refuses(tmp_path):
     group.create_array("inner", serializer=zarr.codecs.ShardingCodec(chunk_shape=(2, 2), codecs=[shards]), **options)
     group.create_array("order", serializer=shards, filters=[order], compressors=None, **options)
     group.create_array("outer", serializer=shards, compressors=[zstd], **options)
-    names = [f"2/{name}" for name in ("filter", "lzma")]
-    for name in names + [f"3/{name}" for name in ("twice", "checksum", "inner", "order", "outer")]:
-        store, name = name.split("/")
-        with pytest.raises(NotImplementedError):
-            tv.Group(tmp_path / store)[name][...]
+    for version, names in [("2", ["filter", "lzma"]), ("3", ["twice", "checksum", "inner", "order", "outer"])]:
+        for name in names:
+            array = zarr.open_array(tmp_path / version / name)
+            array[:] = numbers("<f4", array.shape)
+            same(tv.Group(tmp_path / version)[name][...], array[...])
 
 
 @pytest.mark.parametrize("store", sorted(DATA.glob("*.ps.zarr")), ids=lambda path: path.name)
@@ -463,26 +482,26 @@ def test_values_of_chunks_that_nobody_wrote(tmp_path, version, dtype, fill, valu
         (2, {"dtype": "<i4", "fill_value": 7.5}, "the value 7.5 of empty chunks is no int32"),
         (2, {"dtype": "|u1", "fill_value": 256}, "the value 256 of empty chunks is no uint8"),
         (2, {"dtype": "<i8", "fill_value": 1e300}, "of empty chunks is no int64"),
-        (2, {"dtype": "<U4", "fill_value": "none"}, 'empty text is "none"'),
+        (2, {"dtype": "<U4", "fill_value": "nothing"}, "empty text is"),
         (2, {"dtype": "<f16"}, 'there is no type "<f16"'),
         (2, {"dtype": "=f4"}, 'there is no type "=f4"'),
         (2, {"dtype": "é"}, 'there is no type "é"'),
-        (2, {"dtype": "<M8[ns]"}, "there is no type"),
-        (2, {"dtype": [["a", "<f4"]]}, "the values have the type"),
+        (2, {"dtype": "<M9[ns]"}, "there is no type"),
+        (2, {"dtype": [["a", "<f4"]]}, "these are records"),
         (2, {"dtype": "|O"}, "objects of Python"),
         (2, {"chunks": [1, 0]}, r"chunks of \[1, 0\] do not fill \[2, 2\]"),
         (2, {"chunks": [2]}, r"chunks of \[2\] do not fill \[2, 2\]"),
         (2, {"shape": [2**40, 2**40]}, "no array has"),
         (3, {"fill_value": "0x1ffffffff"}, "of empty chunks is no float32"),
         (3, {"fill_value": "nan"}, "of empty chunks is no float32"),
-        (3, {"data_type": "float16", "fill_value": "0x1234"}, "of empty chunks is no float16"),
-        (3, {"data_type": "bfloat16"}, 'there is no type "bfloat16"'),
+        (3, {"data_type": "float16", "fill_value": "0x12345"}, "of empty chunks is no float16"),
         (3, {"data_type": {"name": "fixed_length_utf32"}}, "text needs a length"),
-        (3, {"chunk_grid": {"name": "rectilinear"}}, "the chunks lie in the grid"),
+        (3, {"chunk_grid": {"name": "other"}}, "the chunks lie in the grid"),
+        (3, {"chunk_grid": {"name": "rectilinear"}}, "the lengths of the chunks"),
         (3, {"storage_transformers": [{"name": "other"}]}, "chunks are stored in a way of their own"),
         (3, {"chunk_key_encoding": {"name": "other"}}, "the files of chunks have other names"),
     ],
 )
 def test_descriptions_that_make_no_sense(tmp_path, version, changes, message):
-    with pytest.raises((NotImplementedError, OSError), match=message):
+    with pytest.raises((NotImplementedError, OSError, ValueError), match=message):
         describe(tmp_path, version, **changes)[...]

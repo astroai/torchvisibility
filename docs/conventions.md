@@ -31,6 +31,7 @@ the visibilities
 with `u, v, w = uvw` in metres. This is what Measurement Sets have, whatever some descriptions of the format say about the
 sign. A test finds it in an observation of ALMA: only so do neighbouring pointings see the same clouds in the same places.
 Gains of antennas turn it into `g[antenna1] * vis * conj(g[antenna2])`.
+[functional.md](functional.md) has functions for both.
 
 ## Rows
 
@@ -86,7 +87,9 @@ it allows, and compared with XRADIO 1.4.0 for each:
 - Weights without polarizations are repeated for each of them.
 
 `tv.Group(part.path)` has what lies beside the visibilities: pointings, the weather, calibrations of the system, and
-elements of phased arrays. The numbers are as in the file.
+elements of phased arrays. The numbers are as in the file. Those that a file calls `datetime64` or `timedelta64` come as
+int64, and `variable.time` says what they count, such as `datetime64[ns]`. Where there is no time, they are the smallest
+int64.
 
 ## Weights
 
@@ -106,9 +109,8 @@ These are errors that say what the file has, because the numbers would be wrong 
 
 - units other than those that the standard demands, and scaled visibilities in UVFITS;
 - UVFITS with several arrays of antennas, with a lower sideband, or with left-handed positions of antennas;
-- columns that Dysco has compressed, and storage managers that are hardly used: `StManAipsIO`, `MultiFile`, `Adios2`;
+- [storage managers](storage.md) that are hardly used: `Adios2StMan`, `VirtualTaQLColumn`;
 - Zarr with other filters than `shuffle`, or with several compressors after another;
-- Measurement Sets of version 2 and UVFITS on a server;
 - tables whose files have more rows than `table.dat` says, if `table.lock` is empty or lost. casacore often writes
   a new number only there, and does not see these rows itself without it;
 - fields that follow an ephemeris and have rates of their own, because CASA leaves the ephemeris out then;

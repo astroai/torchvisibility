@@ -9,16 +9,25 @@ rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
-# These are repositories of their own. torchfits and torchhdf5 have to name the same commit of bolide, or their arrays
-# are of another type. The Rust code of torchfits is on the branch torchfits-2.0 of this fork, until it is merged.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-codecs = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-far = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-bolide-gather = { git = "https://github.com/astroai/bolide", rev = "8983c4bdd4722bb80947142a97f5ceb53e170dd0" }
-torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "8eddc0d08674efdb797b31f5393834ef62449bf2" }
-torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "bd695b2febf5b562bd59f452eb78001612e3f418" }
+# These are repositories of their own, which have to name the same commit of bolide, or their arrays are of another type.
+# The Rust code of torchfits is on the branch torchfits-2.0 of this fork, until it is merged.
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-far = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+bolide-gather = { git = "https://github.com/astroai/bolide", rev = "0f38c1bb744b532e16ed5fddc1d3b21f0da20462" }
+torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "62f9507942ea93d9a348af7438a69e15b2227fc7" }
+torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "a0aba89604fead152f295d295fed843dbe58dd99" }
+torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "9858d11b4a99cbacd4255abe33df7419a8728bd5" }
 casatable = { path = "crates/casatable" }
-zarray = { path = "crates/zarray" }
+# The error function and the gamma function, for Dysco.
+libm = "0.2"
+# Floats of 16 bits.
+half = "2"
+# The descriptions in Zarr.
+serde_json = "1"
+# Chunks of deflate without a header, as bolide has it for those with one.
+libdeflater = "1.25"
+# Locks on a part of a file, as casacore has them.
+nix = { version = "0.31", default-features = false, features = ["fs"] }
 # Lists that are mostly short, without a trip to the allocator.
 smallvec = { version = "1.15", features = ["const_generics"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }

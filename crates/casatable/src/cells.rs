@@ -92,6 +92,30 @@ pub struct Span {
     pub step: usize,
 }
 
+impl Span {
+    /// The first `count` places.
+    pub fn first(count: usize) -> Span {
+        Span {
+            start: 0,
+            count,
+            step: 1,
+        }
+    }
+
+    pub fn places(self) -> impl Iterator<Item = usize> {
+        (0..self.count).map(move |i| self.start + i * self.step)
+    }
+
+    /// These places among others, as places of the axis that has them all.
+    pub fn among(self, others: Span) -> Span {
+        Span {
+            start: others.start + self.start * others.step,
+            count: self.count,
+            step: self.step * others.step,
+        }
+    }
+}
+
 /// A part of every cell. The slowest axis comes first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -102,14 +126,7 @@ pub struct Section {
 impl Section {
     /// Everything in cells of this shape.
     pub fn all(shape: &[usize]) -> Section {
-        let spans = shape
-            .iter()
-            .map(|&count| Span {
-                start: 0,
-                count,
-                step: 1,
-            })
-            .collect();
+        let spans = shape.iter().map(|&count| Span::first(count)).collect();
         Section {
             shape: shape.to_vec(),
             spans,

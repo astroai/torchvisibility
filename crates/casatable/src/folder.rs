@@ -5,10 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::SystemTime;
 
+use bolide_base::changing::{self, Changing};
 use bolide_base::lock::Once;
+use bolide_base::slow::{self, Timed};
 use bolide_base::steady::steady;
-use bolide_base::{Error, Result, Version};
+use bolide_base::{Error, File, Result, Source, Version};
 use bolide_gather::{Disk, Origin};
+
+use crate::error::unsupported;
+use crate::lock::PATIENCE;
+
+/// Before anything is read, no more bytes than this are asked for from a file.
+const SMALL: u64 = 1 << 20;
 
 /// The files of one table, and the way to other tables.
 pub trait Folder: Send + Sync {
@@ -21,10 +29,31 @@ pub trait Folder: Send + Sync {
     /// The folder of another table, by the name that this table gives it.
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>>;
 
+    /// The names of all folders in it, for tables that no keyword names.
+    fn folders(&self) -> Result<Vec<String>> {
+        Err(unsupported!("{}: nobody lists its files", self.path().display()))
+    }
+
+    /// Somebody will open these tables in it soon, and needs all of their files but the tiles. An empty name is this one.
+    fn prepare(&self, _tables: &[&str]) {}
+
+    /// Whether every question takes a while, so that it is worth to ask for many things at once.
+    fn is_far(&self) -> bool {
+        false
+    }
+
     /// How many files were opened so soon after a write that the next one could leave no trace. What somebody knows about
     /// these is right for a single request.
     fn fresh(&self) -> u64 {
         0
+    }
+
+    /// Open a file to write into it. Those who open it with this library wait until that is done.
+    fn change(&self, _name: &str) -> Result<Changing> {
+        Err(unsupported!(
+            "{}: only tables on a disk of this machine can be changed",
+            self.path().display()
+        ))
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>> {
@@ -99,8 +128,48 @@ impl Folder for Directory {
         Ok(Arc::new(file))
     }
 
+    fn change(&self, name: &str) -> Result<Changing> {
+        self.check()?;
+        let path = self.path.join(name);
+        changing::open(&path, PATIENCE).map_err(|error| Error::io(&path, &error))
+    }
+
     fn other(&self, name: &str) -> Result<Arc<dyn Folder>> {
         Ok(Arc::new(Directory::new(relative(name, &self.path))))
+    }
+
+    fn folders(&self) -> Result<Vec<String>> {
+        let entries = std::fs::read_dir(&self.path).map_err(|error| Error::io(&self.path, &error))?;
+        let names = entries.flatten().map(|entry| entry.file_name().into_string());
+        Ok(names.filter_map(|name| name.ok()).collect())
+    }
+
+    /// If files may be far away, ask the system for all small ones.
+    fn prepare(&self, tables: &[&str]) {
+        if !slow::may_be_very_slow() {
+            return;
+        }
+        let mut files = Vec::new();
+        for table in tables {
+            let entries = std::fs::read_dir(self.path.join(table)).into_iter().flatten().flatten();
+            // Tiles have the data, and all other files say where they are.
+            let is_small = |name: &str| name.starts_with("table.") && !name.contains("_TSM");
+            let entries = entries.filter(|entry| entry.file_name().to_str().is_some_and(is_small));
+            files.extend(entries.map(|entry| entry.path()));
+        }
+        let ask = |i: usize| {
+            if let Ok(file) = File::open(&files[i]).map(Timed) {
+                let size = file.size();
+                file.prepare(0..size.min(SMALL));
+                // Behind the numbers of a large file, its last part says where they are.
+                if size > SMALL {
+                    file.prepare((size - SMALL / 8).max(SMALL)..size);
+                }
+            }
+            Ok(())
+        };
+        // What fails here fails again when somebody opens the file.
+        drop(slow::wait_for_all(files.len(), ask));
     }
 
     fn fresh(&self) -> u64 {

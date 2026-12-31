@@ -18,9 +18,11 @@ bolide-base.workspace = true
 bolide-far.workspace = true
 bolide-gather.workspace = true
 casatable.workspace = true
+half.workspace = true
+serde_json.workspace = true
 torchfits.workspace = true
 torchhdf5.workspace = true
-zarray.workspace = true
+torchzarr.workspace = true
 pyo3 = { workspace = true, optional = true }
 
 [lints]

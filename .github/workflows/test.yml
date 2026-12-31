@@ -19,15 +19,8 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 60
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-      # Cargo gets bolide, torchhdf5 and torchfits from their repositories, and some of these are private. The token stays
-      # in a file of this job's machine.
-      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/".insteadOf https://github.com/astroai/
-        env:
-          TOKEN: ${{ secrets.ASTROAI_TOKEN }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -42,10 +35,13 @@ jobs:
       - run: ruff format --check && ruff check
       - run: python tools/licences.py --check
       # The public observations are too large to fetch them each time, so tests make their own files here.
-      - if: runner.os != 'Windows'
+      - if: matrix.os == 'ubuntu-24.04'
         run: pytest -n 4
-      - if: runner.os == 'Windows'
-        run: pytest -n 4 tests/test_far.py tests/test_ms4.py tests/test_stubs.py tests/test_uvh5.py tests/test_zarr.py
+      # The other tests ask casacore, which nobody has built for other systems and processors.
+      - if: matrix.os != 'ubuntu-24.04'
+        run: |
+          pytest -n 4 tests/test_engines.py tests/test_far.py tests/test_ms4.py tests/test_new.py tests/test_stubs.py \
+            tests/test_uvfits.py tests/test_uvh5.py tests/test_zarr.py
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4
         with:

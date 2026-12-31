@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bolide_base::Result;
 use bolide_base::lock::Lock;
-use bolide_gather::{Encoding, Gather, Goal, Origin};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin};
 
 use crate::aips::AipsIo;
 use crate::arrays::ArrayFile;
@@ -15,6 +15,7 @@ use crate::description::{ColumnDescription, Manager};
 use crate::error::damaged;
 use crate::manager::{Context, Lazy, StorageManager, encoding, other_shape};
 use crate::record::DataType;
+use crate::table::Table;
 
 /// Buckets start behind the header.
 const HEADER: u64 = 512;
@@ -135,9 +136,14 @@ impl Standard {
         })
     }
 
-    /// Add `size` values of every row, for all of the rows.
-    fn gather(&self, column: &Column, rows: &Rows, encoding: Encoding, section: &Section, goal: Goal) -> Result<()> {
-        let mut gather = Gather::new(&self.source, encoding, goal);
+    /// Call `add` for a section of the cell in each of these rows.
+    fn each_block(
+        &self,
+        column: &Column,
+        rows: &Rows,
+        section: &Section,
+        mut add: impl FnMut(Block) -> Result<()>,
+    ) -> Result<()> {
         let (size, mut to) = (section.len(), 0);
         let cell = volume(&section.shape)?;
         for (mut row, mut n) in rows.runs() {
@@ -147,11 +153,35 @@ impl Standard {
                 let from = (row - first)
                     .checked_mul(cell as u64)
                     .ok_or_else(|| damaged!("row {row} is too far"))?;
-                gather.add(section.block(start, from, to * size, count))?;
+                add(section.block(start, from, to * size, count))?;
                 (row, n, to) = (row + count as u64, n - count, to + count);
             }
         }
+        Ok(())
+    }
+
+    fn gather(&self, column: &Column, rows: &Rows, encoding: Encoding, section: &Section, goal: Goal) -> Result<()> {
+        let mut gather = Gather::new(&self.source, encoding, goal);
+        self.each_block(column, rows, section, |block| gather.add(block))?;
         gather.finish()
+    }
+
+    /// Write values, or the places of arrays and strings, to where the rows are.
+    fn put(
+        &self,
+        column: &Column,
+        rows: &Rows,
+        encoding: Encoding,
+        section: &Section,
+        values: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let mut blocks = Vec::new();
+        self.each_block(column, rows, section, |block| {
+            blocks.push(block);
+            Ok(())
+        })?;
+        self.context.put("", encoding, blocks, values, threads)
     }
 
     /// Where the column starts in the bucket of a row, and the first and last row there.
@@ -165,6 +195,15 @@ impl Standard {
             first,
             set.last_rows[i],
         ))
+    }
+
+    /// Whether a section is about the shape of all cells of a column.
+    fn check_direct(&self, column: &Column, rows: &Rows, section: &Section) -> Result<()> {
+        let fixed = column.description.shape.as_deref().unwrap_or_default();
+        if column.description.is_array && *fixed != section.shape {
+            return Err(other_shape(rows.get(0), fixed, &section.shape));
+        }
+        Ok(())
     }
 
     fn arrays(&self) -> Result<Arc<ArrayFile>> {
@@ -366,12 +405,12 @@ impl Set {
 }
 
 impl StorageManager for Standard {
-    fn rows(&self) -> u64 {
+    fn rows(&self) -> Option<u64> {
         let ends = self.sets.iter().filter_map(|set| set.last_rows.last());
-        ends.max().map_or(0, |&last| last.saturating_add(1))
+        Some(ends.max().map_or(0, |&last| last.saturating_add(1)))
     }
 
-    fn shape(&self, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
+    fn shape(&self, _table: &Table, column: usize, row: u64) -> Result<Option<Vec<usize>>> {
         let column = &self.columns[column];
         if column.description.is_direct {
             return Ok(column.description.shape.clone());
@@ -389,25 +428,39 @@ impl StorageManager for Standard {
         }
     }
 
-    fn read(&self, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
+    fn read(&self, _table: &Table, column: usize, rows: &Rows, section: &Section, goal: Goal) -> Result<()> {
         let column = &self.columns[column];
         let encoding = encoding(column.description.dtype, self.context.is_big)?;
         if !column.description.is_array || column.description.is_direct {
-            let fixed = column.description.shape.as_deref().unwrap_or_default();
-            if column.description.is_array && *fixed != section.shape {
-                return Err(other_shape(rows.get(0), fixed, &section.shape));
-            }
+            self.check_direct(column, rows, section)?;
             return self.gather(column, rows, encoding, section, goal);
         }
         let Some(out) = goal.memory() else { return Ok(()) };
         let starts = self.starts(column, rows)?;
-        if let Some(i) = starts.iter().position(|&start| start == 0) {
-            return Err(damaged!("row {} has no value", rows.get(i)));
-        }
         self.arrays()?.read(|i| rows.get(i), &starts, encoding, section, out)
     }
 
-    fn strings(&self, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
+    fn write(
+        &self,
+        _table: &Table,
+        column: usize,
+        rows: &Rows,
+        section: &Section,
+        values: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let column = &self.columns[column];
+        let encoding = encoding(column.description.dtype, self.context.is_big)?;
+        if !column.description.is_array || column.description.is_direct {
+            self.check_direct(column, rows, section)?;
+            return self.put(column, rows, encoding, section, values, threads);
+        }
+        let starts = self.starts(column, rows)?;
+        let blocks = self.arrays()?.blocks(|i| rows.get(i), &starts, section)?;
+        self.context.put("i", encoding, blocks, values, threads)
+    }
+
+    fn strings(&self, _table: &Table, column: usize, rows: &Rows) -> Result<Vec<Vec<String>>> {
         let column = &self.columns[column];
         let description = &column.description;
         if !description.is_array && description.max_length > 0 {
@@ -435,7 +488,7 @@ impl StorageManager for Standard {
         places.iter().enumerate().map(strings).collect()
     }
 
-    fn rows_together(&self, column: usize) -> u64 {
+    fn rows_together(&self, _table: &Table, column: usize) -> u64 {
         self.sets[self.columns[column].set]
             .last_rows
             .first()

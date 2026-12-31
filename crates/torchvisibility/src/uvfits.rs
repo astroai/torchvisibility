@@ -4,13 +4,16 @@
 //! visibilities, and each of them has three numbers: the real part, the imaginary part and the weight.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
 
 use bolide_base::direct::{LEAST, Loaded};
+use bolide_base::slow::{self, Timed};
 use bolide_base::{DType, Error, Result, Source, Version, steady};
+use bolide_far::{FarFile, Store};
 use bolide_gather::{Disk, Kept, Origin};
 use casatable::Rows;
 use torchfits::{Fits, Hdu, about};
@@ -18,10 +21,10 @@ use torchfits::{Fits, Hdu, about};
 use crate::error::{damaged, unsupported};
 use crate::fits::{Table, count, number, text};
 use crate::observation::{
-    Antennas, Field, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame,
+    Antennas, Field, Format, Later, Observation, Part, Quantity, Reader, Selection, filled, frequency_frame, mounts,
 };
 
-const SPEED_OF_LIGHT: f64 = 299_792_458.0;
+pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0;
 /// The Modified Julian Date 0 as a Julian Date, in which UVFITS counts.
 const MJD: f64 = 2_400_000.5;
 const DAY: f64 = 86400.0;
@@ -35,29 +38,123 @@ const PART: usize = 1 << 21;
 /// The name of a keyword such as PTYPE1 has room for no higher number.
 const MOST_PARAMETERS: usize = 999;
 /// What we need of each table.
-const ANTENNAS: [&str; 4] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER"];
+const ANTENNAS: [&str; 5] = ["NOSTA", "ANNAME", "STABXYZ", "DIAMETER", "MNTSTA"];
+/// What the numbers in MNTSTA mean. pyuvdata has added the last two.
+pub(crate) const MOUNTS: [&str; 8] = [
+    "ALT-AZ",
+    "EQUATORIAL",
+    "ORBITING",
+    "X-Y",
+    "ALT-AZ+NASMYTH-R",
+    "ALT-AZ+NASMYTH-L",
+    "PHASED",
+    "FIXED",
+];
 const FREQUENCIES: [&str; 4] = ["FRQSEL", "IF FREQ", "CH WIDTH", "SIDEBAND"];
 const SOURCES: [&str; 5] = ["ID. NO.", "SOURCE", "RAEPO", "DECEPO", "EPOCH"];
 
 pub fn open(path: &Path) -> Result<Observation> {
     let once = || {
         let fits = Fits::open_path(path)?;
-        fits.make(|fits| read(path, fits))
-            .map_err(|error| error.at(path.display()))
+        fits.make(|fits| {
+            // The visibilities are not read from the memory in which a packed file is.
+            let file = fits.file().filter(|_| !fits.is_packed());
+            let file = file.ok_or_else(|| unsupported!("this file is packed as a whole. Unpack it first"))?;
+            let main = fits.hdu(0, "")?;
+            read(path, &main, fits, Place::near(Disk::from(file.clone()), &main)?)
+        })
+        .map_err(|error| error.at(path.display()))
     };
     Ok(steady::steady_by(once, |(_, print)| *print)?.0)
 }
 
-/// Read everything but the visibilities, and make a number of it for [`steady`](steady::steady_by).
-fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
-    let main = fits.hdu(0, "")?;
-    if about::kind(&main) != "RANDOM_GROUPS" {
+/// Every FITS file consists of blocks with so many bytes, and those of a header have cards with so many.
+pub(crate) const BLOCK: u64 = 2880;
+pub(crate) const CARD: usize = 80;
+/// So much of a far file comes with its size, and so much of what follows the visibilities.
+const FIRST: u64 = 1 << 16;
+const REST: u64 = 1 << 20;
+/// No header has so many bytes.
+const LONGEST_HEADER: usize = 1 << 24;
+
+/// Open what a store has, if that is a file in FITS.
+pub fn open_from(store: Arc<dyn Store>, name: &Path) -> Result<Option<Observation>> {
+    // Whoever cannot read this has something else, or nothing.
+    let Ok(file) = FarFile::open_with(store, FIRST) else {
+        return Ok(None);
+    };
+    let mut start = [0; START.len()];
+    if file.size() < BLOCK || file.read_at(&mut start, 0).is_err() || start != *START {
+        return Ok(None);
+    }
+    let read = || {
+        let main = Fits::from_bytes(Arc::new(header(&file, 0)?))?.0.hdu(0, "")?;
+        let tables = tables(&file, main.data.end)?;
+        read(name, &main, &tables, Place::Far(Arc::new(Timed(file))))
+    };
+    read()
+        .map(|(observation, _)| Some(observation))
+        .map_err(|error| error.at(name.display()))
+}
+
+/// How every file in FITS begins.
+pub const START: &[u8; 9] = b"SIMPLE  =";
+
+/// The blocks of the header that begins at this byte.
+fn header(file: &FarFile, start: u64) -> Result<Vec<u8>> {
+    let mut header = Vec::new();
+    while header.len() < LONGEST_HEADER {
+        let at = header.len();
+        header.resize(at + BLOCK as usize, 0);
+        file.read_at(&mut header[at..], start + at as u64)?;
+        if header[at..].chunks(CARD).any(|card| card.trim_ascii_end() == b"END") {
+            return Ok(header);
+        }
+    }
+    Err(damaged!("the header at byte {start} has no end"))
+}
+
+/// A file in memory with nothing but the tables that we need, behind an empty first part.
+fn tables(file: &FarFile, mut start: u64) -> Result<Fits> {
+    let cards = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                    8",
+        "NAXIS   =                    0",
+        "EXTEND  =                    T",
+        "END",
+    ];
+    let empty = cards.iter().map(|card| format!("{card:CARD$}")).collect::<String>();
+    let empty = format!("{empty:0$}", BLOCK as usize).into_bytes();
+    let mut all = empty.clone();
+    file.prepare(start..start.saturating_add(REST).min(file.size()));
+    while start < file.size() {
+        let header = header(file, start)?;
+        let table = Fits::from_bytes(Arc::new([&empty[..], &header].concat()))?
+            .0
+            .hdu(1, "")?;
+        let end = table.data.end - table.data.start + start + header.len() as u64;
+        if end > file.size() {
+            return Err(damaged!("the table at byte {start} is cut off"));
+        }
+        if matches!(
+            text(&table, "EXTNAME").as_deref(),
+            Some("AIPS AN" | "AIPS FQ" | "AIPS SU")
+        ) {
+            all.extend(header.iter());
+            all.extend(file.read_range(start + header.len() as u64..end)?);
+        }
+        start = end;
+    }
+    Ok(Fits::from_bytes(Arc::new(all))?.0)
+}
+
+/// Read everything but the visibilities, and make a number of it for [`steady`](steady::steady_by). `fits` has the
+/// tables.
+fn read(path: &Path, main: &Hdu, fits: &Fits, file: Place) -> Result<(Observation, u64)> {
+    if about::kind(main) != "RANDOM_GROUPS" {
         return Err(unsupported!("this FITS file has no random groups, so it is no UVFITS"));
     }
-    // The visibilities are not read from the memory in which a packed file is.
-    let file = fits.file().filter(|_| !fits.is_packed());
-    let file = file.ok_or_else(|| unsupported!("this file is packed as a whole. Unpack it first"))?;
-    let groups = Groups::new(Disk::from(file.clone()), &main)?;
+    let groups = Groups::new(file, main)?;
     let (mut antennas, mut frequencies, mut sources) = (Vec::new(), None, None);
     for i in 1..fits.count()? as i64 {
         let hdu = fits.hdu(i, "")?;
@@ -76,9 +173,9 @@ fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
     };
     let time_scale = text(header, "TIMESYS").or(text(header, "TIMSYS"));
     let numbers = table.expect("NOSTA", 1)?;
-    let fields = fields(&main, sources.as_ref())?;
+    let fields = fields(main, sources.as_ref())?;
     let places = |numbers: &[f64]| (numbers.iter().map(|&number| number as i64).zip(0..)).collect();
-    let print = steady::print(&(groups.header, header, table, &frequencies, &sources));
+    let print = steady::print(&(groups.file.print(), header, table, &frequencies, &sources));
     let common = Arc::new(Common {
         antennas: places(&numbers),
         sources: match &sources {
@@ -87,13 +184,13 @@ fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
         },
         fields: Arc::new(fields.into()),
         path: path.to_owned(),
-        frequency_frame: frequency_frame(&text(&main, "SPECSYS").unwrap_or_default()),
+        frequency_frame: frequency_frame(&text(main, "SPECSYS").unwrap_or_default()),
         groups,
     });
     let observation = Observation {
         path: path.to_owned(),
-        format: "UVFITS",
-        telescope: text(&main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
+        format: Format::Uvfits.name(),
+        telescope: text(main, "TELESCOP").or(text(header, "ARRNAM")).unwrap_or_default(),
         antennas: Antennas {
             names: table.texts("ANNAME")?,
             positions: positions(header, table)?,
@@ -102,6 +199,7 @@ fn read(path: &Path, fits: &Fits) -> Result<(Observation, u64)> {
                 .filter(|(_, count)| *count == 1)
                 .map(|(numbers, _)| numbers)
                 .unwrap_or_default(),
+            mounts: mounts_of(header, table)?,
         },
         fields: common.fields.clone(),
         scan_names: Vec::new(),
@@ -134,6 +232,17 @@ fn positions(header: &Hdu, table: &Table) -> Result<Vec<f64>> {
     let (sin, cos) = y.atan2(x).sin_cos();
     let turn = |&[a, b, c]: &[f64; 3]| [x + cos * a - sin * b, y + sin * a + cos * b, z + c];
     Ok(positions.as_chunks().0.iter().flat_map(turn).collect())
+}
+
+fn mounts_of(header: &Hdu, table: &Table) -> Result<Vec<String>> {
+    // pyuvdata writes a zero for what it does not know, and says so here.
+    let is_known = header.value(b"HASMNT").is_none_or(|value| value.trim_ascii() != b"F");
+    let numbers = table.numbers("MNTSTA")?.filter(|(_, count)| is_known && *count == 1);
+    let name = |&number: &f64| MOUNTS.iter().zip(0..).find(|(_, i)| f64::from(*i) == number);
+    let numbers = numbers.map(|(numbers, _)| numbers).unwrap_or_default();
+    Ok(mounts(
+        numbers.iter().map(|number| name(number).map_or("", |(name, _)| name)),
+    ))
 }
 
 fn fields(main: &Hdu, sources: Option<&Table>) -> Result<Vec<Field>> {
@@ -187,7 +296,7 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
             data: vec!["DATA".to_owned()],
             rows: Rows::len(&rows) as u64,
             fields: common.fields.clone(),
-            reader: Box::new(Band {
+            reader: Arc::new(Band {
                 common: common.clone(),
                 rows,
                 start: band * bands.step,
@@ -240,14 +349,25 @@ fn parts(table: Option<&Table>, common: &Arc<Common>) -> Result<Vec<Arc<Part>>> 
     Ok(parts)
 }
 
+/// By the numbers 1 to 4, and then -1 to -8.
+const POLARIZATIONS: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
+
 pub fn polarization(code: f64) -> Result<String> {
-    const NAMES: [&str; 12] = ["I", "Q", "U", "V", "RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"];
     let place = match code as i64 {
         code @ 1..=4 => code - 1,
         code @ -8..=-1 => 3 - code,
         _ => return Err(unsupported!("there is no polarization with the number {code}")),
     };
-    Ok(NAMES[place as usize].to_owned())
+    Ok(POLARIZATIONS[place as usize].to_owned())
+}
+
+/// The number of a polarization.
+pub fn polarization_code(name: &str) -> Result<i64> {
+    match POLARIZATIONS.iter().position(|known| *known == name) {
+        Some(place @ 0..4) => Ok(place as i64 + 1),
+        Some(place) => Ok(3 - place as i64),
+        None => Err(unsupported!("only Measurement Sets have the polarization {name}")),
+    }
 }
 
 /// What all parts of a file share.
@@ -289,12 +409,80 @@ struct Parameter {
     zero: f64,
 }
 
+/// The file with the visibilities.
+enum Place {
+    Near {
+        file: Kept,
+        size: u64,
+        /// Where the header ends, and a number for it.
+        start: u64,
+        header: u64,
+        /// The version of the file in which everything was found, if the next change gives it another one.
+        version: Option<Version>,
+    },
+    /// It stays as it is for as long as it is open.
+    Far(Arc<Timed<FarFile>>),
+}
+
+impl Place {
+    fn near(file: Disk, main: &Hdu) -> Result<Place> {
+        let start = main.data.start;
+        Ok(Place::Near {
+            version: (!file.file().is_fresh()).then(|| file.file().opened()),
+            header: steady::print(&file.read_range(0..start)?),
+            start,
+            size: file.size(),
+            file: Kept::new(file),
+        })
+    }
+
+    /// A number for the header.
+    fn print(&self) -> u64 {
+        match self {
+            Place::Near { header, .. } => *header,
+            Place::Far(_) => 0,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Place::Near { size, .. } => *size,
+            Place::Far(file) => file.size(),
+        }
+    }
+
+    /// Make something of the file, and make it again if another program writes to the file meanwhile. The last thing
+    /// that `work` does with it is to [`check`](Origin::check) it.
+    fn steady<T: Hash>(&self, mut work: impl FnMut(&dyn Origin) -> Result<T>) -> Result<T> {
+        match self {
+            Place::Near { file, .. } => file.steady(|file| {
+                self.check(file)?;
+                work(&**file)
+            }),
+            Place::Far(file) => {
+                // Then whatever reads asks for its next parts as well.
+                slow::expect_very_slow();
+                work(&**file)
+            }
+        }
+    }
+
+    /// Whether the groups of a later version of the file are what they were.
+    fn check(&self, file: &Disk) -> Result<()> {
+        match self {
+            Place::Near { version, .. } if *version == Some(file.file().opened()) => Ok(()),
+            Place::Near { start, header, .. } if steady::print(&file.read_range(0..*start)?) != *header => {
+                Err(Error::File(
+                    "another program has written other things to the file since it was opened. Open it again".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 struct Groups {
-    file: Kept,
-    /// The version of the file in which everything here was found, if the next change gives it another one, and a number
-    /// for its first header.
-    version: Option<Version>,
-    header: u64,
+    file: Place,
     start: u64,
     count: u64,
     /// Bytes of a group.
@@ -306,7 +494,7 @@ struct Groups {
 }
 
 impl Groups {
-    fn new(file: Disk, main: &Hdu) -> Result<Groups> {
+    fn new(file: Place, main: &Hdu) -> Result<Groups> {
         if main.bitpix != -32 {
             return Err(unsupported!(
                 "the visibilities are not written as numbers of 32 bits with a decimal point"
@@ -371,8 +559,6 @@ impl Groups {
             width: 1.0,
         };
         Ok(Groups {
-            version: (!file.file().is_fresh()).then(|| file.file().opened()),
-            header: steady::print(&file.read_range(0..start)?),
             start,
             count,
             size,
@@ -380,19 +566,8 @@ impl Groups {
             channels: axis("FREQ")?,
             polarizations: axis("STOKES")?,
             bands: axis("IF").unwrap_or(one),
-            file: Kept::new(file),
+            file,
         })
-    }
-
-    /// Whether the groups of a later version of the file are what they were.
-    fn check(&self, file: &Disk) -> Result<()> {
-        if self.version == Some(file.file().opened()) || steady::print(&file.read_range(0..self.start)?) == self.header
-        {
-            return Ok(());
-        }
-        Err(Error::File(
-            "another program has written other things to the file since it was opened. Open it again".into(),
-        ))
     }
 
     /// The place of a parameter. Some names have an ending that names a projection.
@@ -440,7 +615,7 @@ impl Groups {
     }
 
     /// Ask the system for the groups of these rows.
-    fn ask(&self, file: &Disk, rows: &Rows) {
+    fn ask(&self, file: &dyn Origin, rows: &Rows) {
         for (first, n) in rows.runs() {
             let start = self.start + first * self.size as u64;
             file.prepare(start..start + (n * self.size) as u64);
@@ -468,7 +643,7 @@ impl Groups {
     /// ones that are `loaded`, or else from the file, which somebody has to [`check`](Origin::check) then.
     fn visit(
         &self,
-        file: &Disk,
+        file: &dyn Origin,
         rows: &Rows,
         bytes: Range<usize>,
         loaded: &mut slice::Iter<Loaded>,
@@ -523,8 +698,7 @@ impl Reader for Band {
     }
 
     fn read(&self, selection: &Selection, mut outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        let once = |file: &Arc<Disk>| {
-            self.common.groups.check(file)?;
+        let once = |file: &dyn Origin| {
             let all = outputs.iter_mut().map(|(quantity, out)| (*quantity, &mut **out));
             self.read_once(file, selection, all, threads)?;
             Ok(filled(&outputs))
@@ -536,7 +710,7 @@ impl Reader for Band {
 impl Band {
     fn read_once<'a>(
         &self,
-        file: &Disk,
+        file: &dyn Origin,
         selection: &Selection,
         outputs: impl Iterator<Item = (Quantity, &'a mut [u8])>,
         threads: usize,
@@ -661,7 +835,7 @@ impl Band {
     /// Read some rows, whose bytes may be `loaded` already.
     fn read_part(
         &self,
-        file: &Disk,
+        file: &dyn Origin,
         rows: &Rows,
         places: &Places,
         outs: &mut [Output],

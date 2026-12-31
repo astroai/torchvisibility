@@ -148,10 +148,11 @@ def test_devices(observation, device):
     for name, values in expected.items():
         assert (found[name].device.type, found[name].dtype, found[name].shape) == (device, values.dtype, values.shape)
         assert device == "meta" or torch.equal(found[name].cpu(), values)
-    for wrong in [dict(device="a computer"), dict(device=device, library="jax")]:
-        for read in (part.read, column.read):
-            with pytest.raises((RuntimeError, TypeError), match="device"):
-                read(**wrong)
+    for read in (part.read, column.read):
+        with pytest.raises(RuntimeError, match="device"):
+            read(device="a computer")
+        with pytest.raises(TypeError, match="device"):
+            read(device=device, library="numpy")
 
 
 @pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
@@ -168,6 +169,17 @@ def test_jax(observation):
     np.testing.assert_array_equal(found["uvw"], expected["uvw"].astype("f4"))
     with jax.enable_x64(True):
         np.testing.assert_array_equal(part[:10]["uvw"], expected["uvw"])
+        # A device by its name, itself, or many of them that share the rows.
+        devices = jax.devices("cpu")
+        mesh = jax.sharding.Mesh(devices, ["rows"])
+        spread = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("rows"))
+        for device in ["cpu", devices[-1], spread]:
+            there = part.read(slice(8), device=device)
+            np.testing.assert_array_equal(there["vis"], expected["vis"][:8])
+            wanted = {devices[0]} if device == "cpu" else getattr(device, "device_set", {device})
+            assert there["vis"].devices() == wanted
+        with pytest.raises((RuntimeError, ValueError)):
+            part.read(device="a computer")
 
 
 @pytest.mark.parametrize("observation", ["SNR_G55_10s.split.ms"], indirect=True)
