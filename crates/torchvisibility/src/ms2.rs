@@ -522,6 +522,53 @@ impl Reader for Reading {
         };
         self.uvw.table().steady(once).map(drop)
     }
+
+    fn write(&self, selection: &Selection, inputs: Vec<(Quantity, &[u8])>, threads: usize) -> Result<()> {
+        let rows = selection.rows.among(self.rows.get()?);
+        for (quantity, bytes) in inputs {
+            let column = self.column(quantity, selection.data);
+            let shape = column.shape(rows.get(0))?.unwrap_or_default();
+            let spans = match quantity {
+                Quantity::Flags => {
+                    self.write_flags(selection, &rows, &shape, bytes, threads)?;
+                    continue;
+                }
+                Quantity::Vis => vec![selection.channels, selection.polarizations],
+                Quantity::Weights if self.has_channel_weights => vec![selection.channels, selection.polarizations],
+                Quantity::Weights => {
+                    let channels = self.flags.shape(rows.get(0))?.and_then(|shape| shape.first().copied());
+                    if channels != Some(selection.channels.count) {
+                        return Err(no_channel_weights());
+                    }
+                    let size = selection.polarizations.count * column.dtype()?.size();
+                    let section = Section::new(&shape, vec![selection.polarizations])?;
+                    let weights = same_for_channels(bytes, size, selection.channels.count)?;
+                    column.write(&rows, &section, &weights, threads)?;
+                    continue;
+                }
+                _ => Section::all(&shape).spans().to_vec(),
+            };
+            column.write(&rows, &Section::new(&shape, spans)?, bytes, threads)?;
+        }
+        Ok(())
+    }
+}
+
+fn no_channel_weights() -> Error {
+    unsupported!("the column WEIGHT has the same weights for all channels. A column WEIGHT_SPECTRUM has one for each")
+}
+
+/// The weights of the first channel of each row, if those of all others are the same.
+fn same_for_channels(weights: &[u8], size: usize, channels: usize) -> Result<Vec<u8>> {
+    let mut first = Vec::with_capacity(weights.len() / channels);
+    for row in weights.chunks(size * channels) {
+        let (one, others) = row.split_at(size);
+        if others.chunks(size).any(|other| other != one) {
+            return Err(no_channel_weights());
+        }
+        first.extend_from_slice(one);
+    }
+    Ok(first)
 }
 
 impl Reading {
@@ -603,6 +650,56 @@ impl Reading {
         column.read_once(rows, section, out, threads)?;
         if quantity == Quantity::Flags {
             self.flag_rows(rows, section.len(), out)?;
+        }
+        Ok(())
+    }
+
+    /// The flags of whole rows are changed as well, so that one reads what one has written, and so that a row is flagged as
+    /// a whole when all of its flags are set, as other programs expect it.
+    fn write_flags(
+        &self,
+        selection: &Selection,
+        rows: &Rows,
+        shape: &[usize],
+        flags: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let all = Section::all(shape);
+        let (size, bits) = (all.len(), Section::all(&[]));
+        let (channels, polarizations) = (selection.channels, selection.polarizations);
+        let is_whole = [channels, polarizations]
+            .iter()
+            .zip(shape)
+            .all(|(span, &n)| span.count == n);
+        // So many rows that their flags fit into memory.
+        let step = (LARGE * 8 / size.max(1)).max(1);
+        for (i, flags) in flags
+            .chunks((channels.count * polarizations.count * step).max(1))
+            .enumerate()
+        {
+            let start = i * step;
+            let rows = rows.part(start..(start + step).min(rows.len()));
+            let mut cells = vec![0; if is_whole { 0 } else { rows.len() * size }];
+            if !is_whole {
+                self.flags.read(&rows, &all, &mut cells, threads)?;
+                self.flag_rows(&rows, size, &mut cells)?;
+                let width = shape.last().copied().unwrap_or(1);
+                let places = (0..channels.count).flat_map(|channel| {
+                    let row = (channels.start + channel * channels.step) * width;
+                    (0..polarizations.count).map(move |i| row + polarizations.start + i * polarizations.step)
+                });
+                let places: Vec<_> = places.collect();
+                for (cell, flags) in cells.chunks_mut(size).zip(flags.chunks(places.len())) {
+                    places.iter().zip(flags).for_each(|(&place, &flag)| cell[place] = flag);
+                }
+            }
+            let cells = if is_whole { flags } else { &cells };
+            let all_of = cells
+                .chunks(size)
+                .map(|cell| u8::from(cell.iter().all(|&flag| flag != 0)));
+            let of_rows: Vec<_> = all_of.collect();
+            self.flags.write(&rows, &all, cells, threads)?;
+            self.row_flags.write(&rows, &bits, &of_rows, threads)?;
         }
         Ok(())
     }

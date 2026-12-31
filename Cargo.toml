@@ -16,10 +16,12 @@ bolide-far = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e7
 bolide-gather = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
 torchfits = { git = "https://github.com/sfabbro/torchfits", rev = "8eddc0d08674efdb797b31f5393834ef62449bf2" }
 torchhdf5 = { git = "https://github.com/astroai/torchhdf5", rev = "bd695b2febf5b562bd59f452eb78001612e3f418" }
-torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "e65a60d90339702ccf0d0de16b00085e0a51be6c" }
+torchzarr = { git = "https://github.com/astroai/torchzarr", rev = "fcede5a2df23b7d392fe4955da844e19450aca08" }
 casatable = { path = "crates/casatable" }
 # The error function and the gamma function, for Dysco.
 libm = "0.2"
+# Floats of 16 bits.
+half = "2"
 # Locks on a part of a file, as casacore has them.
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 # Lists that are mostly short, without a trip to the allocator.

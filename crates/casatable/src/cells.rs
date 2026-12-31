@@ -92,6 +92,17 @@ pub struct Span {
     pub step: usize,
 }
 
+impl Span {
+    /// The first `count` places.
+    pub fn first(count: usize) -> Span {
+        Span {
+            start: 0,
+            count,
+            step: 1,
+        }
+    }
+}
+
 /// A part of every cell. The slowest axis comes first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -102,14 +113,7 @@ pub struct Section {
 impl Section {
     /// Everything in cells of this shape.
     pub fn all(shape: &[usize]) -> Section {
-        let spans = shape
-            .iter()
-            .map(|&count| Span {
-                start: 0,
-                count,
-                step: 1,
-            })
-            .collect();
+        let spans = shape.iter().map(|&count| Span::first(count)).collect();
         Section {
             shape: shape.to_vec(),
             spans,

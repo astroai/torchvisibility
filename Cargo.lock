@@ -664,6 +664,7 @@ dependencies = [
  "bolide-far",
  "bolide-gather",
  "casatable",
+ "half",
  "pyo3",
  "torchfits",
  "torchhdf5",
@@ -673,7 +674,7 @@ dependencies = [
 [[package]]
 name = "torchzarr"
 version = "0.1.0"
-source = "git+https://github.com/astroai/torchzarr?rev=e65a60d90339702ccf0d0de16b00085e0a51be6c#e65a60d90339702ccf0d0de16b00085e0a51be6c"
+source = "git+https://github.com/astroai/torchzarr?rev=fcede5a2df23b7d392fe4955da844e19450aca08#fcede5a2df23b7d392fe4955da844e19450aca08"
 dependencies = [
  "bolide-base",
  "bolide-codecs",

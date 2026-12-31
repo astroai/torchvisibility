@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bolide_base::{DType, Result, pool, slow};
 use bolide_far::Asked;
 use bolide_gather::{meanwhile, repeat};
-use torchzarr::{Array, Group, Map, Span, Value};
+use torchzarr::{Along, Array, Group, Map, Span, Value};
 
 use crate::convert::{convert, span};
 use crate::error::{damaged, unsupported};
@@ -708,25 +708,7 @@ impl Reader for Grid {
         let time = |row: u64| row as usize / baselines;
         let baseline = |row: u64| row as usize % baselines;
         let data = &self.data[selection.data];
-        // The arrays of the file that have one value or more for each row, and what is wanted of their other axes.
-        let stored = |quantity: Quantity| {
-            let section = vec![span(selection.channels), span(selection.polarizations)];
-            match quantity {
-                Quantity::Vis => Some((&data.vis, section)),
-                Quantity::Flags => data.flags.as_ref().map(|flags| (flags, section)),
-                Quantity::Weights => data.weights.as_ref().map(|weights| {
-                    let axes = weights.shape.len() - 2;
-                    (weights, section.into_iter().take(axes).collect())
-                }),
-                Quantity::Uvw => data.uvw.as_ref().map(|uvw| (uvw, vec![Span::first(3)])),
-                Quantity::IntegrationTime => match &self.integration_time {
-                    IntegrationTime::Each(array) if array.shape.len() == 4 => Some((&**array, section)),
-                    IntegrationTime::Each(array) => Some((&**array, Vec::new())),
-                    _ => None,
-                },
-                _ => None,
-            }
-        };
+        let stored = |quantity| self.stored(quantity, selection);
         // What a server sends stays until all of it is read.
         let mut asked_for = Vec::new();
         let mut later: VecDeque<_> = outputs.iter().map(|(quantity, _)| *quantity).collect();
@@ -781,9 +763,124 @@ impl Reader for Grid {
         }
         Ok(())
     }
+
+    fn write(&self, selection: &Selection, inputs: Vec<(Quantity, &[u8])>, threads: usize) -> Result<()> {
+        let rows: Vec<_> = (0..selection.rows.len()).map(|i| selection.rows.get(i)).collect();
+        for (quantity, _) in &inputs {
+            if self.stored(*quantity, selection).is_none() {
+                return Err(unsupported!(
+                    "{quantity:?} belongs to the grid of times and baselines in this format, and does not change"
+                ));
+            }
+        }
+        for (quantity, bytes) in inputs {
+            if let Some((array, section)) = self.stored(quantity, selection) {
+                let dtype = self.dtype(quantity, selection.data);
+                self.write_as(array, &rows, &section, dtype, bytes, threads)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Grid {
+    /// Write into one array of the file, whose first axes are times and baselines.
+    fn write_as(
+        &self,
+        array: &Array,
+        rows: &[u64],
+        section: &[Span],
+        dtype: DType,
+        bytes: &[u8],
+        threads: usize,
+    ) -> Result<()> {
+        let stored = array.dtype()?;
+        let each = section.iter().map(|span| span.count).product::<usize>();
+        let mut numbers = bolide_base::Array::new(stored, &[rows.len() * each])?;
+        let bytes = if bytes.len() / dtype.size() != rows.len() * each {
+            return Err(unsupported!(
+                "{}: the file has one number for all polarizations",
+                array.path().display()
+            ));
+        } else if stored == dtype {
+            bytes
+        } else {
+            convert_back(bytes, dtype, numbers.bytes_mut(), stored, threads)?;
+            numbers.bytes()
+        };
+        let baselines = self.antennas[0].len() as u64;
+        let rest = || section.iter().map(|&span| Along::Span(span));
+        // Rows of whole times, or of the same baselines at some times, are written as they are.
+        let first = rows[0] / baselines;
+        let width = rows.iter().take_while(|&&row| row / baselines == first).count();
+        let (times, places) = (rows.chunks(width), &rows[..width]);
+        let is_grid = rows.len().is_multiple_of(width)
+            && times.clone().all(|time| {
+                let start = time[0] / baselines * baselines;
+                let same = |(row, first): (&u64, &u64)| *row >= start && row - start == first % baselines;
+                time.iter().zip(places).all(same)
+            });
+        if is_grid {
+            let times = times.map(|time| time[0] / baselines).collect();
+            let places = places.iter().map(|row| row % baselines).collect();
+            let along = [Along::List(times), Along::List(places)];
+            return array.write(&along.into_iter().chain(rest()).collect::<Vec<_>>(), bytes, threads);
+        }
+        // For all others, the numbers of the whole grid around them are read and changed. A file holds so many times.
+        let deep = array.shards().map_or(array.chunks()[0], |shards| shards[0]) as u64;
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i] / baselines / deep);
+        for order in order.chunk_by(|&a, &b| rows[a] / baselines / deep == rows[b] / baselines / deep) {
+            let sorted = |of: &dyn Fn(u64) -> u64| {
+                let mut all: Vec<_> = order.iter().map(|&i| of(rows[i])).collect();
+                all.sort_unstable();
+                all.dedup();
+                all
+            };
+            let (times, places) = (sorted(&|row| row / baselines), sorted(&|row| row % baselines));
+            let grid: Vec<_> = times
+                .iter()
+                .flat_map(|time| places.iter().map(move |place| time * baselines + place))
+                .collect();
+            let size = each * stored.size();
+            let mut all = bolide_base::Array::new(stored, &[grid.len() * each])?;
+            array.read_rows(2, &grid, section, all.bytes_mut(), threads)?;
+            for &i in order {
+                // These rows are in the grid, which is sorted.
+                let place = grid.partition_point(|&row| row < rows[i]);
+                all.bytes_mut()[place * size..][..size].copy_from_slice(&bytes[i * size..][..size]);
+            }
+            let along = [Along::List(times), Along::List(places)];
+            array.write(
+                &along.into_iter().chain(rest()).collect::<Vec<_>>(),
+                all.bytes(),
+                threads,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The array of the file that has one value or more for each row, and what is wanted of its other axes.
+    fn stored(&self, quantity: Quantity, selection: &Selection) -> Option<(&Array, Vec<Span>)> {
+        let data = &self.data[selection.data];
+        let section = vec![span(selection.channels), span(selection.polarizations)];
+        match quantity {
+            Quantity::Vis => Some((&data.vis, section)),
+            Quantity::Flags => data.flags.as_ref().map(|flags| (flags, section)),
+            Quantity::Weights => data.weights.as_ref().map(|weights| {
+                let axes = weights.shape.len() - 2;
+                (weights, section.into_iter().take(axes).collect())
+            }),
+            Quantity::Uvw => data.uvw.as_ref().map(|uvw| (uvw, vec![Span::first(3)])),
+            Quantity::IntegrationTime => match &self.integration_time {
+                IntegrationTime::Each(array) if array.shape.len() == 4 => Some((&**array, section)),
+                IntegrationTime::Each(array) => Some((&**array, Vec::new())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The array that shows which rows are only there to fill the grid, and what to read of it.
     fn missing<'a>(&'a self, data: &'a Data, selection: &Selection) -> Option<(&'a Array, Vec<Span>)> {
         // One number of these is enough to know, if there is not one for each flag.
@@ -823,6 +920,21 @@ impl Grid {
         }
         Ok(())
     }
+}
+
+/// The other direction of what [`convert`] does when a file is read: a flag becomes the number 1 in a file that has
+/// numbers for them, and small floats are rounded.
+fn convert_back(from: &[u8], from_type: DType, to: &mut [u8], to_type: DType, threads: usize) -> Result<()> {
+    if from_type != DType::Bool {
+        return convert(from, from_type, to, to_type, threads);
+    }
+    let size = to_type.size();
+    let first = if cfg!(target_endian = "big") { size - 1 } else { 0 };
+    for (&flag, out) in from.iter().zip(to.chunks_mut(size)) {
+        out.fill(0);
+        out[first] = flag;
+    }
+    Ok(())
 }
 
 /// Read rows of an array as numbers of this type. If there is more room, each of them is repeated.

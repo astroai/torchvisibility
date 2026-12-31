@@ -11,6 +11,8 @@ use pyo3::types::{PyDict, PyEllipsis, PyTuple};
 
 use super::far::{Name, Source, away, name};
 use super::select;
+use super::table::Mode;
+use super::values::Given;
 use crate::{Observation, Options, Part, Quantity, Selection, Span};
 
 const QUANTITIES: [(&str, Quantity); 11] = [
@@ -42,9 +44,13 @@ pub struct PyObservation {
 #[pymethods]
 impl PyObservation {
     #[new]
-    #[pyo3(signature = (path, library=Library::PyTorch, while_written=false))]
-    fn new(path: &Bound<'_, PyAny>, library: Library, while_written: bool) -> PyResult<PyObservation> {
-        let options = Options { while_written };
+    #[pyo3(signature = (path, library=Library::PyTorch, while_written=false, mode="r"))]
+    fn new(path: &Bound<'_, PyAny>, library: Library, while_written: bool, mode: &str) -> PyResult<PyObservation> {
+        let to_change = Mode::named(mode)? == Mode::Change;
+        let options = Options {
+            while_written,
+            to_change,
+        };
         let found = Source::of(path)?;
         let source = matches!(found, Source::Far(..)).then(|| path.clone().unbind());
         let observation = away(path.py(), || match found {
@@ -62,6 +68,15 @@ impl PyObservation {
     #[getter]
     fn path(&self) -> Name {
         name(&self.observation.path)
+    }
+
+    /// "r" to read, or "r+" to change it as well.
+    #[getter]
+    fn mode(&self) -> &'static str {
+        match self.options.to_change {
+            true => Mode::Change.name(),
+            false => Mode::Read.name(),
+        }
     }
 
     #[getter]
@@ -156,7 +171,8 @@ impl PyObservation {
             Some(source) => source.clone_ref(slf.py()),
             None => this.path().into_pyobject(slf.py())?.unbind(),
         };
-        (slf.get_type(), (source, library, this.options.while_written)).into_pyobject(slf.py())
+        let options = (source, library, this.options.while_written, this.mode());
+        (slf.get_type(), options).into_pyobject(slf.py())
     }
 
     fn __repr__(&self) -> String {
@@ -256,37 +272,78 @@ impl PyPart {
     }
 
     fn __getitem__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-        const AXES: usize = 3;
-        let keys: Vec<_> = match key.cast::<PyTuple>() {
-            Ok(tuple) => tuple.iter().collect(),
-            Err(_) => vec![key.clone()],
-        };
-        let is_rest = |key: &&Bound<'_, PyAny>| key.is_instance_of::<PyEllipsis>();
-        let rest = keys.iter().filter(is_rest).count();
-        if rest > 1 || keys.len() - rest > AXES {
-            return Err(PyIndexError::new_err("a part has rows, channels and polarizations"));
-        }
-        // Three dots stand for all axes that nobody names.
-        let missing = AXES + rest - keys.len();
-        let mut keys = keys.iter().flat_map(|key| match is_rest(&key) {
-            true => vec![None; missing],
-            false => vec![Some(key)],
-        });
-        let mut next = || keys.next().flatten();
-        let (rows, channels, polarizations) = (next(), next(), next());
+        let [rows, channels, polarizations] = &axes(key)?;
+        let (rows, channels, polarizations) = (rows.as_ref(), channels.as_ref(), polarizations.as_ref());
+        let same = (None, None, None, None, None, None, None);
+        let (quantities, data, dtypes, out, library, device, threads) = same;
         self.read(
             py,
             rows,
             channels,
             polarizations,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            quantities,
+            data,
+            dtypes,
+            out,
+            library,
+            device,
+            threads,
         )
+    }
+
+    fn __setitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>, values: &Bound<'_, PyDict>) -> PyResult<()> {
+        let [rows, channels, polarizations] = &axes(key)?;
+        let (rows, channels, polarizations) = (rows.as_ref(), channels.as_ref(), polarizations.as_ref());
+        self.write(py, values, rows, channels, polarizations, None, None)
+    }
+
+    /// Put numbers in the place of those in the file, which has to be open with `mode="r+"`. Whoever reads the same rows
+    /// gets them from then on. Everything else stays as it is.
+    ///
+    /// Args:
+    ///     values: a dictionary with a tensor of any library on any device for each quantity, in the shape that `read`
+    ///         returns, or in one that fits as in all libraries, such as a single number.
+    ///     rows: a number, a slice, or a list or tensor of numbers or booleans.
+    ///     channels: a number or a slice.
+    ///     polarizations: a number, a slice, a name or a list of names.
+    ///     data: which visibilities, by their name in `data`. Without this it is the first name there.
+    ///     threads: at most so many.
+    #[pyo3(signature = (values, rows=None, channels=None, polarizations=None, *, data=None, threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        py: Python<'_>,
+        values: &Bound<'_, PyDict>,
+        rows: Option<&Bound<'_, PyAny>>,
+        channels: Option<&Bound<'_, PyAny>>,
+        polarizations: Option<&Bound<'_, PyAny>>,
+        data: Option<&str>,
+        threads: Option<usize>,
+    ) -> PyResult<()> {
+        Mode::named(self.observation.get().mode())?.check()?;
+        let part = &*self.part;
+        let (selection, stays) = self.selection(rows, channels, polarizations, data)?;
+        let threads = threads.unwrap_or_else(pool::available);
+        let mut inputs = Vec::new();
+        for (name, value) in values {
+            let quantity = self.quantity(&name.extract::<String>()?, selection.data)?;
+            let shape = shape_of(part, quantity, &selection, stays);
+            let given = Given::of(&value)?.with(part.dtype(quantity, selection.data), &shape, threads);
+            inputs.push((
+                quantity,
+                given.map_err(|error| {
+                    if error.is_instance_of::<PyValueError>(py) {
+                        PyValueError::new_err(format!("{name}: {}", error.value(py)))
+                    } else {
+                        error
+                    }
+                })?,
+            ));
+        }
+        Ok(away(py, || {
+            let bytes = inputs.iter().map(|(quantity, given)| Ok((*quantity, given.bytes()?)));
+            part.write(&selection, bytes.collect::<bolide_base::Result<_>>()?, threads)
+        })?)
     }
 
     /// Read some rows, or all of them, as a dictionary of tensors.
@@ -323,16 +380,8 @@ impl PyPart {
     ) -> PyResult<Bound<'py, PyDict>> {
         let goal = Goal::new(library.unwrap_or(self.library), device)?;
         let part = &*self.part;
-        let (rows, is_single) = select::rows(rows, part.rows)?;
-        let (channels, keeps_channels) = select::axis(channels, part.channels())?;
-        let (polarizations, keeps_polarizations) = self.polarization_span(polarizations)?;
-        let data = data.map_or(Ok(0), |data| self.data_named(data))?;
-        let selection = Selection {
-            data,
-            rows,
-            channels,
-            polarizations,
-        };
+        let (selection, stays) = self.selection(rows, channels, polarizations, data)?;
+        let data = selection.data;
         let names = match (quantities, out) {
             (Some(names), _) => names,
             (None, Some(out)) => out.keys().extract()?,
@@ -348,18 +397,7 @@ impl PyPart {
         let (mut made, mut givens) = (Vec::new(), Vec::new());
         for name in &names {
             let quantity = self.quantity(name, data)?;
-            let whole = part.shape(quantity, &selection);
-            let mut stays = vec![!is_single];
-            stays.extend(match whole.len() {
-                3 => vec![keeps_channels, keeps_polarizations],
-                n => vec![true; n - 1],
-            });
-            let shape: Vec<_> = whole
-                .into_iter()
-                .zip(stays)
-                .filter(|axis| axis.1)
-                .map(|axis| axis.0)
-                .collect();
+            let shape = shape_of(part, quantity, &selection, stays);
             let given = out.map(|out| out.get_item(name)).transpose()?.flatten();
             let view = given.as_ref().map(View::of).transpose()?;
             let wanted = dtypes.map(|dtypes| dtypes.get_item(name)).transpose()?.flatten();
@@ -420,6 +458,44 @@ impl PyPart {
     }
 }
 
+/// Rows, channels and polarizations from what somebody writes between brackets.
+fn axes<'py>(key: &Bound<'py, PyAny>) -> PyResult<[Option<Bound<'py, PyAny>>; 3]> {
+    const AXES: usize = 3;
+    let keys: Vec<_> = match key.cast::<PyTuple>() {
+        Ok(tuple) => tuple.iter().collect(),
+        Err(_) => vec![key.clone()],
+    };
+    let is_rest = |key: &Bound<'_, PyAny>| key.is_instance_of::<PyEllipsis>();
+    let rest = keys.iter().filter(|key| is_rest(key)).count();
+    if rest > 1 || keys.len() - rest > AXES {
+        return Err(PyIndexError::new_err("a part has rows, channels and polarizations"));
+    }
+    // Three dots stand for all axes that nobody names.
+    let missing = AXES + rest - keys.len();
+    let mut keys = keys.into_iter().flat_map(|key| match is_rest(&key) {
+        true => vec![None; missing],
+        false => vec![Some(key)],
+    });
+    Ok(std::array::from_fn(|_| keys.next().flatten()))
+}
+
+/// The shape of a quantity, without the axes that do not stay.
+fn shape_of(
+    part: &Part,
+    quantity: Quantity,
+    selection: &Selection,
+    [rows, channels, polarizations]: [bool; 3],
+) -> Vec<usize> {
+    let whole = part.shape(quantity, selection);
+    let mut stays = vec![rows];
+    stays.extend(match whole.len() {
+        3 => vec![channels, polarizations],
+        n => vec![true; n - 1],
+    });
+    let axes = whole.into_iter().zip(stays);
+    axes.filter(|axis| axis.1).map(|axis| axis.0).collect()
+}
+
 /// What `pickle` calls to get a part again.
 #[pyfunction]
 #[pyo3(name = "_part")]
@@ -436,6 +512,27 @@ enum Target {
 }
 
 impl PyPart {
+    /// What somebody selects, and which of the three axes stay.
+    fn selection(
+        &self,
+        rows: Option<&Bound<'_, PyAny>>,
+        channels: Option<&Bound<'_, PyAny>>,
+        polarizations: Option<&Bound<'_, PyAny>>,
+        data: Option<&str>,
+    ) -> PyResult<(Selection<'static>, [bool; 3])> {
+        let (rows, is_single) = select::rows(rows, self.part.rows)?;
+        let (channels, keeps_channels) = select::axis(channels, self.part.channels())?;
+        let (polarizations, keeps_polarizations) = self.polarization_span(polarizations)?;
+        let data = data.map_or(Ok(0), |data| self.data_named(data))?;
+        let selection = Selection {
+            data,
+            rows,
+            channels,
+            polarizations,
+        };
+        Ok((selection, [!is_single, keeps_channels, keeps_polarizations]))
+    }
+
     fn quantity(&self, name: &str, data: usize) -> PyResult<Quantity> {
         let found = QUANTITIES.iter().find(|(other, _)| *other == name);
         let Some(&(_, quantity)) = found else {

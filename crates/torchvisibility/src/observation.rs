@@ -20,6 +20,8 @@ pub struct Options {
     /// Also open a file in UVH5 that another program has open to write, or that it has never closed. What this program
     /// has not written yet is missing in it. The other formats say nothing about this.
     pub while_written: bool,
+    /// Open it to change it with [`Part::write`] as well.
+    pub to_change: bool,
 }
 
 /// A file with visibilities, or a folder of files.
@@ -222,6 +224,13 @@ pub(crate) trait Reader: Send + Sync {
     /// Fill each of these with the selected numbers, in the type that `dtype` says. Everything is asked at once,
     /// because in some formats visibilities, flags and weights are in the same place.
     fn read(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()>;
+
+    /// Put these numbers in the place of the selected ones. They have the types that `dtype` says.
+    fn write(&self, _selection: &Selection, _inputs: Vec<(Quantity, &[u8])>, _threads: usize) -> Result<()> {
+        Err(unsupported!(
+            "files of this format do not change. `Observation::write` makes new ones"
+        ))
+    }
 }
 
 /// What a try of [`steady`](bolide_base::steady) returns that has filled these.
@@ -372,14 +381,8 @@ impl Part {
         Ok(())
     }
 
-    /// Read everything into tensors, each with the shape that [`Part::shape`] says. Their type can be another one than
-    /// that of the file.
-    pub fn read(
-        &self,
-        selection: &Selection,
-        outputs: Vec<(Quantity, DType, &mut [u8])>,
-        threads: usize,
-    ) -> Result<()> {
+    /// Whether everything that is selected is there.
+    fn check(&self, selection: &Selection) -> Result<()> {
         selection.rows.check(self.rows)?;
         let axes = [
             ("channel", &selection.channels, self.channels()),
@@ -395,6 +398,42 @@ impl Part {
                 return Err(argument!("{span:?} is not inside of the {length} {name}s"));
             }
         }
+        Ok(())
+    }
+
+    /// Put numbers in the place of those in the file, each with the shape that [`Part::shape`] says, in the types of
+    /// [`Part::dtype`]. The file has to be open with [`Options::to_change`].
+    pub fn write(&self, selection: &Selection, inputs: Vec<(Quantity, &[u8])>, threads: usize) -> Result<()> {
+        self.check(selection)?;
+        for (i, &(quantity, bytes)) in inputs.iter().enumerate() {
+            if quantity == Quantity::Direction || !self.has(quantity, selection.data) {
+                return Err(argument!("there is no {quantity:?} for this part that could change"));
+            }
+            if inputs[..i].iter().any(|&(other, _)| other == quantity) {
+                return Err(argument!("{quantity:?} is there twice"));
+            }
+            let (dtype, shape) = (self.dtype(quantity, selection.data), self.shape(quantity, selection));
+            let wanted = bolide_base::array::bytes_for(dtype, &shape)?;
+            if bytes.len() != wanted {
+                let found = bytes.len();
+                return Err(argument!("{quantity:?} needs {wanted} bytes, and there are {found}"));
+            }
+        }
+        if selection.rows.is_empty() || selection.channels.count == 0 || selection.polarizations.count == 0 {
+            return Ok(());
+        }
+        self.reader.write(selection, inputs, threads)
+    }
+
+    /// Read everything into tensors, each with the shape that [`Part::shape`] says. Their type can be another one than
+    /// that of the file.
+    pub fn read(
+        &self,
+        selection: &Selection,
+        outputs: Vec<(Quantity, DType, &mut [u8])>,
+        threads: usize,
+    ) -> Result<()> {
+        self.check(selection)?;
         let mut direct = Vec::new();
         let mut converted = Vec::new();
         for (quantity, dtype, out) in outputs {

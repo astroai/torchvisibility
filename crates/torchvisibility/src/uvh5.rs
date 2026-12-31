@@ -16,12 +16,12 @@ use bolide_base::{Array, DType, Error, Result, Source, pool, slow};
 use bolide_far::Store;
 use casatable::{Rows, Span};
 use torchhdf5::{
-    Ask, Axis, Dataset, File, Group, Object, Place, Request, Selected, Texts, Values, load_many, load_selected_into,
-    whole,
+    Ask, Axis, Data, Dataset, File, Group, Object, Place, Request, Selected, Texts, Values, load_many,
+    load_selected_into, whole,
 };
 
 use crate::convert::{Number, convert};
-use crate::error::{damaged, unsupported};
+use crate::error::{argument, damaged, unsupported};
 use crate::motion::{Directions, Motion};
 use crate::observation::{Antennas, Field, Later, Observation, Options, Part, Quantity, Reader, Selection, frame};
 
@@ -48,7 +48,10 @@ const SMALL: u64 = 1 << 16;
 pub const START: &[u8] = b"\x89HDF\r\n\x1a\n";
 
 pub fn open(path: &Path, options: Options) -> Result<Observation> {
-    let file = File::open(path, how(options))?;
+    let file = match options.to_change {
+        true => File::open_to_change(path, how(options), None)?,
+        false => File::open(path, how(options))?,
+    };
     read(path, &file, slow::may_be_very_slow())
 }
 
@@ -587,6 +590,14 @@ impl Reader for Window {
             None => error,
         })
     }
+
+    fn write(&self, selection: &Selection, inputs: Vec<(Quantity, &[u8])>, threads: usize) -> Result<()> {
+        let written = self.write_all(selection, inputs, threads);
+        written.map_err(|error| match self.common.vis.dataset.file.path() {
+            Some(path) => error.at(path.display()),
+            None => error,
+        })
+    }
 }
 
 /// A quantity and where it comes from.
@@ -619,8 +630,8 @@ impl Window {
         })
     }
 
-    fn read_all(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
-        let common = &*self.common;
+    /// Where the selected numbers of a quantity are in its dataset.
+    fn axes(&self, quantity: Quantity, selection: &Selection) -> Vec<Axis> {
         let rows = match &selection.rows {
             Rows::Range(Range { start, end }) => Axis::Range {
                 start: *start,
@@ -634,18 +645,59 @@ impl Window {
             step: span.step as u64,
             count: span.count,
         };
-        let all = |count| {
-            let (start, step) = (0, 1);
-            Axis::Range { start, step, count }
-        };
-        let mut large = vec![
-            rows.clone(),
-            axis(selection.channels, self.start),
-            axis(selection.polarizations, 0),
-        ];
-        if common.vis.dataset.about.shape().len() == 4 {
-            large.insert(1, all(1));
+        let all = |count| axis(Span::first(count), 0);
+        match quantity {
+            Quantity::Vis | Quantity::Flags | Quantity::Weights => {
+                let mut axes = vec![
+                    rows,
+                    axis(selection.channels, self.start),
+                    axis(selection.polarizations, 0),
+                ];
+                if self.common.vis.dataset.about.shape().len() == 4 {
+                    axes.insert(1, all(1));
+                }
+                axes
+            }
+            Quantity::Uvw => vec![rows, all(3)],
+            _ => vec![rows],
         }
+    }
+
+    fn write_all(&self, selection: &Selection, inputs: Vec<(Quantity, &[u8])>, threads: usize) -> Result<()> {
+        let common = &*self.common;
+        for (quantity, bytes) in inputs {
+            let Some((dataset, dtype)) = self.source(quantity) else {
+                return Err(unsupported!("the file has no {quantity:?} for each row"));
+            };
+            let mut bytes = bytes.to_vec();
+            match quantity {
+                Quantity::Vis => conjugate(&mut bytes, dtype, threads)?,
+                Quantity::Uvw => each(&mut bytes, |metres| -metres),
+                Quantity::Time => each(&mut bytes, |seconds| seconds / DAY + JULIAN),
+                Quantity::Antenna1 | Quantity::Antenna2 => bytes = numbers(&bytes, &common.antenna_places, "antenna")?,
+                Quantity::Field => bytes = numbers(&bytes, &common.field_places, "field")?,
+                _ => {}
+            }
+            if quantity == Quantity::Vis && dataset.about.is_pair() {
+                return Err(argument!(
+                    "the visibilities of this file are whole numbers, which nothing replaces"
+                ));
+            }
+            // Flags are read as booleans, whatever they are.
+            let dtype = if quantity == Quantity::Flags {
+                DType::Bool
+            } else {
+                dtype
+            };
+            let request = Request::new(self.axes(quantity, selection));
+            dataset.write(&request, &Data::Numbers(dtype, &bytes), None)?;
+        }
+        // Other programs see it from now on, and it stays when this one stops.
+        common.vis.dataset.file.flush()
+    }
+
+    fn read_all(&self, selection: &Selection, outputs: Vec<(Quantity, &mut [u8])>, threads: usize) -> Result<()> {
+        let common = &*self.common;
         let mut wanted = Vec::with_capacity(outputs.len());
         for (quantity, out) in outputs {
             let Some((dataset, dtype)) = self.source(quantity) else {
@@ -654,18 +706,13 @@ impl Window {
                 }
                 continue;
             };
-            let axes = match quantity {
-                Quantity::Vis | Quantity::Flags | Quantity::Weights => large.clone(),
-                Quantity::Uvw => vec![rows.clone(), all(3)],
-                _ => vec![rows.clone()],
-            };
             let result = self.dtype(quantity, 0);
             let numbers = (dtype != result).then(|| Array::new(dtype, &[out.len() / result.size()]));
             wanted.push(Wanted {
                 quantity,
                 dataset,
                 dtype,
-                request: Request::new(axes),
+                request: Request::new(self.axes(quantity, selection)),
                 out,
                 numbers: numbers.transpose()?,
             });
@@ -697,6 +744,20 @@ impl Window {
             Ok(())
         })
     }
+}
+
+/// The numbers that a file has for antennas or fields with these places.
+fn numbers(places: &[u8], by_number: &HashMap<i64, i32>, what: &str) -> Result<Vec<u8>> {
+    let by_place: HashMap<_, _> = by_number.iter().map(|(&number, &place)| (place, number)).collect();
+    let mut found = Vec::with_capacity(2 * places.len());
+    for &place in places.as_chunks().0 {
+        let place = i32::from_ne_bytes(place);
+        let number = by_place
+            .get(&place)
+            .ok_or_else(|| argument!("there is no {what} {place}"))?;
+        found.extend(number.to_ne_bytes());
+    }
+    Ok(found)
 }
 
 /// The places of antennas or fields that a file has by their numbers.
